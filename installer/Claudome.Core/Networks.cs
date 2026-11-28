@@ -24,10 +24,12 @@ public static class NetworkImport
         "name","type","server","port","username","password","cipher","uuid","alterId","tls","udp","network","servername","sni","skip-cert-verify","client-fingerprint","alpn","flow","reality-opts","ws-opts","grpc-opts","h2-opts","http-opts","ech-opts","packet-encoding","ip-version","tfo","mptcp","smux","fingerprint","udp-over-tcp","udp-over-tcp-version","GlobalPadding","authenticated-length"
     };
     private static readonly string[] IgnoredSubscriptionMetadataKeys = ["benchmark-url", "benchmark-timeout", "test-url", "test-timeout"];
+    internal const string SubscriptionUserAgent = "clash-verge/v2.5.10";
     public static async Task<string> Fetch(string address, CancellationToken token)
     {
         if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme != "https" || !string.IsNullOrEmpty(uri.UserInfo)) throw new SetupException("订阅链接请使用 HTTPS，认证内容保留在链接原有参数中。");
         using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", SubscriptionUserAgent);
         using var response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token);
         response.EnsureSuccessStatusCode();
         if (response.RequestMessage?.RequestUri?.Scheme != "https") throw new SetupException("订阅重定向到了不安全地址。");

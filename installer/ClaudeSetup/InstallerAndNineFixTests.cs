@@ -490,6 +490,8 @@ internal static class InstallerAndNineFixTests
                 "rollback success message must reassure user first");
             var rollbackFail = SetupWindow.FormatRouteRollbackMessage(new SetupException("超时"), restoredOriginalPassed: false);
             Assert(rollbackFail.Contains("受控连接已暂停"), "rollback failure must warn controlled connection paused");
+            Assert(NetworkImport.SubscriptionUserAgent.Contains("clash", StringComparison.OrdinalIgnoreCase),
+                "subscription fetch must send a Clash-compatible User-Agent so V2Board/Xboard servers return standard Clash YAML");
             return Task.CompletedTask;
         });
     }
