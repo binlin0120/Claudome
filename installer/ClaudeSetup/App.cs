@@ -21,8 +21,46 @@ public static class Program
         if (args.Length == 2 && args[0] == "--scan-machines") { try { JsonFile.Write(args[1], VmInventory.Scan(CancellationToken.None).GetAwaiter().GetResult()); return 0; } catch { return 1; } }
         if (args.Length == 2 && args[0] == "--diagnostics") { try { using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2)); JsonFile.Write(args[1], Diagnostics.Collect(timeout.Token).GetAwaiter().GetResult()); return 0; } catch { return 1; } }
         if (args.Length > 0 && args[0] == "--self-test") return SelfTests.Run(args.Length > 1 ? args[1] : Path.Combine(Path.GetTempPath(), "ClaudeSetup-tests")).GetAwaiter().GetResult();
+        if (args.Length > 0 && args[0] == "--uninstall-app")
+        {
+            var silent = args.Any(a => a.Equals("--silent", StringComparison.OrdinalIgnoreCase));
+            var currentDir = Path.GetDirectoryName(Environment.ProcessPath ?? "") ?? AppContext.BaseDirectory;
+            if (!silent)
+            {
+                var confirm = MessageBox.Show(
+                    $"确定要卸载 Claudome 程序吗？\n\n程序目录：{currentDir}\n\n" +
+                    "• 仅移除安装器管理的程序文件和快捷方式\n" +
+                    "• 完整保留所有用户配置、任务记录、虚拟机、快照、虚拟磁盘（VHDX/AVHDX）、ISO 及旧版迁移备份",
+                    "卸载 Claudome",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question);
+                if (confirm != MessageBoxResult.Yes) return 0;
+            }
+            try
+            {
+                var res = InstallationManager.ExecuteUninstall(
+                    targetDirOverride: currentDir,
+                    allowSelfPid: Environment.ProcessId,
+                    writeWindowsRegistry: true,
+                    launchDeferredSelfCleanup: true);
+                if (!silent)
+                    MessageBox.Show(res.Summary, "Claudome 卸载完成", MessageBoxButton.OK, MessageBoxImage.Information);
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                if (!silent)
+                    MessageBox.Show(Redaction.SafeError(ex), "无法完成卸载", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return 1;
+            }
+        }
         var migrateLegacyMode = args.Length > 0 && args[0] == "--migrate-legacy";
-        try { SelfUpdater.CleanupStaleUpdateFiles(Path.GetDirectoryName(Environment.ProcessPath ?? "") ?? AppContext.BaseDirectory, Path.GetTempPath()); } catch { }
+        var currentAppDir = Path.GetDirectoryName(Environment.ProcessPath ?? "") ?? AppContext.BaseDirectory;
+        try { SelfUpdater.CleanupStaleUpdateFiles(currentAppDir, Path.GetTempPath()); } catch { }
+        if (args.Length == 0 || args[0] != "--preview")
+        {
+            try { InstallationManager.RecordStartupClue(currentAppDir); } catch { }
+        }
         var app = new Application();
         app.Exit += (_, _) => Task.Run(() => BoundaryRuntime.Replace(null, "")).GetAwaiter().GetResult();
         app.DispatcherUnhandledException += (_, e) => { MessageBox.Show(Redaction.SafeError(e.Exception), "需要处理", MessageBoxButton.OK, MessageBoxImage.Information); e.Handled = true; };
@@ -98,6 +136,12 @@ public sealed partial class SetupWindow : Window
     private readonly CheckBox manualAdsPower = Check("手动使用 AdsPower（无需本机 API）");
     private readonly CheckBox remember = Check("在本机加密记住必要资料（不勾选则仅本次使用）"), showPassword = Check("显示虚拟机密码"), license = Check("我已核对所选 Windows 的许可与来宾使用授权"), consent = Check("我已阅读组件许可，并确认所选虚拟机方案的安装与配置范围"), outage = Check("对本次新建来宾执行短暂的代理停止与恢复测试"), useCustomVmConfig = Check("使用我填写的自定义资源配置（不自动启用 VirtualBox 防卡死降核）");
     private readonly TextBlock cpuNemWarning = new() { FontSize = 11, TextWrapping = TextWrapping.Wrap, LineHeight = 18, Margin = new Thickness(0, 2, 0, 8), Visibility = Visibility.Collapsed };
+    private Border? step2CollisionBanner;
+    private TextBlock? step2CollisionText;
+    private Button? step2LoadExistingBtn, step2UseSuggestedBtn;
+    private Step2CollisionInfo? lastStep2Collision;
+    private List<string> cachedHostVmNames = [];
+    private Dictionary<string, string> cachedHostVmIdsByName = new(StringComparer.OrdinalIgnoreCase);
     private readonly TextBlock updateStatusText = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap, Foreground = Muted, Margin = new Thickness(0, 0, 0, 8) };
     private readonly ProgressBar updateProgressBar = new() { Minimum = 0, Maximum = 100, Height = 6, Margin = new Thickness(0, 0, 0, 10), Visibility = Visibility.Collapsed, Foreground = Accent };
     private Border? overviewUpdateCard;
@@ -235,8 +279,27 @@ public sealed partial class SetupWindow : Window
             if (fixedNtfsDrives.SelectedValue is string suggested && !string.IsNullOrWhiteSpace(suggested)) root.Text = suggested;
         });
         var driveQuickRow = Row(applySuggestedRootBtn);
+        step2CollisionText = Text("", 11.5, false);
+        step2CollisionText.Margin = new Thickness(0, 0, 0, 6);
+        step2LoadExistingBtn = Action("载入原环境", (_, _) => LoadStep2CollidingTask(), true);
+        step2UseSuggestedBtn = Action("自动换用新名称与目录", (_, _) => ApplyStep2SuggestedTarget());
+        step2CollisionBanner = new Border
+        {
+            Name = "Step2CollisionBanner",
+            Background = Pale,
+            BorderBrush = Accent,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(12, 10, 12, 10),
+            Margin = new Thickness(0, 4, 0, 10),
+            Visibility = Visibility.Collapsed,
+            Child = new StackPanel { Children = { step2CollisionText, Row(step2LoadExistingBtn, step2UseSuggestedBtn) } }
+        };
+        root.TextChanged += (_, _) => OnStep2IdentityFieldChanged();
+        vmName.TextChanged += (_, _) => OnStep2IdentityFieldChanged();
+        pages[1].Children.Add(step2CollisionBanner);
         pages[1].Children.Add(Card(
-            Field("数据与虚拟磁盘目录", root, "建议至少预留 95 GB；可选择本机任意固定 NTFS 盘（无需强制 C/D 盘）。"),
+            Field("数据与虚拟磁盘目录", root, "建议至少预留 95 GB；可选择本机任意固定 NTFS 盘（无需强制 C/D 盘）。大型 Windows ISO 建议存放在独立共享目录（如 D:\\Claudome-ISO），重建任务目录时无需重复下载。"),
             Field("快速选择本机可用 NTFS 分区", fixedNtfsDrives),
             Row(pickRootBtn = Action("选择文件夹", (_, _) => { if (busy || mediaBusy) { banner.Text = "Windows 镜像正在后台下载或读取中，此时不可修改任务目录。"; return; } if(!string.IsNullOrEmpty(state.VmId)){Notice("原任务目录已固定。新建请使用独立任务；不会移动或覆盖现有虚拟机。");return;}var d = new OpenFolderDialog(); if (d.ShowDialog() == true) root.Text = d.FolderName; }), driveQuickRow),
             Field("虚拟机名称", vmName, "使用英文字母、数字、短横线或下划线。"),
@@ -378,13 +441,177 @@ public sealed partial class SetupWindow : Window
         var labels = new[] { "电脑检查", "虚拟机与位置", "Windows 镜像", "网络节点", "本机资料", "开始安装" };
         for (int i = 0; i < labels.Length; i++)
         {
-            var target = i; var button = Action((i + 1) + "  " + labels[i], (_, _) => { if (!busy) Go(target); });
+            var target = i; var button = Action((i + 1) + "  " + labels[i], (_, _) => { if (!busy) TryGoWizardPage(target); });
             button.FontSize = 11; button.Padding = new Thickness(10, 8, 10, 8); button.BorderThickness = new Thickness(0);
             button.Background = i == index ? Accent : Surface; button.Foreground = i == index ? OnAccent : Muted;
             steps.Children.Add(button);
         }
         previous.Visibility = index == 0 ? Visibility.Collapsed : Visibility.Visible; next.Visibility = index == 5 ? Visibility.Collapsed : Visibility.Visible;
         banner.Text = mediaBusy ? "⬇ 后台正在准备 Windows 镜像 · 可先点「下一步」配置网络节点与账号" : "准备到哪一步，下次就从哪里继续。";
+        if (index == 1) RefreshStep2CollisionBanner(queryHostVms: false);
+    }
+
+    private void OnStep2IdentityFieldChanged()
+    {
+        if (string.IsNullOrEmpty(state.VmId))
+        {
+            if (consent.IsChecked == true && !ConsentScopePolicy.CanRestoreChangesConsent(state, root.Text, vmName.Text))
+                consent.IsChecked = false;
+            if (page == 1) RefreshStep2CollisionBanner(queryHostVms: false);
+        }
+    }
+
+    private WizardStepSnapshot CaptureWizardStepSnapshot()
+    {
+        var selectedPlatform = platform.SelectedValue?.ToString() ?? (ProductProfile.IsHyperVStandalone ? "hyperv" : "virtualbox");
+        var hostBlocker = ProductProfile.IsHyperVStandalone ? (Machine.HyperVStandaloneIneligibilityReason() ?? "") : "";
+        var hostEligible = string.IsNullOrEmpty(hostBlocker);
+        if (hostEligible && platform.SelectedItem is PlatformChoice pc && (!pc.Compatible || !pc.Automatic))
+        {
+            hostEligible = false;
+            hostBlocker = pc.Name + "：" + pc.Reason;
+        }
+        _ = int.TryParse(memory.Text.Trim(), out var memVal);
+        _ = int.TryParse(cpu.Text.Trim(), out var cpuVal);
+        _ = int.TryParse(disk.Text.Trim(), out var diskVal);
+        var selectedImg = windowsImages.SelectedItem as WindowsImageChoice;
+        var isoPathVal = iso.Text.Trim();
+        var mediaMatches = selectedMedia is not null &&
+            !string.IsNullOrWhiteSpace(isoPathVal) &&
+            selectedImg is not null &&
+            string.Equals(selectedMedia.Sha256, isoHash.Text.Trim(), StringComparison.OrdinalIgnoreCase);
+        var officialDlActive = mediaBusy && mediaCancellation is { IsCancellationRequested: false } &&
+            !string.IsNullOrWhiteSpace(isoUrl.Text);
+        var netSource = source.SelectedItem?.ToString() ?? "稍后配置";
+        var chainOn = source.SelectedIndex != 3 && (chain.IsChecked == true || (node.SelectedItem as ProxyNode)?.Upstream is not null);
+        var hasUpstream = (upstreamNode.SelectedItem as ProxyNode) is not null || (node.SelectedItem as ProxyNode)?.Upstream is not null;
+        var pwd = CurrentGuestPassword();
+        var hasUsablePwd = state.Options.HasUsableGuestPassword(pwd);
+        return new WizardStepSnapshot(
+            HostEligible: hostEligible,
+            HostBlockerReason: hostBlocker,
+            HasCreatedVm: !string.IsNullOrEmpty(state.VmId),
+            CurrentWorkspaceId: state.Options.WorkspaceId,
+            CurrentVmId: state.VmId,
+            Root: root.Text.Trim(),
+            VmName: vmName.Text.Trim(),
+            MemoryMb: memVal,
+            CpuCount: cpuVal,
+            DiskGb: diskVal,
+            PlatformId: selectedPlatform,
+            IsoPath: isoPathVal,
+            IsoSha256: isoHash.Text.Trim(),
+            MediaLoadedAndMatchesIso: mediaMatches,
+            SelectedImageBlocked: selectedImg?.IsHomeChinaBlocked == true,
+            WindowsLicenseChecked: license.IsChecked == true,
+            IsOfficialIsoDownloadActive: officialDlActive,
+            NetworkSource: netSource,
+            HasSelectedNode: node.SelectedItem is ProxyNode,
+            ChainEnabled: chainOn,
+            HasSelectedUpstreamNode: hasUpstream,
+            Country: country.SelectedValue?.ToString() ?? "",
+            TimeZoneId: timeZone.SelectedValue?.ToString() ?? "",
+            UserName: user.Text.Trim(),
+            HasUsablePassword: hasUsablePwd,
+            UsesMicrosoftGuestAccount: state.Options.UsesMicrosoftGuestAccount,
+            AcceptChangesChecked: consent.IsChecked == true,
+            RememberLoadedSecretsWithoutPasswordInput: !string.IsNullOrEmpty(state.VmId) && state.Options.Remember && !secretsLoaded,
+            ExistingVmNames: cachedHostVmNames,
+            ExistingVmIdsByName: cachedHostVmIdsByName);
+    }
+
+    private void RefreshStep2CollisionBanner(bool queryHostVms)
+    {
+        if (step2CollisionBanner is null || step2CollisionText is null) return;
+        if (queryHostVms && string.IsNullOrEmpty(state.VmId) && ProductProfile.IsHyperVStandalone)
+        {
+            try
+            {
+                var found = VmInventory.ListHyperVReadOnly();
+                cachedHostVmNames = found.Select(v => v.Name).Where(n => !string.IsNullOrWhiteSpace(n)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                cachedHostVmIdsByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var v in found)
+                    if (!string.IsNullOrWhiteSpace(v.Name) && !string.IsNullOrWhiteSpace(v.Id))
+                        cachedHostVmIdsByName[v.Name] = v.Id;
+            }
+            catch { }
+        }
+        var col = WizardStepValidator.InspectStep2Collision(
+            root.Text.Trim(), vmName.Text.Trim(), !string.IsNullOrEmpty(state.VmId),
+            state.Options.WorkspaceId, state.VmId, cachedHostVmNames, cachedHostVmIdsByName);
+        lastStep2Collision = col;
+        if (col is null)
+        {
+            step2CollisionBanner.Visibility = Visibility.Collapsed;
+            return;
+        }
+        step2CollisionText.Text = col.Message;
+        if (step2LoadExistingBtn is not null)
+            step2LoadExistingBtn.Visibility = !string.IsNullOrWhiteSpace(col.ExistingStatePath) ? Visibility.Visible : Visibility.Collapsed;
+        if (step2UseSuggestedBtn is not null)
+            step2UseSuggestedBtn.Content = col.Kind == Step2CollisionKind.NonEmptyDirectory
+                ? $"使用建议空目录 ({System.IO.Path.GetFileName(col.SuggestedRoot)})"
+                : $"换用新名称与目录 ({col.SuggestedVmName})";
+        step2CollisionBanner.Visibility = Visibility.Visible;
+    }
+
+    private void LoadStep2CollidingTask()
+    {
+        if (lastStep2Collision?.ExistingStatePath is not { Length: > 0 } statePath || !File.Exists(statePath))
+        {
+            LoadTask();
+            return;
+        }
+        try
+        {
+            var loaded = JsonFile.Read<SessionState>(statePath);
+            if (string.IsNullOrWhiteSpace(loaded.Options.WorkspaceId))
+                throw new SetupException("所选任务文件缺少 WorkspaceId，无法直接接管，请通过「载入已有安装任务」手动核对。");
+            var normalizedDir = ConsentScopePolicy.NormalizePath(System.IO.Path.GetDirectoryName(statePath));
+            if (!string.Equals(ConsentScopePolicy.NormalizePath(loaded.Options.Root), normalizedDir, StringComparison.OrdinalIgnoreCase))
+                throw new SetupException("任务文件内记录的目录路径与当前目录不一致，已停止自动接管，请手动核对后再载入。");
+            var err = ApplyLoadedTask(loaded, loadSecrets: loaded.Options.Remember, interactive: true);
+            if (!string.IsNullOrEmpty(err)) Notice(err);
+            var targetSection = ResolveLoadedTaskSection(state, CanEnterDesktopWorkspace());
+            if (targetSection == 1) Go(5); else Navigate(targetSection);
+        }
+        catch (Exception ex) { Notice(Redaction.SafeError(ex)); }
+    }
+
+    private void ApplyStep2SuggestedTarget()
+    {
+        if (busy || mediaBusy) { banner.Text = "Windows 镜像正在后台下载或读取中，此时不可修改任务目录。"; return; }
+        if (!string.IsNullOrEmpty(state.VmId)) return;
+        RefreshStep2CollisionBanner(queryHostVms: true);
+        if (lastStep2Collision is not { } col) return;
+        if (!string.IsNullOrWhiteSpace(col.SuggestedRoot)) root.Text = col.SuggestedRoot;
+        if (col.Kind != Step2CollisionKind.NonEmptyDirectory && !string.IsNullOrWhiteSpace(col.SuggestedVmName))
+            vmName.Text = col.SuggestedVmName;
+        RefreshStep2CollisionBanner(queryHostVms: false);
+        banner.Text = $"已切换至未占用的目标：{vmName.Text} · {root.Text}";
+    }
+
+    public void TryGoWizardPage(int target)
+    {
+        if (target <= page) { Go(target); return; }
+        if (page <= 1 && target > 1) RefreshStep2CollisionBanner(queryHostVms: true);
+        var snapshot = CaptureWizardStepSnapshot();
+        string? parallelNotice = null;
+        for (var step = page; step < target; step++)
+        {
+            var result = WizardStepValidator.ValidateStep(step, snapshot);
+            if (!result.Allowed)
+            {
+                if (step != page) Go(step);
+                if (step == 1) RefreshStep2CollisionBanner(queryHostVms: false);
+                banner.Text = result.Message;
+                Notice(result.Message);
+                return;
+            }
+            if (result.ParallelDownloadNotice) parallelNotice = result.Message;
+        }
+        Go(target);
+        if (!string.IsNullOrWhiteSpace(parallelNotice)) banner.Text = parallelNotice;
     }
     private void RefreshHost()
     {
@@ -630,6 +857,13 @@ public sealed partial class SetupWindow : Window
         o.ManualCpuConfirmed = !string.IsNullOrEmpty(state.VmId)
             ? state.Options.ManualCpuConfirmed
             : (useCustomVmConfig.IsChecked == true || o.CpuCount != SetupOptions.RecommendedCpuCount(o.PlatformId));
+        o.ConsentScope = o.AcceptChanges
+            ? ConsentScopePolicy.Capture(
+                new SessionState { VmId = state.VmId, Options = o },
+                acceptChanges: true,
+                acceptWindowsLicense: o.AcceptWindowsLicense || state.Completed.Contains("windows-started"),
+                authorizeBlockAudit: true)
+            : state.Options.ConsentScope;
         o.Validate(false); return o;
     }
     private string CurrentGuestPassword()
@@ -723,7 +957,23 @@ public sealed partial class SetupWindow : Window
                 await EnterOriginalWorkspace();
                 return;
             }
-            await Perform((o, token) => InstallOriginalTask(o, token, applyRoute, checkSavedNetwork, reconfigureGuestNetwork));
+            await Perform((opts, token) =>
+            {
+                if (reconfigureGuestNetwork)
+                {
+                    // Explicit secondary confirmation was already obtained on the current page for network/firewall reconfiguration.
+                    opts.AcceptChanges = true;
+                    if (state.Completed.Contains("windows-started") || !string.IsNullOrEmpty(state.VmId))
+                        opts.AcceptWindowsLicense = true;
+                }
+                if (checkSavedNetwork)
+                {
+                    // Read-only network inspection must never require write/install consent.
+                    opts.AcceptChanges = true;
+                    opts.AcceptWindowsLicense = true;
+                }
+                return InstallOriginalTask(opts, token, applyRoute, checkSavedNetwork, reconfigureGuestNetwork);
+            }, useSavedOptions: reconfigureGuestNetwork || checkSavedNetwork);
         }
         finally
         {
@@ -1030,7 +1280,8 @@ public sealed partial class SetupWindow : Window
         standaloneRdpWindow = null; hyperVDesktopMode = HyperVDesktopMode.None; explicitHyperVFallbackToA = false;
         desktopTimer.Stop();autoConnectDesktop=false;desktopConnectionPolicy.ResumeExplicitly();lastConsoleWindow=null;pendingConsole=null;desktopView=null;consoleHost=null;desktopTopBar=null;desktopDetailDrawer=null;desktopActionCluster=null;desktopTopBarToggle=null;desktopFullscreenButton=null;desktopTopBarCollapsed=false;desktopResumeNetworkBanner=null;desktopResumeNetworkText=null;desktopRetryNetworkBtn=null;desktopReconfigureNetworkBtn=null;fallbackVmConnectMenuItem=null;desktopGuidePanel=null;consoleIdleOverlay=null;idleWizardButton=null;desktopMaintenancePopup=null;desktopMaintenanceExpander=null;desktopStepGuideExpander=null;guideStepChoice=null;guideStepText=null;guidePhase="";
         RefreshCreationFields();taskFaulted=false;latestTaskActivity="";latestTaskDownload="";
-        consent.IsChecked = false; license.IsChecked = false;
+        consent.IsChecked = ConsentScopePolicy.CanRestoreChangesConsent(state, root.Text, vmName.Text);
+        license.IsChecked = ConsentScopePolicy.CanRestoreLicenseConsent(state, isoHash.Text, state.Options.WindowsImageIndex);
         secretsLoaded = !o.Remember || loadSecrets;
         Secrets? saved = null;
         if (loadSecrets && o.Remember)

@@ -65,6 +65,7 @@ public sealed class SetupOptions
     public bool Remember { get; set; }
     public bool AcceptChanges { get; set; }
     public bool AcceptWindowsLicense { get; set; }
+    public ConsentScopeRecord? ConsentScope { get; set; }
     public bool TestOutage { get; set; }
     public bool ManualAdsPower { get; set; } = ProductProfile.IsHyperVStandalone;
     public string WorkspaceId { get; set; } = Guid.NewGuid().ToString("N");

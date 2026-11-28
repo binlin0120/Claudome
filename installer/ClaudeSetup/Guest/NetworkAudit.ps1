@@ -142,6 +142,33 @@ function Get-ClashRuntimeSettingMismatches($Active) {
     if (-not $tunStrictRoute.ok) { $mismatches.Add("tun.strict-route: 期望 true，实际 $($tunStrictRoute.actual)") }
     return @($mismatches)
 }
+function Format-UnreviewedOutboundRules($Rules) {
+    $list = @($Rules)
+    if ($list.Count -eq 0) { return '' }
+    $items = @($list | Select-Object -First 8 | ForEach-Object {
+        $n = [string]$_.Name
+        $d = [string]$_.DisplayName
+        $ps = if ($_.PSObject.Properties['PolicyStoreSource'] -and $_.PolicyStoreSource) { " [$($_.PolicyStoreSource)]" } else { '' }
+        if ($d -and $d -ne $n) { "$n ($d)$ps" } else { "$n$ps" }
+    })
+    $more = if ($list.Count -gt 8) { " 等共 $($list.Count) 条" } else { "" }
+    return "存在 $($list.Count) 条非本任务组（ClaudeEnvironmentSetup）的启用出站放行规则：" + ($items -join '；') + $more
+}
+function Wait-ClaudeTunRouteReady([int]$TimeoutSeconds = 12) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ($true) {
+        $tun = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'ClaudeTun' -and $_.Status -eq 'Up' })
+        if ($tun.Count -eq 1) {
+            $ifIndex = if ($tun[0].PSObject.Properties['ifIndex']) { $tun[0].ifIndex } elseif ($tun[0].PSObject.Properties['InterfaceIndex']) { $tun[0].InterfaceIndex } else { $null }
+            if ($null -eq $ifIndex) { return $true }
+            $routes = @(Get-NetRoute -InterfaceIndex ([int]$ifIndex) -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0', '0.0.0.0/1', '128.0.0.0/1') })
+            $addrs = @(Get-NetIPAddress -InterfaceIndex ([int]$ifIndex) -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+            if ($routes.Count -gt 0 -and $addrs.Count -gt 0) { return $true }
+        }
+        if ([DateTime]::UtcNow -ge $deadline) { return $false }
+        Start-Sleep -Milliseconds 500
+    }
+}
 function Assert-ClashRuntime {
     $script:LastRuntimeMismatchDetail=''
     $clashHome=Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev'
@@ -183,7 +210,8 @@ function Assert-ClashRuntime {
     if(@($rules.rules).Count -ne 1 -or $rules.rules[0].type -ne 'Match' -or $rules.rules[0].proxy -ne 'Claude'){$script:LastRuntimeMismatchDetail="rules 数量=$(@($rules.rules).Count)，期望仅 1 条 MATCH,Claude";throw 'RUNTIME_ROUTE_MISMATCH'}
     if(@(Get-NetAdapter | Where-Object {$_.Name -eq 'ClaudeTun' -and $_.Status -eq 'Up'}).Count -ne 1){$script:LastRuntimeMismatchDetail='未检测到唯一状态为 Up 的 ClaudeTun 网卡';throw 'CLASH_TUN_REQUIRED'}
     if(@(Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object {-not $_.Enabled -or $_.DefaultOutboundAction -ne 'Block'}).Count){$script:LastRuntimeMismatchDetail='Windows 防火墙出站默认策略未处于全 Profile Block';throw 'FIREWALL_NOT_ENFORCED'}
-    if(@(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Outbound -Enabled True -Action Allow | Where-Object {$_.Group -ne 'ClaudeEnvironmentSetup'}).Count){$script:LastRuntimeMismatchDetail='存在非本任务组（ClaudeEnvironmentSetup）的启用出站放行规则';throw 'UNREVIEWED_OUTBOUND_ALLOW'}
+    $extraOutbound = @(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Outbound -Enabled True -Action Allow | Where-Object {$_.Group -ne 'ClaudeEnvironmentSetup'})
+    if($extraOutbound.Count){$script:LastRuntimeMismatchDetail=(Format-UnreviewedOutboundRules $extraOutbound);throw 'UNREVIEWED_OUTBOUND_ALLOW'}
     if((Get-TimeZone).Id -ne $payload.timeZoneId -or (Get-WinHomeLocation).GeoId -ne ([Globalization.RegionInfo]::new([string]$payload.country)).GeoId){$script:LastRuntimeMismatchDetail="区域或时区与任务不一致（当前时区=$((Get-TimeZone).Id)）";throw 'REGION_READBACK_FAILED'}
 }
 function Get-TraceMismatch($Trace) {
@@ -215,6 +243,11 @@ function Trace-Request([switch]$ViaClashLoopback, [switch]$ComparisonTarget) {
         $response = Invoke-WebRequest @request
     }catch{
         for($errorType=$_.Exception;$null -ne $errorType;$errorType=$errorType.InnerException){
+            if($errorType -is [Security.Authentication.AuthenticationException] -and $errorType.Message -match 'remote certificate|certificate is invalid|RemoteCertificate'){
+                throw 'TRACE_CERT_FAILED'
+            }
+        }
+        for($errorType=$_.Exception;$null -ne $errorType;$errorType=$errorType.InnerException){
             if($errorType -isnot [Net.Http.HttpRequestException]){continue}
             switch([string]$errorType.HttpRequestError){
                 'NameResolutionError' {throw 'TRACE_DNS_FAILED'}
@@ -233,23 +266,29 @@ function Trace-Request([switch]$ViaClashLoopback, [switch]$ComparisonTarget) {
     return $fields
 }
 function Read-GuestTrace {
-    try { return (Trace-Request) }
-    catch {
-        $primaryError = $_.Exception.Message
-        if ($primaryError -in @('TRACE_TLS_FAILED','TRACE_CONNECT_FAILED')) {
-            Start-Sleep -Seconds 2
-            try { return (Trace-Request) }
-            catch {
-                $primaryError = $_.Exception.Message
+    $primaryError = ''
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        try { return (Trace-Request) }
+        catch {
+            $primaryError = $_.Exception.Message
+            # Never retry certificate validation errors or non-transient protocol/DNS failures.
+            if ($primaryError -eq 'TRACE_CERT_FAILED') { throw }
+            if ($primaryError -in @('TRACE_TLS_FAILED','TRACE_CONNECT_FAILED')) {
+                if ($attempt -lt 2) {
+                    if (Get-Command Wait-ClaudeTunRouteReady -ErrorAction SilentlyContinue) { $null = Wait-ClaudeTunRouteReady 4 }
+                    Start-Sleep -Seconds 2
+                    continue
+                }
                 if ($primaryError -ne 'TRACE_CONNECT_FAILED') { throw }
+                break
             }
+            if ($primaryError -in @('TRACE_HTTP_FAILED','TRACE_INCOMPLETE')) { break }
+            throw
         }
-        elseif ($primaryError -notin @('TRACE_HTTP_FAILED','TRACE_INCOMPLETE')) { throw }
-
-        # Fallback probe only on HTTP/edge instability so transient single-endpoint failures recover cleanly.
-        try { return (Trace-Request -ComparisonTarget) }
-        catch { throw $primaryError }
     }
+    # Fallback probe only on HTTP/edge/connect instability so transient single-endpoint failures recover cleanly.
+    try { return (Trace-Request -ComparisonTarget) }
+    catch { throw $primaryError }
 }
 # Called only after the guarded TUN check fails. An HTTP response over the same
 # verified Clash instance proves the alternate path reached the HTTPS layer.
@@ -577,6 +616,7 @@ function Wait-ClashRecoveryReady([int]$TimeoutSeconds = 45) {
     do {
         try {
             Assert-ClashRuntime
+            if (Get-Command Wait-ClaudeTunRouteReady -ErrorAction SilentlyContinue) { $null = Wait-ClaudeTunRouteReady 8 }
             return
         } catch {
             if ([DateTime]::UtcNow -ge $deadline -or $_.Exception.Message -notin $transient) { throw }

@@ -12,8 +12,12 @@ public sealed partial class SetupWindow
     {
         var image=windowsImages.SelectedItem as WindowsImageChoice;
         var platformName=(platform.SelectedItem as PlatformChoice)?.Name??"所选虚拟机软件";
-        var scope=$"我已查看组件来源与许可，同意准备 {platformName}，创建本任务的虚拟机并安装{(image is null?"待识别的系统（需先读取镜像版本）":image.Name+" x64")}及来宾环境；所需主机设置会单独说明并确认。";
-        if(((TextBlock)consent.Content).Text!=scope)consent.IsChecked=false;
+        var scope=$"我已查看组件来源与许可，同意准备 {platformName}，创建本任务的虚拟机并安装{(image is null?"待识别的系统（需先读取镜像版本）":image.Name+" x64")}及来宾环境（含新建机开启来宾 Windows 防火墙/WFP 丢包审核日志以完成防泄漏验真）；所需主机设置会单独说明并确认。";
+        if(((TextBlock)consent.Content).Text!=scope)
+        {
+            if (!ConsentScopePolicy.CanRestoreChangesConsent(state, root.Text, vmName.Text))
+                consent.IsChecked=false;
+        }
         ((TextBlock)consent.Content).Text=scope;
         var homeChinaBlocked = image?.IsHomeChinaBlocked == true;
         if (homeChinaBlocked) license.IsChecked = false;

@@ -153,7 +153,7 @@ def main():
     parser.add_argument("--publish", action="store_true")
     args = parser.parse_args()
     edition = args.edition
-    version = args.version or ("0.5.0" if edition == "hyperv" else "0.4.10")
+    version = args.version or ("0.5.1" if edition == "hyperv" else "0.4.10")
     edition_props = [f"-p:ClaudomeEdition={edition}", f"-p:Version={version}"]
     is_hyperv = edition == "hyperv"
     edition_artifacts = ARTIFACTS / "hyperv" if is_hyperv else ARTIFACTS
@@ -249,6 +249,52 @@ def main():
                 publish_dir,
                 edition_artifacts,
             )
+            setup_exe_sha = None
+            setup_exe_path = None
+            if is_hyperv:
+                payload_dir = edition_artifacts / "setup-payload"
+                if payload_dir.exists():
+                    shutil.rmtree(payload_dir)
+                payload_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(zip_path, payload_dir / "payload.zip")
+                payload_meta = {
+                    "Version": version,
+                    "Channel": "hyperv",
+                    "ProductName": "Claudome Hyper-V",
+                    "ZipName": zip_name,
+                    "ZipSha256": zip_sha,
+                    "ExeSha256": exe_sha,
+                    "ReleaseFiles": release_files,
+                }
+                (payload_dir / "payload-metadata.json").write_text(
+                    json.dumps(payload_meta, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                installer_proj = BASE / "Claudome.Installer" / "Claudome.Installer.csproj"
+                setup_publish_dir = edition_artifacts / "Claudome-Setup-publish"
+                if setup_publish_dir.exists():
+                    shutil.rmtree(setup_publish_dir)
+                run([
+                    args.dotnet, "publish", installer_proj, "-c", "Release",
+                    *edition_props,
+                    f"-p:SetupPayloadZip={payload_dir / 'payload.zip'}",
+                    f"-p:SetupPayloadMeta={payload_dir / 'payload-metadata.json'}",
+                    "--nologo", "-o", setup_publish_dir,
+                ], BASE)
+                setup_exe_path = edition_artifacts / "Claudome-Setup.exe"
+                shutil.copy2(setup_publish_dir / "Claudome-Setup.exe", setup_exe_path)
+                setup_exe_sha = hashlib.sha256(setup_exe_path.read_bytes()).hexdigest().lower()
+                # Verify Claudome-Setup.exe embedded payload matches published ZIP and EXE byte-for-byte.
+                inspect_out = edition_artifacts / "setup-payload-inspect.json"
+                run([setup_exe_path, "--inspect-payload", inspect_out], BASE)
+                inspected = json.loads(inspect_out.read_text(encoding="utf-8"))
+                if not inspected.get("zipMatch") or inspected.get("liveZipSha256") != zip_sha or inspected.get("ExeSha256") != exe_sha:
+                    raise RuntimeError(f"Claudome-Setup.exe embedded payload mismatch: {inspected}")
+                (edition_artifacts / "SHA256SUMS.txt").write_text(
+                    f"{zip_sha}  {zip_name}\n{exe_sha}  Claudome.exe\n{setup_exe_sha}  Claudome-Setup.exe\n",
+                    encoding="utf-8",
+                )
+                logging.info("Published verified setup installer: %s (%s)", setup_exe_path, setup_exe_sha)
             logging.info("Published verified package: %s (%s)", zip_path, zip_sha)
         logging.info("Build complete. Live boundary checks are required before VM start; physical VM acceptance has not been run.")
         return 0

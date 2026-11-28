@@ -426,6 +426,34 @@ public sealed partial class SetupWindow
             Content = advancedContent
         };
 
+        var hasNetworkIssue = !connected ||
+            p.Exit.Status is CheckStatus.Failed or CheckStatus.Unverified ||
+            p.Dns.Status is CheckStatus.Failed or CheckStatus.Unverified ||
+            p.Boundary.Status is CheckStatus.Failed or CheckStatus.Unverified;
+        var hostTunWarning = HostTunAdvisory.Build(hostNet, hasNetworkIssue);
+        if (hostTunWarning is not null)
+        {
+            var tunCard = new Border
+            {
+                Name = "HostTunAdvisoryBanner",
+                Background = Pale,
+                BorderBrush = hostTunWarning.IsProminent ? Accent : Line,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(10, 8, 10, 8),
+                Margin = new Thickness(0, 0, 0, 8),
+                Child = new StackPanel
+                {
+                    Children =
+                    {
+                        Text(hostTunWarning.Title, 12, false),
+                        Text(hostTunWarning.Message, 11.5)
+                    }
+                }
+            };
+            return Card(topDock, tunCard, autoRows, browserRow, Row(finishBtn, Action("进入桌面", (_, _) => Navigate(7))), advancedExpander);
+        }
+
         return Card(topDock, autoRows, browserRow, Row(finishBtn, Action("进入桌面", (_, _) => Navigate(7))), advancedExpander);
     }
 
@@ -551,6 +579,7 @@ public sealed partial class SetupWindow
                 state.Stage = "已完成设置，可进入虚拟机";
                 state.Status = "设置已完成";
             });
+            desktopTopBarCollapsed = true;
             Navigate(2);
         }
         catch (Exception ex) { Notice(Redaction.SafeError(ex)); }

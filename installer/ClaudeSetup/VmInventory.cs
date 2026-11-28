@@ -73,6 +73,11 @@ public static class VmInventory
         if (!File.Exists(file) || new FileInfo(file).Length > 1024*1024) throw new SetupException("VMware 注册清单暂不可核验，旧盘清理待处理。");
         return ParseWorkstationInventory(File.ReadAllText(file)).Select(x=>x.Location).ToList();
     }
+    public static List<ExistingVm> ListHyperVReadOnly()
+    {
+        try { return ReadHyperV(); }
+        catch { return []; }
+    }
     private static List<ExistingVm> ReadHyperV()
     {
         object? locator = null, services = null, results = null;

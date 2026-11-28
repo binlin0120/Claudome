@@ -176,6 +176,7 @@ public static class LegacyMigration
     private static readonly HashSet<string> TransientFileNames = new(StringComparer.OrdinalIgnoreCase)
     {
         MigrationLockFileName,
+        InstallationManager.DirectoryMutationLockFileName,
         MigrationTransactionFileName,
         MigrationReceiptFileName,
         MigrationRollbackReceiptFileName,
@@ -598,7 +599,8 @@ public static class LegacyMigration
         if (SelfUpdater.TryGetPendingUpdateBlocker(targetDir, out var pendingBlocker))
             throw new SetupException($"目标旧版目录存在未收尾的更新状态，请先处理后再迁移：{pendingBlocker}");
 
-        // Hard Gate 2: Acquire exclusive migration lock & confirm target EXE is not running/locked.
+        // Hard Gate 2: Acquire shared cross-process directory mutation lock + exclusive migration lock.
+        using var sharedDirLock = InstallationManager.AcquireDirectoryMutationLock(targetDir);
         var lockPath = Path.Combine(targetDir, MigrationLockFileName);
         FileStream? lockStream = null;
         try
@@ -804,6 +806,7 @@ public static class LegacyMigration
                 preservedLegacyVmTasks = plan.LegacyVmTasks,
                 summary
             });
+            LegacyMigrationBackupCleanup.RegisterCompletedReceipt(receiptPath, hyperVAppDataDir);
             TryDeleteFile(txPath);
 
             return new LegacyMigrationResult(

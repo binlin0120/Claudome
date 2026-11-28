@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <AssemblyName>Claudome-Setup</AssemblyName>
+    <Title>Claudome 安装程序</Title>
+    <Product>Claudome Setup</Product>
+    <Description>Claudome 独立安全工作区安装与维护程序</Description>
+    <Authors>Claudome</Authors>
+    <Version Condition="'$(Version)' == ''">0.5.1</Version>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\ClaudeSetup\Brand\Claudome.ico</ApplicationIcon>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <SelfContained>true</SelfContained>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <DebugType>embedded</DebugType>
+    <SetupPayloadZip Condition="'$(SetupPayloadZip)' == ''">..\artifacts\hyperv\setup-payload\payload.zip</SetupPayloadZip>
+    <SetupPayloadMeta Condition="'$(SetupPayloadMeta)' == ''">..\artifacts\hyperv\setup-payload\payload-metadata.json</SetupPayloadMeta>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Claudome.Core\Claudome.Core.csproj" />
+    <EmbeddedResource Include="$(SetupPayloadZip)" LogicalName="ClaudomeSetup.Payload.zip" Condition="Exists('$(SetupPayloadZip)')" />
+    <EmbeddedResource Include="$(SetupPayloadMeta)" LogicalName="ClaudomeSetup.payload-metadata.json" Condition="Exists('$(SetupPayloadMeta)')" />
+  </ItemGroup>
+</Project>

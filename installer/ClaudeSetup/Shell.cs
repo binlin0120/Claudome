@@ -329,7 +329,7 @@ public sealed partial class SetupWindow
         var bannerPill = new Border { Background = Surface, BorderBrush = Line, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(12), Padding = new Thickness(12, 4, 12, 4), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 14, 0), Child = banner };
         bottom.Children.Add(bannerPill);
         var prev = Action("上一步", (_, _) => Go(Math.Max(0, page - 1)));
-        var after = Action("下一步  →", (_, _) => Go(Math.Min(5, page + 1)), true);
+        var after = Action("下一步  →", (_, _) => TryGoWizardPage(Math.Min(5, page + 1)), true);
         footer.Children.Add(prev); footer.Children.Add(after);
         Grid.SetColumn(footer, 1); bottom.Children.Add(footer);
 

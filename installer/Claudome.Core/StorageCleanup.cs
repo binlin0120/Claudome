@@ -11,6 +11,7 @@ public enum BackupCategory
     ProgramUpdate,
     TaskCheckpoint,
     RouteConfig,
+    LegacyMigrationBackup,
     UserArchives,
     ProtectedAssets
 }
@@ -163,7 +164,8 @@ public sealed record StorageCleanupContext(
     string? ActiveRouteRevision = null,
     string? PreviousRouteRevision = null,
     string? ExpectedPlatformId = null,
-    string? ExpectedPackagePrefix = null)
+    string? ExpectedPackagePrefix = null,
+    IReadOnlyList<string>? MigrationReceiptDirectories = null)
 {
     public static string DefaultRegistryPath =>
         Path.Combine(ProductProfile.AppDataDirectory, "backup-registry.json");
@@ -181,6 +183,7 @@ public static class StorageCleanupService
         BackupCategory.ProgramUpdate => "程序更新备份与暂存",
         BackupCategory.TaskCheckpoint => "任务检查点备份",
         BackupCategory.RouteConfig => "线路与配置变更备份",
+        BackupCategory.LegacyMigrationBackup => "旧版迁移备份（手动）",
         BackupCategory.UserArchives => "用户选择的交付 ZIP / 导出包",
         BackupCategory.ProtectedAssets => "受保护资产（不纳入自动轮换）",
         _ => category.ToString()
@@ -340,6 +343,7 @@ public static class StorageCleanupService
 
         InspectProgramUpdateItems(context, registry, AddItem);
         InspectWorkspaceItems(context, registry, AddItem);
+        InspectLegacyMigrationBackups(context, AddItem);
         if (!string.IsNullOrWhiteSpace(context.ArchiveDirectory))
             InspectUserArchiveDirectory(context, settings, AddItem);
 
@@ -352,7 +356,7 @@ public static class StorageCleanupService
         string scopeId,
         StorageCleanupContext context)
     {
-        if (category is BackupCategory.UserArchives or BackupCategory.ProtectedAssets)
+        if (category is BackupCategory.LegacyMigrationBackup or BackupCategory.UserArchives or BackupCategory.ProtectedAssets)
             return new(DateTime.UtcNow, true, CategoryTitle(category), 0, 0, 0, 0, [], [], ["该类别不支持自动清理"]);
 
         var settings = CleanupSettings.Load(context.EffectiveSettingsPath);
@@ -443,8 +447,29 @@ public static class StorageCleanupService
                             continue;
                         }
                     }
+                    if (item.Category == BackupCategory.LegacyMigrationBackup)
+                    {
+                        var receipt = LegacyMigrationBackupCleanup.TryParseReceipt(item.ScopeId, out var parseErr);
+                        if (receipt is null)
+                        {
+                            skippedReasons.Add($"{item.DisplayName}：{parseErr ?? "迁移回执不可读"}，已保留");
+                            continue;
+                        }
+                        if (LegacyMigrationBackupCleanup.IsLegacyBackupInUse(item.Path, receipt.TargetDirectory, receipt.TransactionId, out var inUseReason))
+                        {
+                            skippedReasons.Add($"{item.DisplayName}：{inUseReason}");
+                            continue;
+                        }
+                        if (!LegacyMigrationBackupCleanup.VerifyBackupOwnershipAndContent(receipt, context.AppDirectory, context.WorkspaceRoots, out var anomaly))
+                        {
+                            skippedReasons.Add($"{item.DisplayName}：{anomaly}");
+                            continue;
+                        }
+                    }
                     var actualSize = MeasureDirectoryBytes(item.Path);
                     Directory.Delete(item.Path, recursive: true);
+                    if (item.Category == BackupCategory.LegacyMigrationBackup)
+                        LegacyMigrationBackupCleanup.MarkReceiptBackupCleaned(item.ScopeId, item.Path, actualSize);
                     freedBytes += actualSize;
                     deletedNames.Add(item.DisplayName);
                     deletedPaths.Add(SafeNormalizePath(item.Path));
@@ -989,6 +1014,73 @@ public static class StorageCleanupService
         }
     }
 
+    private static DateTime SafeGetLastWriteUtc(string path)
+    {
+        try { return File.Exists(path) ? File.GetLastWriteTimeUtc(path) : DateTime.UtcNow; }
+        catch { return DateTime.UtcNow; }
+    }
+
+    private static DateTime SafeGetDirWriteUtc(string path)
+    {
+        try { return Directory.Exists(path) ? Directory.GetLastWriteTimeUtc(path) : DateTime.UtcNow; }
+        catch { return DateTime.UtcNow; }
+    }
+
+    private static void InspectLegacyMigrationBackups(StorageCleanupContext context, Action<CleanupCandidate> add)
+    {
+        foreach (var receiptPath in LegacyMigrationBackupCleanup.DiscoverReceiptPaths(context))
+        {
+            var receipt = LegacyMigrationBackupCleanup.TryParseReceipt(receiptPath, out var parseError);
+            if (receipt is null)
+            {
+                add(MakeFileCandidate(
+                    BackupCategory.LegacyMigrationBackup, "旧版迁移回执", receiptPath, "回执异常",
+                    receiptPath, 0, SafeGetLastWriteUtc(receiptPath), CleanupItemStatus.Retained,
+                    parseError ?? "迁移回执异常，已保留", canSelect: false, Path.GetDirectoryName(receiptPath) ?? receiptPath));
+                continue;
+            }
+            if (receipt.AlreadyCleaned)
+            {
+                add(MakeFileCandidate(
+                    BackupCategory.LegacyMigrationBackup, "旧版迁移回执（已清理）", receiptPath, $"旧版 v{receipt.PreviousVersion}",
+                    receiptPath, 0, SafeGetLastWriteUtc(receiptPath), CleanupItemStatus.Retained,
+                    receipt.CleanedSummary + "（原回执已保留，不再显示失效旧版入口）",
+                    canSelect: false, Path.GetDirectoryName(receiptPath) ?? receiptPath));
+                continue;
+            }
+
+            var authRoot = Path.GetDirectoryName(receipt.BackupDirectory) ?? receipt.BackupDirectory;
+            var size = Directory.Exists(receipt.BackupDirectory) ? MeasureDirectoryBytes(receipt.BackupDirectory) : 0;
+            var mtime = Directory.Exists(receipt.BackupDirectory) ? SafeGetDirWriteUtc(receipt.BackupDirectory) : SafeGetLastWriteUtc(receiptPath);
+            var scopeLabel = $"旧版 v{receipt.PreviousVersion}";
+
+            if (LegacyMigrationBackupCleanup.IsLegacyBackupInUse(receipt.BackupDirectory, receipt.TargetDirectory, receipt.TransactionId, out var inUseReason))
+            {
+                add(MakeDirCandidate(
+                    BackupCategory.LegacyMigrationBackup, "旧版迁移到专线版", receiptPath, scopeLabel,
+                    receipt.BackupDirectory, size, mtime, CleanupItemStatus.InUse,
+                    inUseReason, canSelect: false, authRoot));
+                continue;
+            }
+            if (!LegacyMigrationBackupCleanup.VerifyBackupOwnershipAndContent(receipt, context.AppDirectory, context.WorkspaceRoots, out var anomaly))
+            {
+                add(MakeDirCandidate(
+                    BackupCategory.LegacyMigrationBackup, "旧版迁移到专线版", receiptPath, scopeLabel,
+                    receipt.BackupDirectory, size, mtime, CleanupItemStatus.Retained,
+                    anomaly, canSelect: false, authRoot));
+                continue;
+            }
+            var legacyVmHint = receipt.PreservedLegacyVmLabels.Count > 0
+                ? $"（回执关联旧任务：{string.Join("、", receipt.PreservedLegacyVmLabels)}；若仍需用旧版打开 VirtualBox/VMware 任务请保留）"
+                : "（若仍需用旧版打开 VirtualBox/VMware 任务请保留）";
+            add(MakeDirCandidate(
+                BackupCategory.LegacyMigrationBackup, "旧版迁移到专线版", receiptPath, scopeLabel,
+                receipt.BackupDirectory, size, mtime, CleanupItemStatus.Cleanable,
+                $"已核验归属的旧多线路 v{receipt.PreviousVersion} 程序备份（默认不勾选）。清理后将失去该旧版启动与回退入口，新程序与全部任务磁盘保留{legacyVmHint}",
+                canSelect: true, authRoot));
+        }
+    }
+
     private static List<CleanupCategorySummary> BuildCategorySummaries(string platformId, List<CleanupCandidate> items)
     {
         var order = new[]
@@ -996,6 +1088,7 @@ public static class StorageCleanupService
             BackupCategory.ProgramUpdate,
             BackupCategory.TaskCheckpoint,
             BackupCategory.RouteConfig,
+            BackupCategory.LegacyMigrationBackup,
             BackupCategory.UserArchives,
             BackupCategory.ProtectedAssets
         };
@@ -1006,6 +1099,8 @@ public static class StorageCleanupService
             var note = cat switch
             {
                 BackupCategory.ProgramUpdate when platformId == "mac" && group.Count == 0 => "Mac 预览版暂未接入 Windows 原地 EXE 替换，当前无本机更新备份",
+                BackupCategory.LegacyMigrationBackup when group.Count == 0 => "默认不勾选且从不自动清理；仅按已完成的旧版迁移回执识别",
+                BackupCategory.LegacyMigrationBackup => "默认不勾选；清理后将失去该份旧版启动与回退入口，仅处理选中备份，新程序与任务全保留",
                 BackupCategory.UserArchives when group.Count == 0 => "需由用户先点击「选择历史包目录预览」显式选取目录，从不自动扫描与删除",
                 BackupCategory.ProtectedAssets => "虚拟机、虚拟磁盘、ISO 与活动配置始终受保护",
                 _ => ""

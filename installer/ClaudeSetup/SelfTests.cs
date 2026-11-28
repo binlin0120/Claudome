@@ -39,6 +39,7 @@ public static class SelfTests
         await DesktopRecoveryTests.Run(Check,root);
         await BootstrapTests.Run(Check,root);
         await NetworkSniTests.Run(Check,root);
+        await InstallerAndNineFixTests.Run(Check, root);
         await Check("clipboard-transfers-unicode-multiline-and-checks-operation-identity", () => Sync(() => {
             const string text = "汉字 / English / 😀\r\n第二行\t!@#\n";
             const string runId = "c10b2def939a4a3480262dff0e95cb4c";

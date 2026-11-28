@@ -72,6 +72,7 @@ try {
         if($_.Exception.Message -match '^(PERSISTED_PROFILE_|CLASH_(TUN|SERVICE)|RUNTIME_|FIREWALL_|UNREVIEWED_|REGION_READBACK|PHYSICAL_INTERFACE_AMBIGUOUS)'){$report.runtimeCode='MISMATCH'}
         throw
     }
+    if(-not ($Quick -or $payload.quick)){ $null = Wait-ClaudeTunRouteReady 6 }
     $trace=Read-GuestTrace
     $report.exitCode=Get-TraceMismatch $trace
     if($report.exitCode){throw 'EXIT_MISMATCH'}

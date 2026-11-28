@@ -4,7 +4,7 @@ $ErrorActionPreference='Stop'
 $progressPreference='SilentlyContinue'
 if([IO.Path]::GetFileName($PayloadPath) -cnotmatch '^payload-([0-9a-f]{32})\.json$'){exit 2}
 $runId=$Matches[1]
-$report=[ordered]@{schema=2;runId=$runId;vmId='';workspaceId='';pendingActions=@();clashConfigured=$false;clashServiceRunning=$false;browserRuntimePassed=$false;browserReopenPassed=$false;translationPassed=$false;browserProfileConfigured=$false;browserWindowOpened=$false;softwareInstalled=$false;regionConfigured=$false;networkConfigured=$false;networkPassed=$false;outagePassed=$false;browserAcceptance='needs-user-action';code='NOT_COMPLETED';step='核对来宾身份';installerExitCode=$null;traceTlsPath='';traceComparison='';bootUtc='';clashRuntimePassed=$false;runtimeCode='';runtimeMismatchDetail='';exitCode='';dnsCode='';outageCode='';outageStage='';outageBlockedVerified=$false;outageRecoveryVerified=$false;outageTested=$false;browserExitPassed=$false}
+$report=[ordered]@{schema=2;runId=$runId;vmId='';workspaceId='';pendingActions=@();clashConfigured=$false;clashServiceRunning=$false;browserRuntimePassed=$false;browserReopenPassed=$false;translationPassed=$false;browserProfileConfigured=$false;browserWindowOpened=$false;softwareInstalled=$false;regionConfigured=$false;networkConfigured=$false;networkPassed=$false;outagePassed=$false;browserAcceptance='needs-user-action';code='NOT_COMPLETED';step='核对来宾身份';installerExitCode=$null;traceTlsPath='';traceComparison='';bootUtc='';clashRuntimePassed=$false;runtimeCode='';runtimeMismatchDetail='';exitCode='';dnsCode='';blockAuditCode='';outageCode='';outageStage='';outageBlockedVerified=$false;outageRecoveryVerified=$false;outageTested=$false;browserExitPassed=$false}
 $root='C:\ProgramData\ClaudeEnvironment'
 $reportPath=Join-Path (Split-Path $PayloadPath) ('guest-result-'+$runId+'.json')
 $useChildReport=$false
@@ -147,11 +147,19 @@ try {
             }
         }else{Configure-Clash}
         if(-not $browserOnly){
-            # Recheck installer-created outbound permissions after both applications exist.
-            $additional=@(Get-NetFirewallRule -PolicyStore PersistentStore -Direction Outbound -Enabled True -Action Allow | Where-Object {$_.Group -ne 'ClaudeEnvironmentSetup'})
-            Save-DisabledOutboundRules (Join-Path $root 'disabled-outbound-rules.json') $additional
-            $additional | Disable-NetFirewallRule
-            if(@(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Outbound -Enabled True -Action Allow | Where-Object {$_.Group -ne 'ClaudeEnvironmentSetup'}).Count){throw 'UNREVIEWED_OUTBOUND_ALLOW'}
+            if(-not $payload.resumeNetwork){
+                # Recheck installer-created or OS-created outbound permissions after both applications exist.
+                $additional=@(Get-NetFirewallRule -PolicyStore PersistentStore -Direction Outbound -Enabled True -Action Allow | Where-Object {$_.Group -ne 'ClaudeEnvironmentSetup'})
+                if($additional.Count){
+                    Save-DisabledOutboundRules (Join-Path $root 'disabled-outbound-rules.json') $additional
+                    $additional | Disable-NetFirewallRule
+                }
+            }
+            $activeExtra=@(Get-NetFirewallRule -PolicyStore ActiveStore -Direction Outbound -Enabled True -Action Allow | Where-Object {$_.Group -ne 'ClaudeEnvironmentSetup'})
+            if($activeExtra.Count){
+                $script:LastRuntimeMismatchDetail=(Format-UnreviewedOutboundRules $activeExtra)
+                throw 'UNREVIEWED_OUTBOUND_ALLOW'
+            }
             Set-GuestStep '核对 Clash 生效配置与出站规则'
             $deadline=[DateTime]::UtcNow.AddSeconds(30)
             do{
@@ -161,11 +169,23 @@ try {
                     Start-Sleep -Seconds 2
                 }
             }while($true)
+            if(-not $payload.resumeNetwork){
+                # Final authorized sweep in case background OS tasks added outbound allow rules during startup.
+                $lateExtra=@(Get-NetFirewallRule -PolicyStore PersistentStore -Direction Outbound -Enabled True -Action Allow | Where-Object {$_.Group -ne 'ClaudeEnvironmentSetup'})
+                if($lateExtra.Count){
+                    Save-DisabledOutboundRules (Join-Path $root 'disabled-outbound-rules.json') $lateExtra
+                    $lateExtra | Disable-NetFirewallRule
+                }
+                if($payload.enableBlockAudit -eq $true){
+                    $report.blockAuditCode = Enable-GuestBlockAudit
+                }
+            }
         }
         $report.clashConfigured=$true
         $report.bootUtc=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('O')
         Assert-ClashRuntime
         Assert-TaskFirewallSurface
+        $null = Wait-ClaudeTunRouteReady 12
         $report.clashRuntimePassed=$true
         Set-GuestStep '检查来宾 HTTPS 并核对代理出口'
         try{$trace=Read-GuestTrace}
@@ -223,7 +243,7 @@ try {
     $known+=@('VC_RUNTIME_RESOURCE_MISSING','VC_RUNTIME_INSTALL_WAITING','VC_RUNTIME_RESTART_REQUIRED','VC_RUNTIME_INSTALL_FAILED','VC_RUNTIME_READBACK_FAILED','CLASH_SERVICE_INSTALL_WAITING','CLASH_SERVICE_INSTALLER_MISSING')
     $known+=@('CLASH_CONFIG_WRITE_FAILED','CLASH_CONFIG_BACKUP_FAILED','CLASH_STARTUP_REGISTRATION_FAILED','CLASH_STARTUP_VALUE_CONFLICT')
     $known+=@('GUEST_INPUT_UNREADABLE','GUEST_INPUT_MISMATCH','GUEST_CONFIG_BUSY','GUEST_ELEVATION_CANCELLED','GUEST_ELEVATION_FAILED','GUEST_ELEVATED_REPORT_MISSING')
-    $known+=@('CLASH_SERVICE_START_FAILED','CLASH_SERVICE_NOT_RUNNING','CLASH_APP_LAUNCH_FAILED','CLASH_SERVICE_CORE_REQUIRED','CLASH_CORE_HASH_MISMATCH','CLASH_CONTROLLER_UNAVAILABLE','RUNTIME_CONTROLLER_NOT_LOCAL','RUNTIME_CONFIG_NOT_LOCATED','RUNTIME_CONFIG_OUT_OF_SCOPE','RUNTIME_NETWORK_SETTINGS_MISMATCH','RUNTIME_ROUTE_MISMATCH','PERSISTED_PROFILE_CHANGED','PERSISTED_PROFILE_NOT_SELECTED','TRACE_DNS_FAILED','TRACE_TLS_FAILED','TRACE_CONNECT_FAILED','TRACE_HTTP_FAILED','TRACE_HTTP_PROTOCOL_FAILED','TRACE_PROXY_TUNNEL_FAILED')
+    $known+=@('CLASH_SERVICE_START_FAILED','CLASH_SERVICE_NOT_RUNNING','CLASH_APP_LAUNCH_FAILED','CLASH_SERVICE_CORE_REQUIRED','CLASH_CORE_HASH_MISMATCH','CLASH_CONTROLLER_UNAVAILABLE','RUNTIME_CONTROLLER_NOT_LOCAL','RUNTIME_CONFIG_NOT_LOCATED','RUNTIME_CONFIG_OUT_OF_SCOPE','RUNTIME_NETWORK_SETTINGS_MISMATCH','RUNTIME_ROUTE_MISMATCH','PERSISTED_PROFILE_CHANGED','PERSISTED_PROFILE_NOT_SELECTED','TRACE_DNS_FAILED','TRACE_TLS_FAILED','TRACE_CERT_FAILED','TRACE_CONNECT_FAILED','TRACE_HTTP_FAILED','TRACE_HTTP_PROTOCOL_FAILED','TRACE_PROXY_TUNNEL_FAILED')
     $known+=@('VBOX_DHCP_RULE_FAILED','VBOX_DHCP_NOT_ENABLED','VBOX_DHCP_LEASE_NOT_READY')
     if($report.runtimeCode -eq 'MISMATCH' -and $_.Exception.Message -match '^FIREWALL_[A-Z_]+$'){$known+=@($_.Exception.Message)}
     if($_.Exception.Message -in $known){$report.code=$_.Exception.Message}else{$report.code='GUEST_STEP_FAILED'}

@@ -259,9 +259,10 @@ public sealed partial class SetupWindow
             nativeClipboardButton.Content = directOn ? "关闭直贴纯文本剪贴板" : "开启直贴纯文本剪贴板";
             nativeClipboardStatus.Text = status ?? (directOn
                 ? (hyperVDirectClipboardConnected
-                    ? "B 路线双向纯文本直贴已连接（可直接 Ctrl+C / Ctrl+V；严格屏蔽文件、图片、磁盘与宿主增强会话）。"
-                    : "B 路线双向纯文本直贴已开启（待受控网络与来宾桌面就绪后自动连通；仅纯文本，不改宿主全局增强会话）。")
+                    ? "纯文本剪贴板已就绪（可直接 Ctrl+C / Ctrl+V；严格屏蔽文件、图片、磁盘与宿主增强会话）。"
+                    : "纯文本剪贴板正在连接（待受控网络与来宾桌面就绪后自动连通；仅纯文本，不改宿主全局增强会话）。")
                 : "已关闭 B 路线直贴纯文本剪贴板（所有设备与文件保持隔离）。需要时可随时重新开启或使用手动传送纯文本。");
+            UpdateDesktopClipboardBadge(status);
             return;
         }
         var allowed = WantsNativeClipboard(state);
@@ -273,6 +274,7 @@ public sealed partial class SetupWindow
                     : "已设为允许双向剪贴板，等待来宾策略和增强会话设置核验。可使用手动传送纯文本。")
                 : "本任务的双向剪贴板设置已关闭。如原会话仍在使用，请重连到基本会话。")
             : (allowed ? "来宾工具就绪后自动开启双向剪贴板。" : "双向剪贴板已关闭。"));
+        UpdateDesktopClipboardBadge(status);
     }
 
     internal static bool AreHyperVClipboardSettingsVerified(bool guestReady, bool hostEnhanced, bool hvSocket, bool guestPolicyVerified) =>

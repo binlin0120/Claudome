@@ -135,7 +135,28 @@ public sealed partial class SetupWindow
     private HyperVStandaloneRdpWindow? standaloneRdpWindow;
     private HyperVDesktopMode hyperVDesktopMode = HyperVDesktopMode.None;
     private bool explicitHyperVFallbackToA;
+    private string autoSwitchedToRouteBVmId = "";
+    private bool autoSwitchingToRouteB;
+    private Button? desktopClipboardBadge;
     private readonly SemaphoreSlim desktopHandoffGate = new(1, 1);
+
+    internal static bool ShouldAutoHandoverFromAToB(
+        string platformId,
+        bool guestReady,
+        bool explicitFallbackToA,
+        bool isAttachedA,
+        bool isRouteBConnected,
+        string currentVmId,
+        string alreadySwitchedVmId,
+        bool busyClosingOrShuttingDown) =>
+        platformId == "hyperv" &&
+        guestReady &&
+        !explicitFallbackToA &&
+        isAttachedA &&
+        !isRouteBConnected &&
+        !string.IsNullOrEmpty(currentVmId) &&
+        !string.Equals(currentVmId, alreadySwitchedVmId, StringComparison.OrdinalIgnoreCase) &&
+        !busyClosingOrShuttingDown;
     private Button? fallbackVmConnectMenuItem;
     private bool fittingVBoxDisplay;
     private readonly HyperVDisplayFitTracker hyperVDisplayFit = new();
@@ -313,6 +334,20 @@ public sealed partial class SetupWindow
             desktopFullscreenButton = Action("⛶ 全屏", (_, _) => ToggleDesktopFullscreen());
             desktopFullscreenButton.Name = "DesktopFullscreenButton";
             desktopFullscreenButton.ToolTip = "切换 Claudome 内嵌桌面全屏（按 Esc 退出）";
+            desktopClipboardBadge = Action("剪贴板：待连接", (_, _) =>
+            {
+                if (state.Options.DirectClipboardDisabled)
+                {
+                    if (desktopMaintenancePopup is not null) desktopMaintenancePopup.IsOpen = true;
+                    return;
+                }
+                StartHyperVDirectClipboardSync(state.VmId);
+            });
+            desktopClipboardBadge.Name = "DesktopClipboardBadge";
+            desktopClipboardBadge.FontSize = 11;
+            desktopClipboardBadge.Padding = new Thickness(9, 4, 9, 4);
+            desktopClipboardBadge.Margin = new Thickness(0, 0, 6, 0);
+            desktopClipboardBadge.ToolTip = "B 路线纯文本直贴剪贴板独立状态（不代表文件或设备共享；点击可重连或查看详情）";
 
             var persistentCluster = new StackPanel
             {
@@ -320,6 +355,7 @@ public sealed partial class SetupWindow
                 HorizontalAlignment = HorizontalAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Center
             };
+            persistentCluster.Children.Add(desktopClipboardBadge);
             persistentCluster.Children.Add(desktopFullscreenButton);
             persistentCluster.Children.Add(desktopTopBarToggle);
             persistentCluster.Children.Add(maintenanceBtn);
@@ -344,7 +380,7 @@ public sealed partial class SetupWindow
                 Padding = new Thickness(10, 7, 10, 7),
                 Margin = new Thickness(0, 4, 0, 2),
                 Visibility = Visibility.Collapsed,
-                Child = Text("如果虚拟机仍在 Windows 首次设置，请按屏幕提示确认地区与键盘。看不到底部按钮时，请最大化窗口或在独立窗口查看。", 11.5, false)
+                Child = Text("首次 Windows 初始化暂用原生安装窗口；请按屏幕完成系统许可等首次设置，进入桌面并准备就绪后会自动切换为专属桌面。当前标题栏与临时缩放属正常现象，配置可能需要数分钟，请勿强行关闭。", 11.5, false)
             };
 
             desktopResumeNetworkText = Text("", 11.5, false);
@@ -506,6 +542,38 @@ public sealed partial class SetupWindow
                         }
                         else if (state.Options.PlatformId == "hyperv")
                         {
+                            // 4.1: Once guest-ready is persisted for the first time, perform a single serial A -> B handover
+                            // unless the user explicitly requested Route A fallback or the window/VM is shutting down.
+                            if (ShouldAutoHandoverFromAToB(
+                                state.Options.PlatformId,
+                                state.Completed.Contains("guest-ready"),
+                                explicitHyperVFallbackToA,
+                                consoleHost.IsAttached,
+                                hyperVRdpHost?.IsConnected == true,
+                                state.VmId,
+                                autoSwitchedToRouteBVmId,
+                                closingDesktop || shuttingDownVm || connectingConsole || autoSwitchingToRouteB || section != 7))
+                            {
+                                var targetState = state;
+                                var targetVmId = state.VmId;
+                                autoSwitchedToRouteBVmId = targetVmId;
+                                autoSwitchingToRouteB = true;
+                                try
+                                {
+                                    SetDesktopConnectionStatus("来宾桌面已就绪，正在自动切换为 16:9 专属桌面…");
+                                    if (ReferenceEquals(state, targetState) &&
+                                        string.Equals(state.VmId, targetVmId, StringComparison.OrdinalIgnoreCase) &&
+                                        !explicitHyperVFallbackToA && !closingDesktop && !shuttingDownVm && section == 7)
+                                    {
+                                        await ConnectDesktop(requested: true);
+                                    }
+                                }
+                                finally
+                                {
+                                    autoSwitchingToRouteB = false;
+                                }
+                                return;
+                            }
                             // VMConnect can resize its outer HWND or restore its titlebar after interrupts/mode changes.
                             if (!fittingHyperVDisplay && lastConsoleWindow is not null &&
                                 ConsoleWindowLocator.IsAlive(lastConsoleWindow, state.Options.VmName))
@@ -685,8 +753,11 @@ public sealed partial class SetupWindow
     private async Task ReconfigureGuestNetworkWithConfirmation()
     {
         if (busy || recoveringDisplay) { Notice("请等待当前操作完成，或先暂停。"); return; }
+        var finishedNote = state.SetupFinished
+            ? "\n\n注意：重新写入来宾网络与防火墙规则后，将需要重新完成一次安全验真，再恢复「设置已完成」标记。"
+            : "";
         if (MessageBox.Show(this,
-            "将按本任务当前线路重新写入来宾 Clash 配置并重新核验生效配置、防火墙与出口（不会重装 Windows 或清空虚拟机磁盘）。\n\n确认立即重新配置本任务网络吗？",
+            "变更范围：仅针对当前任务虚拟机，重新写入来宾 Clash 配置、清理非本任务出站放行规则并核验生效配置与出口（不会重装 Windows、不修改虚拟磁盘或清空浏览器资料）。" + finishedNote + "\n\n确认立即重新配置本任务网络吗？",
             "重新配置本任务网络", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
         await StartInstall(reconfigureGuestNetwork: true);
     }
@@ -728,10 +799,43 @@ public sealed partial class SetupWindow
         return false;
     }
 
+    private void UpdateDesktopClipboardBadge(string? explicitStatus = null)
+    {
+        if (desktopClipboardBadge is null) return;
+        if (state.Options.PlatformId != "hyperv" || string.IsNullOrEmpty(state.VmId) || !IsHyperVRouteBActiveOrPreferred())
+        {
+            desktopClipboardBadge.Visibility = Visibility.Collapsed;
+            return;
+        }
+        desktopClipboardBadge.Visibility = Visibility.Visible;
+        if (state.Options.DirectClipboardDisabled)
+        {
+            desktopClipboardBadge.Content = "剪贴板：已关闭";
+            desktopClipboardBadge.BorderBrush = Line;
+            return;
+        }
+        if (hyperVDirectClipboardConnected && string.Equals(hyperVDirectClipboardVm, state.VmId, StringComparison.OrdinalIgnoreCase))
+        {
+            desktopClipboardBadge.Content = "纯文本剪贴板已就绪";
+            desktopClipboardBadge.BorderBrush = Accent;
+            return;
+        }
+        if (!string.IsNullOrEmpty(explicitStatus) && (explicitStatus.Contains("未能") || explicitStatus.Contains("未完成") || explicitStatus.Contains("缺少")))
+        {
+            desktopClipboardBadge.Content = "剪贴板：未连通（点击重试）";
+            desktopClipboardBadge.BorderBrush = Accent;
+            return;
+        }
+        desktopClipboardBadge.Content = "剪贴板：正在连接…";
+        desktopClipboardBadge.BorderBrush = Line;
+    }
+
     private void ResetDesktopForTaskLoad()
     {
         closingDesktop = false;
         autoConnectDesktop = false;
+        autoSwitchedToRouteBVmId = "";
+        autoSwitchingToRouteB = false;
         desktopConnectionCancellation?.Cancel();
         desktopTimer.Stop();
         consoleResizeTimer.Stop();
@@ -1366,9 +1470,11 @@ public sealed partial class SetupWindow
         finally { desktopHandoffGate.Release(); }
     }
 
-    private string DesktopConnectedStatus() => !busy && state.Status.Contains("暂停")
-        ? "已连接到虚拟机 · 任务已暂停"
-        : "已连接到虚拟机";
+    private string DesktopConnectedStatus() => state.SetupFinished
+        ? "设置已完成 · 已连接到专属桌面"
+        : !busy && state.Status.Contains("暂停")
+            ? "已连接到虚拟机 · 任务已暂停"
+            : "已连接到虚拟机";
     private const string VmOffStatus = "虚拟机已关机，可直接重新连接。";
     private string DesktopWaitingText()=>taskFaulted?latestTaskActivity:shuttingDownVm?"正在等待虚拟机正常关机…":busy?
         ((consoleHost?.IsAttached == true || hyperVRdpHost?.IsConnected == true) ? "虚拟机已连接，正在配置运行环境…" : "正在准备虚拟机与安装网络…"):
@@ -1446,7 +1552,7 @@ public sealed partial class SetupWindow
             desktopManualAdsGuide.Text = ManualAdsPowerReady
                 ? "在虚拟机内的 AdsPower 编辑现有 Default Profile，按指引核对 No Proxy 和浏览器设置。"
                 : "已选手动使用 AdsPower。请先连接并核验原任务网络，再使用 No Proxy 环境。";
-            desktopManualAdsGuide.Visibility = state.Options.ManualAdsPower ? Visibility.Visible : Visibility.Collapsed;
+            desktopManualAdsGuide.Visibility = !state.SetupFinished && state.Options.ManualAdsPower ? Visibility.Visible : Visibility.Collapsed;
         }
         var showFinish = state.Completed.Contains("software") && !state.SetupFinished && !string.IsNullOrEmpty(state.VmId);
         if (desktopConfirmAdsExit is not null)
@@ -1488,7 +1594,13 @@ public sealed partial class SetupWindow
         if (desktopResumeNetworkBanner is not null)
             desktopResumeNetworkBanner.Visibility = showNetworkReview ? Visibility.Visible : Visibility.Collapsed;
         if (desktopResumeNetworkText is not null && networkReviewAction is not null)
-            desktopResumeNetworkText.Text = networkReviewAction.Title + "：" + string.Join(" ", networkReviewAction.Steps);
+        {
+            var baseMsg = networkReviewAction.Title + "：" + string.Join(" ", networkReviewAction.Steps);
+            var hostNet = NodeEndpointResolver.InspectHostNetworkContext();
+            var tunAdv = HostTunAdvisory.Build(hostNet, hasConnectionTimeoutOrFailure: true);
+            desktopResumeNetworkText.Text = tunAdv is not null ? baseMsg + "\n" + tunAdv.Message : baseMsg;
+        }
+        UpdateDesktopClipboardBadge();
         if (desktopRetryNetworkBtn is not null)
             desktopRetryNetworkBtn.IsEnabled = !busy && !recoveringDisplay;
         if (desktopReconfigureNetworkBtn is not null)

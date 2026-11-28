@@ -386,6 +386,52 @@ function Repair-VirtualBoxUplink {
     throw 'VBOX_DHCP_LEASE_NOT_READY'
 }
 
+function Confirm-GuestRegionSettings([string]$ExpectedTimeZoneId, [int]$ExpectedGeoId, [string]$ExpectedCulture, [int]$MaxAttempts = 5, [int]$IntervalMs = 1000, [int]$ChildTimeoutMs = 5000) {
+    $lastTz = ''
+    $lastGeo = -1
+    $lastCulture = ''
+    $lastExit = -1
+    $pwshExe = Join-Path $PSHOME 'pwsh.exe'
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $lastTz = (Get-TimeZone).Id
+        $lastGeo = (Get-WinHomeLocation).GeoId
+        $lastCulture = ''
+        $lastExit = -1
+        $psi = [Diagnostics.ProcessStartInfo]::new($pwshExe)
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        foreach ($arg in @('-NoLogo', '-NoProfile', '-Command', '(Get-Culture).Name')) { $psi.ArgumentList.Add($arg) }
+        $proc = $null
+        try {
+            $proc = [Diagnostics.Process]::Start($psi)
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            if ($proc.WaitForExit($ChildTimeoutMs)) {
+                $lastExit = $proc.ExitCode
+                if ($lastExit -eq 0) {
+                    $lastCulture = ($outTask.GetAwaiter().GetResult()).Trim()
+                }
+            } else {
+                try { $proc.Kill($true) } catch {}
+                $lastExit = -2
+            }
+        } catch {
+            $lastExit = -3
+        } finally {
+            if ($proc) { $proc.Dispose() }
+        }
+        if ($lastTz -eq $ExpectedTimeZoneId -and $lastGeo -eq $ExpectedGeoId -and $lastCulture -eq $ExpectedCulture) {
+            return @{ attempts = $attempt; timeZoneId = $lastTz; geoId = $lastGeo; culture = $lastCulture }
+        }
+        if ($attempt -lt $MaxAttempts) {
+            Start-Sleep -Milliseconds $IntervalMs
+        }
+    }
+    $script:LastRuntimeMismatchDetail = "区域回读不一致（期望 TZ=$ExpectedTimeZoneId, Geo=$ExpectedGeoId, Culture=$ExpectedCulture；实际 TZ=$lastTz, Geo=$lastGeo, Culture=$lastCulture, ChildExit=$lastExit；已重试 $MaxAttempts 次）"
+    throw 'REGION_READBACK_FAILED'
+}
+
 function Configure-Clash {
     $country=[Globalization.RegionInfo]::new([string]$payload.country)
     Set-WinHomeLocation -GeoId $country.GeoId
@@ -396,8 +442,7 @@ function Configure-Clash {
     }[[string]$payload.country]
     if(-not $culture){throw 'REGION_NOT_SUPPORTED'}
     Set-Culture -CultureInfo $culture;Set-TimeZone -Id ([string]$payload.timeZoneId)
-    $actualCulture=& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -Command '(Get-Culture).Name'
-    if((Get-TimeZone).Id -ne $payload.timeZoneId -or (Get-WinHomeLocation).GeoId -ne $country.GeoId -or $actualCulture.Trim() -ne $culture){throw 'REGION_READBACK_FAILED'}
+    $null = Confirm-GuestRegionSettings ([string]$payload.timeZoneId) ([int]$country.GeoId) ([string]$culture)
     $report.regionConfigured=$true
     $script:ClashExe=Get-ClashExecutable
     if((Get-Item -LiteralPath $script:ClashExe).VersionInfo.ProductVersion -notlike '2.5.10*'){throw 'CLASH_VERSION_REVIEW_REQUIRED'}

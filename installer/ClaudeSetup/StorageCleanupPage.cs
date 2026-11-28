@@ -65,7 +65,7 @@ public sealed partial class SetupWindow
                 Action("选择历史交付 ZIP 目录预览…", (_, _) => PickArchiveDirectoryForPreview()),
                 Action("全选当前可清理项", (_, _) =>
                 {
-                    foreach (var item in report.Items.Where(i => i.Status == CleanupItemStatus.Cleanable && i.CanSelect))
+                    foreach (var item in report.Items.Where(i => i.Status == CleanupItemStatus.Cleanable && i.CanSelect && i.Category != BackupCategory.LegacyMigrationBackup))
                         storageSelectedIds.Add(item.Id);
                     Navigate(8);
                 }),
@@ -211,6 +211,14 @@ public sealed partial class SetupWindow
         };
         previewLines.AddRange(selectedItems.Take(10).Select(x => $"• [{x.CategoryLabel}] {x.DisplayName} ({StorageCleanupService.FormatBytes(x.SizeBytes)})"));
         if (selectedItems.Count > 10) previewLines.Add($"• ……另有 {selectedItems.Count - 10} 项");
+        if (selectedItems.Any(x => x.Category == BackupCategory.LegacyMigrationBackup))
+        {
+            previewLines.Add("");
+            previewLines.Add("⚠ 重要提醒（旧版迁移备份）：");
+            previewLines.Add("• 清理所选旧版程序备份后，将永久失去该份备份的旧版启动入口与回退入口。");
+            previewLines.Add("• 如果您仍需用旧版打开 VirtualBox 或 VMware 历史任务，请先取消勾选并保留该备份。");
+            previewLines.Add("• 本次仅删除您勾选的旧版程序备份；新版主程序、全部任务、快照和虚拟磁盘将完整保留，原迁移回执也会保留并记录清理结果。");
+        }
         if (retainedItems.Count > 0)
         {
             previewLines.Add("");

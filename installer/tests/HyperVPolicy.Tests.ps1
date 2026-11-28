@@ -983,6 +983,49 @@ Check 'outage-test-retries-transient-recovery-and-requires-both-block-and-recove
     }
 }
 
+Check 'outbound-rule-diagnostics-and-cert-error-no-retry' {
+    $auditPath = Join-Path $PSScriptRoot '..\ClaudeSetup\Guest\NetworkAudit.ps1'
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($auditPath, [ref]$null, [ref]$null)
+    foreach ($fnName in @('Format-UnreviewedOutboundRules', 'Read-GuestTrace')) {
+        $fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true) | Select-Object -First 1
+        Assert-Case ($null -ne $fn)
+        . ([scriptblock]::Create($fn.Extent.Text))
+    }
+    $formatted = Format-UnreviewedOutboundRules @(
+        [pscustomobject]@{ Name = 'Rogue-Allow-1'; DisplayName = 'Rogue Rule One'; PolicyStoreSource = 'Local' },
+        [pscustomobject]@{ Name = 'Rogue-Allow-2'; DisplayName = 'Rogue-Allow-2'; PolicyStoreSource = 'GroupPolicy' }
+    )
+    Assert-Case ($formatted.Contains('2 条') -and $formatted.Contains('Rogue-Allow-1 (Rogue Rule One) [Local]') -and $formatted.Contains('Rogue-Allow-2 [GroupPolicy]'))
+
+    $script:traceCalls = 0
+    try {
+        function Start-Sleep([int]$Seconds = 0, [int]$Milliseconds = 0) { }
+        function Trace-Request([switch]$ComparisonTarget) { $script:traceCalls++; throw 'TRACE_CERT_FAILED' }
+        $threwCert = $false
+        try { $null = Read-GuestTrace } catch { $threwCert = ($_.Exception.Message -eq 'TRACE_CERT_FAILED') }
+        Assert-Case ($threwCert -and $script:traceCalls -eq 1)
+    } finally {
+        Remove-Item 'function:Start-Sleep' -ErrorAction SilentlyContinue
+        Remove-Item 'function:Trace-Request' -ErrorAction SilentlyContinue
+    }
+}
+
+Check 'region-short-poll-readback-fails-on-real-mismatch' {
+    $intPath = Join-Path $PSScriptRoot '..\ClaudeSetup\Guest\Integrations.ps1'
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($intPath, [ref]$null, [ref]$null)
+    $fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Confirm-GuestRegionSettings' }, $true) | Select-Object -First 1
+    Assert-Case ($null -ne $fn)
+    . ([scriptblock]::Create($fn.Extent.Text))
+    $threwMismatch = $false
+    $script:LastRuntimeMismatchDetail = ''
+    try {
+        $null = Confirm-GuestRegionSettings 'NonExistentTimeZone-Test' 99999 'xx-XX' 2 50 3000
+    } catch {
+        $threwMismatch = ($_.Exception.Message -eq 'REGION_READBACK_FAILED')
+    }
+    Assert-Case ($threwMismatch -and $script:LastRuntimeMismatchDetail.Contains('期望 TZ=NonExistentTimeZone-Test') -and $script:LastRuntimeMismatchDetail.Contains('已重试 2 次'))
+}
+
 Check 'clipboard-sync-agent-parses-and-enforces-unicode-only-isolation' {
     $agentPath = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\ClaudeSetup\Guest\ClipboardSyncAgent.ps1'))
     Assert-Case ([IO.File]::Exists($agentPath))

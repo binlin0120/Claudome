@@ -534,6 +534,11 @@ public static class SelfUpdater
             message = "当前已有原地更新正在执行中，请等待本次更新完成后再试。";
             return true;
         }
+        if (!ignoreActiveLock && InstallationManager.IsDirectoryBusyBySetupOrMigration(fullAppDir, out var setupBlocker))
+        {
+            message = setupBlocker;
+            return true;
+        }
 
         var notice = ReadPendingUpdateNoticeCore(fullAppDir, checkLock: !ignoreActiveLock, registryPath);
         if (notice.IsRollbackIncomplete || File.Exists(Path.Combine(fullAppDir, UpdateUnrecoveredListName)))
@@ -1119,6 +1124,19 @@ public static class SelfUpdater
                     DateTime.UtcNow));
 
                 StorageCleanupService.MarkTransactionVerified(BackupCategory.ProgramUpdate, fullAppDir, pendingTx.TransactionId, registryPath);
+                // Synchronize installation record, owned file manifest, and Windows Uninstall DisplayVersion ONLY after first-boot verification passes.
+                var verifiedVerObj = CurrentVersion();
+                var verifiedVerStr = $"{verifiedVerObj.Major}.{verifiedVerObj.Minor}.{(verifiedVerObj.Build >= 0 ? verifiedVerObj.Build : 0)}";
+                var ownedAfterUpdate = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { targetExeName };
+                foreach (var k in verifiedHashes.Keys) ownedAfterUpdate.Add(k);
+                if (File.Exists(Path.Combine(fullAppDir, ProductProfile.QuickStartFileName)))
+                    ownedAfterUpdate.Add(ProductProfile.QuickStartFileName);
+                InstallationManager.SyncAfterVerifiedOnlineUpdate(
+                    fullAppDir,
+                    verifiedVerStr,
+                    pendingTx.TargetExeSha256,
+                    ownedAfterUpdate,
+                    writeWindowsRegistry: registryPath is null);
                 if (manifest is not null)
                 {
                     foreach (var item in manifest.Items)
