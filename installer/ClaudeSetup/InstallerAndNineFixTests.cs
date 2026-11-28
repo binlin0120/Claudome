@@ -469,5 +469,28 @@ internal static class InstallerAndNineFixTests
             SetupWindow.ValidateApplyRouteStateWriteTarget(sameDraft, draftDir);
             return Task.CompletedTask;
         });
+
+        await check("v2board-legacy-ws-path-and-ws-headers-normalize-to-ws-opts", () =>
+        {
+            var yaml = """
+                proxies:
+                  - {name: V2BoardDual, type: vmess, server: node1.example, port: 443, uuid: 11111111-2222-3333-4444-555555555555, alterId: 0, cipher: auto, tls: true, network: ws, ws-opts: {path: /v2, headers: {Host: cdn.example}}, ws-path: /v2, ws-headers: {Host: cdn.example}}
+                  - {name: LegacyOnly, type: vmess, server: node2.example, port: 80, uuid: 11111111-2222-3333-4444-555555555555, alterId: 0, cipher: auto, network: ws, ws-path: /legacy, ws-headers: {Host: old.example}}
+                  - {name: UnsupportedField, type: vmess, server: node3.example, port: 80, uuid: 11111111-2222-3333-4444-555555555555, alterId: 0, cipher: auto, unknown-plugin-flag: true}
+                """;
+            var parsed = NetworkImport.Parse(yaml);
+            Assert(parsed.Nodes.Count == 2 && parsed.Unsupported == 1, $"expected 2 imported + 1 unsupported, got {parsed.Nodes.Count}/{parsed.Unsupported}");
+            Assert(!parsed.Nodes[0].Json.Contains("ws-path") && !parsed.Nodes[0].Json.Contains("ws-headers") && parsed.Nodes[0].Json.Contains("\"ws-opts\""),
+                "dual V2Board node must strip redundant ws-path/ws-headers and keep canonical ws-opts");
+            Assert(parsed.Nodes[1].Json.Contains("\"ws-opts\"") && parsed.Nodes[1].Json.Contains("/legacy") && parsed.Nodes[1].Json.Contains("old.example"),
+                "legacy-only ws-path/ws-headers must normalize into ws-opts");
+
+            var rollbackOk = SetupWindow.FormatRouteRollbackMessage(new SetupException("Hyper-V 来宾初始化尚未完成"), restoredOriginalPassed: true);
+            Assert(rollbackOk.StartsWith("本次切换新线路未完成，已自动恢复原线路并通过网络复测（当前可继续正常上网）"),
+                "rollback success message must reassure user first");
+            var rollbackFail = SetupWindow.FormatRouteRollbackMessage(new SetupException("超时"), restoredOriginalPassed: false);
+            Assert(rollbackFail.Contains("受控连接已暂停"), "rollback failure must warn controlled connection paused");
+            return Task.CompletedTask;
+        });
     }
 }

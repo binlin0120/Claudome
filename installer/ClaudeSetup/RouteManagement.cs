@@ -280,6 +280,11 @@ public sealed partial class SetupWindow
             : $"当前线路：{state.Options.NodeName} · 备用 {appliedSecrets?.BackupRoutes.Count ?? 0} 条";
     }
 
+    internal static string FormatRouteRollbackMessage(Exception cause, bool restoredOriginalPassed) =>
+        restoredOriginalPassed
+            ? "本次切换新线路未完成，已自动恢复原线路并通过网络复测（当前可继续正常上网）。\n\n未切换原因：" + Redaction.SafeError(cause)
+            : Redaction.SafeError(cause) + "\n受控连接已暂停，请在网络页恢复原线路。";
+
     internal static void ValidateApplyRouteStateWriteTarget(SessionState target, string uiRootText)
     {
         if (!string.IsNullOrEmpty(target.VmId)) return;
@@ -637,8 +642,7 @@ public sealed partial class SetupWindow
                 }
                 catch { await BoundaryRuntime.Replace(null, ""); }
             }
-            throw new SetupException(Redaction.SafeError(cause) + (original.NetworkPassed
-                ? "\n已恢复并复测原线路。" : "\n受控连接已暂停，请在网络页恢复原线路。"));
+            throw new SetupException(FormatRouteRollbackMessage(cause, original.NetworkPassed));
         }
 
         state = staged;

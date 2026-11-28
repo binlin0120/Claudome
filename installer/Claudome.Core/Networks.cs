@@ -160,12 +160,38 @@ public static class NetworkImport
             Parse("{\"proxies\":[" + rightJson + "]}").Nodes.Single());
     }
 
+    private static void NormalizeLegacyWebSocketFields(Dictionary<string, object?> node)
+    {
+        var hasLegacyPath = node.Remove("ws-path", out var legacyPathObj);
+        var hasLegacyHeaders = node.Remove("ws-headers", out var legacyHeadersObj);
+        if (!hasLegacyPath && !hasLegacyHeaders) return;
+
+        var legacyPath = legacyPathObj is null ? "" : System.Convert.ToString(legacyPathObj, System.Globalization.CultureInfo.InvariantCulture) ?? "";
+        Dictionary<string, object?>? wsOpts = null;
+        if (node.TryGetValue("ws-opts", out var existingOpts))
+        {
+            if (existingOpts is Dictionary<string, object?> dict) wsOpts = dict;
+            else return;
+        }
+        else
+        {
+            wsOpts = new Dictionary<string, object?>(StringComparer.Ordinal);
+            node["ws-opts"] = wsOpts;
+        }
+
+        if (hasLegacyPath && !string.IsNullOrEmpty(legacyPath) && !wsOpts.ContainsKey("path"))
+            wsOpts["path"] = legacyPath;
+        if (hasLegacyHeaders && legacyHeadersObj is Dictionary<string, object?> headersDict && headersDict.Count > 0 && !wsOpts.ContainsKey("headers"))
+            wsOpts["headers"] = headersDict;
+    }
+
     public static ProxyNode Validate(Dictionary<string, object?> node)
     {
         var name = Value(node, "name"); var type = Value(node, "type"); var server = Value(node, "server");
         if (!Types.Contains(type) || string.IsNullOrWhiteSpace(name) || name.Length > 120 || name.Any(char.IsControl) || string.IsNullOrWhiteSpace(server) || server.Length > 253 || server.Any(char.IsWhiteSpace) || server.Contains('/') || server.Contains('\\')) throw new SetupException("节点名称、类型或服务器地址不正确。");
         if (!int.TryParse(Value(node, "port"), out var port) || port is < 1 or > 65535) throw new SetupException("节点端口应为 1–65535。");
         foreach (var metaKey in IgnoredSubscriptionMetadataKeys) node.Remove(metaKey);
+        NormalizeLegacyWebSocketFields(node);
         if (node.Keys.Any(k => !Keys.Contains(k))) throw new SetupException("所选节点包含未支持的字段或外部插件。前置节点请在链式配置中明确选择。");
         // Mihomo's Trojan adapter reads sni, while VMess/VLESS read servername.
         // Normalize both newly imported links and older saved node JSON without

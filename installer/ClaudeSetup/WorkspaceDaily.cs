@@ -15,7 +15,11 @@ public sealed partial class SetupWindow
             Notice(ineligibility);
             return;
         }
-        if (enteringWorkspace || busy || recoveringDisplay) return;
+        if (enteringWorkspace || busy || recoveringDisplay)
+        {
+            Notice("当前正在处理中，请稍候完成，或先点击「保存并暂停」后再试。");
+            return;
+        }
         var hasNetwork = Deployment.HasConfiguredWorkspaceNetwork(state);
         if (networkOnly && !hasNetwork)
         {
@@ -52,6 +56,7 @@ public sealed partial class SetupWindow
             }
         }
         enteringWorkspace = true;
+        string? dailyNetworkError = null;
         try
         {
             Navigate(7);
@@ -93,6 +98,7 @@ public sealed partial class SetupWindow
                     {
                         state.NetworkPassed = false;
                         var msg = "来宾出口未能验证，保留当前外层限制。 " + Redaction.SafeError(error);
+                        dailyNetworkError = msg;
                         RecordTaskActivity(msg);
                         SetDesktopConnectionStatus(msg);
                     }
@@ -101,6 +107,7 @@ public sealed partial class SetupWindow
                         state.NetworkPassed = false;
                         await BoundaryRuntime.StopFor(state);
                         var msg = "网络待恢复 · " + Redaction.SafeError(error);
+                        dailyNetworkError = msg;
                         RecordTaskActivity(msg);
                         SetDesktopConnectionStatus(msg);
                         if (!networkOnly) await Engine().OpenOriginalOffline(state, token);
@@ -116,6 +123,11 @@ public sealed partial class SetupWindow
                 if (hyperVDesktopMode is HyperVDesktopMode.EmbeddedRdp or HyperVDesktopMode.StandaloneRdp &&
                     !string.IsNullOrEmpty(state.VmId))
                     StartHyperVDirectClipboardSync(state.VmId);
+                if (!string.IsNullOrEmpty(dailyNetworkError))
+                {
+                    SetDesktopConnectionStatus(dailyNetworkError);
+                    Notice(dailyNetworkError);
+                }
             }
         }
         finally { enteringWorkspace = false; }
