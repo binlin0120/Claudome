@@ -280,6 +280,26 @@ public sealed partial class SetupWindow
             : $"当前线路：{state.Options.NodeName} · 备用 {appliedSecrets?.BackupRoutes.Count ?? 0} 条";
     }
 
+    internal static void ValidateApplyRouteStateWriteTarget(SessionState target, string uiRootText)
+    {
+        if (!string.IsNullOrEmpty(target.VmId)) return;
+        var trimmedUiRoot = (uiRootText ?? "").Trim();
+        if (!string.IsNullOrWhiteSpace(trimmedUiRoot))
+        {
+            var uiFull = Path.GetFullPath(trimmedUiRoot).TrimEnd('\\');
+            var targetFull = Path.GetFullPath(target.Options.Root).TrimEnd('\\');
+            if (!string.Equals(uiFull, targetFull, StringComparison.OrdinalIgnoreCase))
+                throw new SetupException("当前界面已切换到新的任务目录，已阻止写入原目录状态文件。请先确认第 2 步目录后再继续。");
+        }
+        if (File.Exists(target.Options.StatePath))
+        {
+            var onDisk = JsonFile.Read<SessionState>(target.Options.StatePath);
+            if (!string.IsNullOrEmpty(onDisk.VmId) ||
+                !string.Equals(onDisk.Options.WorkspaceId, target.Options.WorkspaceId, StringComparison.OrdinalIgnoreCase))
+                throw new SetupException($"目标目录 {target.Options.Root} 已存在其他虚拟机任务，已阻止覆写其状态文件。请先载入原任务或换用新的任务目录。");
+        }
+    }
+
     private async Task ApplyRouteFromPage()
     {
         if (busy) return;
@@ -298,6 +318,7 @@ public sealed partial class SetupWindow
                 await RefreshSelectedRoutes(o, candidate, token);
                 ValidateSavedRouteSnapshot(o, candidate);
                 var updated = Clone(state);
+                ValidateApplyRouteStateWriteTarget(updated, root.Text);
                 updated.Options.NetworkSource = o.NetworkSource;
                 updated.Options.NodeName = o.NodeName;
                 updated.Options.ChainEnabled = o.ChainEnabled;

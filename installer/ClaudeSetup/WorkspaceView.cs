@@ -157,6 +157,7 @@ public sealed partial class SetupWindow
         !string.IsNullOrEmpty(currentVmId) &&
         !string.Equals(currentVmId, alreadySwitchedVmId, StringComparison.OrdinalIgnoreCase) &&
         !busyClosingOrShuttingDown;
+    private Button? desktopRestartAdminBtn;
     private Button? fallbackVmConnectMenuItem;
     private bool fittingVBoxDisplay;
     private readonly HyperVDisplayFitTracker hyperVDisplayFit = new();
@@ -245,6 +246,9 @@ public sealed partial class SetupWindow
             var safetyBadgeBox=new Border{Background=Pale,BorderBrush=Line,BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(10),Padding=new Thickness(10,8,10,8),Margin=new Thickness(0,4,0,8),Child=new StackPanel{Children={consoleGuide,softwareChecklist}}};
             desktopActivityProgress=new ProgressBar{Height=4,Margin=new Thickness(0,6,0,2),Foreground=Accent,Visibility=Visibility.Collapsed};
             desktopContinue=Action("连接到虚拟机",async(_,_)=>await ResumeDesktopTask(),true);
+            desktopRestartAdminBtn = Action("以管理员身份重启", (_, _) => RestartAsAdministrator(), true);
+            desktopRestartAdminBtn.Name = "DesktopRestartAdminButton";
+            desktopRestartAdminBtn.Visibility = ProductProfile.IsHyperVStandalone && !Machine.HasHyperVConsoleAccess ? Visibility.Visible : Visibility.Collapsed;
             desktopSyncAuth=Action("同步虚拟机密码",async(_,_)=>await SyncGuestCredentialsDialog());
             desktopManualAdsPower = Action("手动使用 AdsPower", (_, _) => SelectManualAdsPower());
             desktopManualAdsGuide = Text("", 11.5);
@@ -363,7 +367,7 @@ public sealed partial class SetupWindow
             var topBarRow = new DockPanel { LastChildFill = true };
             var actionCluster = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
             desktopActionCluster = actionCluster;
-            foreach (var item in new UIElement[] { desktopContinue, desktopRecoverDisplay, desktopSyncAuth, desktopManualAdsPower, desktopConfirmAdsExit, desktopFinish })
+            foreach (var item in new UIElement[] { desktopRestartAdminBtn, desktopContinue, desktopRecoverDisplay, desktopSyncAuth, desktopManualAdsPower, desktopConfirmAdsExit, desktopFinish })
                 actionCluster.Children.Add(item);
             DockPanel.SetDock(persistentCluster, Dock.Right);
             DockPanel.SetDock(actionCluster, Dock.Right);
@@ -886,6 +890,13 @@ public sealed partial class SetupWindow
         try {
             SetDesktopConnectionStatus("正在自动连接原虚拟机桌面…");
             var o=state.Options;
+            if (o.PlatformId == "hyperv" && !Machine.HasHyperVConsoleAccess)
+            {
+                if (desktopRestartAdminBtn is not null) desktopRestartAdminBtn.Visibility = Visibility.Visible;
+                SetDesktopConnectionStatus("当前以普通权限运行且尚未生效 Hyper-V Administrators 权限，无法内置连接桌面。请点击上方「以管理员身份重启」立即恢复（或重新登录 Windows 后生效）；首次安装阶段可直接在任务栏的独立「虚拟机连接」窗口完成设置。");
+                autoConnectDesktop = false;
+                return;
+            }
             var (executable, vmName, vmConfig) = DesktopConsoleTarget(o);
             var wantHyperVRouteB = o.PlatformId == "hyperv" &&
                 HyperVRdpDisplayGeometry.ShouldUseRouteB(o.PlatformId, state.Completed.Contains("guest-ready"), explicitHyperVFallbackToA) &&

@@ -928,7 +928,8 @@ public sealed class HyperV : IVmBackend
         return parts.Count > 0 ? " 诊断：" + string.Join(" · ", parts) + "。" : "";
     }
 
-    public Task Prepare(SetupOptions options, CancellationToken token) => Call(options, "prepare", null, token);
+    public Task Prepare(SetupOptions options, CancellationToken token) =>
+        Call(options, "prepare", new { userSid = Machine.CurrentUserSid }, token);
     public async Task<string> EnsureMachine(SessionState state, CancellationToken token)
     {
         var intentPath = Paths.Under(state.Options.Private, "pending-hyperv-create.json");
@@ -1161,13 +1162,32 @@ public sealed class HyperV : IVmBackend
     internal Task CopyVerifiedResource(SessionState s, Secrets secrets, string local, string destination, Resource resource, CancellationToken token) =>
         Call(s.Options, "copy-to", new { vmId = s.VmId, password = secrets.VmPassword, source = local, destination, sha256 = resource.Sha256, size = resource.Size }, token);
     public Task CopyFrom(SessionState s, Secrets secrets, string guest, string destination, CancellationToken token) => Call(s.Options, "copy-from", new { vmId = s.VmId, password = secrets.VmPassword, source = guest, destination }, token);
+    internal static ProcessStartInfo BuildVmConnectStartInfo(string vmName, bool hasConsoleAccess)
+    {
+        var start = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "vmconnect.exe"))
+        {
+            UseShellExecute = true
+        };
+        if (!hasConsoleAccess)
+            start.Verb = "runas";
+        start.ArgumentList.Add("localhost");
+        start.ArgumentList.Add(vmName);
+        return start;
+    }
+
     public async Task Open(SessionState s, CancellationToken token)
     {
         if (!await IsRunning(s, token)) Machine.CheckVmStart(s.Options);
         await Call(s.Options, "open", Context(s), token);
-        var start = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "vmconnect.exe")) { UseShellExecute = true };
-        start.ArgumentList.Add("localhost"); start.ArgumentList.Add(s.Options.VmName);
-        using var window = Process.Start(start) ?? throw new SetupException("未打开 Hyper-V 虚拟机连接窗口。");
+        var start = BuildVmConnectStartInfo(s.Options.VmName, Machine.HasHyperVConsoleAccess);
+        try
+        {
+            using var window = Process.Start(start) ?? throw new SetupException("未打开 Hyper-V 虚拟机连接窗口。");
+        }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            throw new SetupException("已取消管理员授权，未能打开 Hyper-V 虚拟机连接窗口。当前普通账号尚未生效 Hyper-V Administrators 权限，请点击「以管理员身份重启」或在同意授权后继续。");
+        }
         await PlatformConsole.Confirm(start.FileName,s.Options.VmName,()=>IsRunning(s,token),token);
     }
     public async ValueTask DisposeAsync()

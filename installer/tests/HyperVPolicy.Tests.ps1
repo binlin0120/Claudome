@@ -1069,6 +1069,37 @@ Check 'hyperv-worker-clipboard-service-path-verifies-task-scoped-element-name' {
     }
 }
 
+Check 'hyperv-worker-prepare-adds-interactive-user-to-hyperv-administrators-by-sid' {
+    $workerPath = Join-Path $PSScriptRoot '..\ClaudeSetup\Guest\HyperVWorker.ps1'
+    $raw = [IO.File]::ReadAllText($workerPath, [Text.UTF8Encoding]::new($false))
+    Assert-Case ($raw.Contains('Ensure-HyperVAdministratorsMembership ([string]$d.userSid)'))
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($workerPath, [ref]$null, [ref]$null)
+    $fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Ensure-HyperVAdministratorsMembership' }, $true) | Select-Object -First 1
+    Assert-Case ($null -ne $fn)
+    . ([scriptblock]::Create($fn.Extent.Text))
+    $savedGet = ${function:Get-LocalGroupMember}
+    $savedAdd = ${function:Add-LocalGroupMember}
+    try {
+        $script:addedCalls = @()
+        $script:fakeMembers = @()
+        function script:Get-LocalGroupMember { param([string]$SID) $script:fakeMembers }
+        function script:Add-LocalGroupMember { param([string]$SID, [string]$Member) $script:addedCalls += "$SID|$Member" }
+
+        Assert-Case ((Ensure-HyperVAdministratorsMembership '') -eq 'skipped-invalid-sid')
+        Assert-Case ((Ensure-HyperVAdministratorsMembership 'Administrator') -eq 'skipped-invalid-sid')
+        $validSid = 'S-1-5-21-1234567890-1111111111-2222222222-1001'
+        Assert-Case ((Ensure-HyperVAdministratorsMembership $validSid) -eq 'added')
+        Assert-Case ($script:addedCalls.Count -eq 1 -and $script:addedCalls[0] -eq "S-1-5-32-578|$validSid")
+
+        $script:fakeMembers = @([pscustomobject]@{ SID = [pscustomobject]@{ Value = $validSid } })
+        Assert-Case ((Ensure-HyperVAdministratorsMembership $validSid) -eq 'already-member')
+        Assert-Case ($script:addedCalls.Count -eq 1)
+    } finally {
+        if ($savedGet) { Set-Item function:script:Get-LocalGroupMember -Value $savedGet } else { Remove-Item function:script:Get-LocalGroupMember -ErrorAction SilentlyContinue }
+        if ($savedAdd) { Set-Item function:script:Add-LocalGroupMember -Value $savedAdd } else { Remove-Item function:script:Add-LocalGroupMember -ErrorAction SilentlyContinue }
+    }
+}
+
 # Call the real .NET file API directly; the mock registry provider remains scoped
 # to this test process, not the user's PowerShell session or machine.
 [IO.Directory]::CreateDirectory($OutputDirectory) | Out-Null

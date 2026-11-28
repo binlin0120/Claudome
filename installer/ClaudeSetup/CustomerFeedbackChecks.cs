@@ -16,6 +16,32 @@ public sealed partial class SetupWindow
     // passwords, VM writes, platform installation or deployment operations.
     internal async Task VerifyCustomerFeedbackUI(string directory)
     {
+        var hadPreferences = File.Exists(PreferencesPath);
+        byte[]? savedPreferencesBytes = hadPreferences ? File.ReadAllBytes(PreferencesPath) : null;
+        try
+        {
+            await VerifyCustomerFeedbackUIInternal(directory);
+        }
+        finally
+        {
+            try
+            {
+                if (hadPreferences && savedPreferencesBytes is not null)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(PreferencesPath)!);
+                    File.WriteAllBytes(PreferencesPath, savedPreferencesBytes);
+                }
+                else if (!hadPreferences && File.Exists(PreferencesPath))
+                {
+                    File.Delete(PreferencesPath);
+                }
+            }
+            catch { }
+        }
+    }
+
+    private async Task VerifyCustomerFeedbackUIInternal(string directory)
+    {
         var rows = new List<object>(); var failed = 0;
         async Task Caption(string name, ComboBox combo, string expected)
         {

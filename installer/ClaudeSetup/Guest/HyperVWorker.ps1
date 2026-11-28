@@ -957,6 +957,28 @@ function Apply-WindowsImageToNewDisk($vm,$checkpoint,$Data) {
     }
 
 }
+function Ensure-HyperVAdministratorsMembership([string]$userSid) {
+    if ([string]::IsNullOrWhiteSpace($userSid) -or $userSid -notmatch '^S-1-5-21-[0-9-]+$') { return 'skipped-invalid-sid' }
+    $groupSid = 'S-1-5-32-578'
+    try {
+        $members = @(Get-LocalGroupMember -SID $groupSid -ErrorAction Stop)
+        if ($members | Where-Object { $_.SID -and $_.SID.Value -eq $userSid }) {
+            return 'already-member'
+        }
+    } catch {
+        # Ignore Get-LocalGroupMember enumeration quirks (e.g. unresolved legacy SID); fall through to idempotent add.
+    }
+    try {
+        Add-LocalGroupMember -SID $groupSid -Member $userSid -ErrorAction Stop
+        return 'added'
+    } catch {
+        if ($_.FullyQualifiedErrorId -match 'MemberExists' -or $_.Exception.Message -match 'already a member|已经是.*成员') {
+            return 'already-member'
+        }
+        return 'best-effort-skipped'
+    }
+}
+
 if ($ProbeGuestStatus) {
     try {
         Import-Module Hyper-V -ErrorAction Stop
@@ -1019,6 +1041,7 @@ try {
                             if($hr -eq -2146498548){throw 'HYPERV_FEATURE_NOT_FOUND'}
                             throw
                         }
+                        $null = Ensure-HyperVAdministratorsMembership ([string]$d.userSid)
                         throw 'HYPERV_RESTART'
                     }
                     $script:hypervSubstage='import-module'
@@ -1028,6 +1051,7 @@ try {
                     if (!$service) { throw 'HYPERV_VMMS_MISSING' }
                     if ($service.StartType -eq 'Disabled') { throw 'HYPERV_VMMS_DISABLED' }
                     if ($service.Status -ne 'Running') { throw 'HYPERV_VMMS_STOPPED' }
+                    $null = Ensure-HyperVAdministratorsMembership ([string]$d.userSid)
                     $value='ready'
                 } else {
                     $script:hypervSubstage='import-module'

@@ -51,6 +51,28 @@ public static class Machine
         if (startingVm && host.FreeMemory < (options.MemoryMb + 2048L) * 1024 * 1024) throw new SetupException($"启动前建议至少空出 {(options.MemoryMb + 2048) / 1024d:F1} GB 内存。当前约 {host.FreeMemory / 1073741824d:F1} GB，请关闭闲置应用后继续。");
     }
     public static bool IsAdmin => new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
+    internal const string HyperVAdministratorsSid = "S-1-5-32-578";
+    public static bool IsInHyperVAdministratorsToken
+    {
+        get
+        {
+            try
+            {
+                using var identity = WindowsIdentity.GetCurrent();
+                return new WindowsPrincipal(identity).IsInRole(new SecurityIdentifier(HyperVAdministratorsSid));
+            }
+            catch { return false; }
+        }
+    }
+    public static bool HasHyperVConsoleAccess => IsAdmin || IsInHyperVAdministratorsToken;
+    public static string CurrentUserSid
+    {
+        get
+        {
+            try { return WindowsIdentity.GetCurrent().User?.Value ?? ""; }
+            catch { return ""; }
+        }
+    }
     public static bool IsHostHypervisorActive => System.Runtime.Intrinsics.X86.X86Base.IsSupported && (System.Runtime.Intrinsics.X86.X86Base.CpuId(1, 0).Ecx & unchecked((int)0x80000000)) != 0;
     internal const string HomeEditionHyperVNotice =
         "当前电脑使用 Windows 家庭版。新建 Hyper-V 环境，请先在「设置 → 系统 → 激活」通过 Microsoft Store 升级，或输入有效的专业版产品密钥，然后返回重新检查。已有 VirtualBox 任务可继续使用。";
@@ -164,9 +186,11 @@ public static class Machine
         bool RebootPending,
         bool AllReady,
         bool CanOfferEnableHyperV,
-        string SummaryLine);
+        string SummaryLine,
+        bool HasConsolePermission = true,
+        string ConsolePermissionSummary = "");
 
-    public static HyperVHostPreflight ReadHyperVPreflight(HostInfo? hostOverride = null, PlatformFacts? factsOverride = null)
+    public static HyperVHostPreflight ReadHyperVPreflight(HostInfo? hostOverride = null, PlatformFacts? factsOverride = null, bool? hasConsolePermissionOverride = null)
     {
         var host = hostOverride ?? Read();
         var facts = factsOverride ?? Platforms.Detect();
@@ -190,9 +214,13 @@ public static class Machine
             "missing" => rebootPending ? "Hyper-V 功能等待重启完成" : "Hyper-V 功能：尚未启用",
             _ => "Hyper-V 服务状态：未知"
         };
+        var consoleOk = hasConsolePermissionOverride ?? HasHyperVConsoleAccess;
+        var consoleMsg = consoleOk
+            ? (IsAdmin ? "Hyper-V 控制台权限：管理员已就绪" : "Hyper-V 控制台权限：Hyper-V Administrators 组已生效")
+            : "Hyper-V 控制台权限：当前普通会话尚未生效（建议以管理员身份重启，或加入组后重登 Windows）";
         var allReady = editionOk && virtOk && vmmsState == "running" && !rebootPending;
         var canEnable = editionOk && virtOk && !allReady && !rebootPending && vmmsState is "missing" or "stopped";
-        var summary = $"{editionMsg} · {virtMsg} · {vmmsMsg} · {(IsAdmin ? "当前为管理员权限" : "需要时将请求管理员授权")}";
-        return new(editionOk, editionMsg, virtOk, virtMsg, vmmsState, vmmsMsg, rebootPending, allReady, canEnable, summary);
+        var summary = $"{editionMsg} · {virtMsg} · {vmmsMsg} · {consoleMsg}";
+        return new(editionOk, editionMsg, virtOk, virtMsg, vmmsState, vmmsMsg, rebootPending, allReady, canEnable, summary, consoleOk, consoleMsg);
     }
 }

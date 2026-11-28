@@ -480,6 +480,46 @@ public sealed partial class SetupWindow
         var disabled = new Trigger { Property = UIElement.IsEnabledProperty, Value = false }; disabled.Setters.Add(new Setter(UIElement.OpacityProperty, .45)); template.Triggers.Add(disabled);
         return template;
     }
+    private void RestartAsAdministrator()
+    {
+        if (busy)
+        {
+            Notice("当前正在执行部署或后台操作，请等待本步结束或暂停后再以管理员身份重启。");
+            return;
+        }
+        var exe = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe))
+        {
+            Notice("未能定位当前程序路径，请右键 Claudome.exe 选择「以管理员身份运行」。");
+            return;
+        }
+        try
+        {
+            if (File.Exists(state.Options.StatePath)) RememberTask();
+            var start = new System.Diagnostics.ProcessStartInfo(exe)
+            {
+                UseShellExecute = true,
+                Verb = "runas",
+                WorkingDirectory = Path.GetDirectoryName(exe) ?? Environment.CurrentDirectory
+            };
+            using var elevated = System.Diagnostics.Process.Start(start);
+            if (elevated is null)
+            {
+                Notice("未能启动管理员进程，请右键 Claudome.exe 选择「以管理员身份运行」。");
+                return;
+            }
+            Application.Current.Shutdown();
+        }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            Notice("已取消管理员重启。若当前账号尚未生效 Hyper-V Administrators 权限，建议以管理员身份运行以避免连接虚拟机被拒。");
+        }
+        catch (Exception ex)
+        {
+            Notice("以管理员身份重启未完成：" + Redaction.SafeError(ex));
+        }
+    }
+
     private static string PreferencesPath => Path.Combine(ProductProfile.AppDataDirectory, "preferences.json");
     private void RememberTask() => JsonFile.Write(PreferencesPath, new LastTask(state.Options.StatePath));
     private void RestoreLastTask()

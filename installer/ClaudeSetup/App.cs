@@ -157,6 +157,7 @@ public sealed partial class SetupWindow : Window
     private int page;
     private bool busy, mediaBusy, mediaInElevatedInspect, autoJumpedToDesktopThisRun, refreshingPlatforms, secretsLoaded = true, updatingCpuRecommendation;
     private string guestMicrosoftAddress = "";
+    private Button? restartAdminButton;
     private string guestMicrosoftPassword = "";
     private int platformInvalidations;
     private CancellationTokenSource? cancellation, mediaCancellation;
@@ -240,7 +241,13 @@ public sealed partial class SetupWindow : Window
         var hostActions = Row(Action("重新检查", (_, _) => RefreshHost()), Action("载入已有安装任务", (_, _) => LoadTask()));
         hostActions.Margin = new Thickness(0, 2, 0, 2);
         if (ProductProfile.IsHyperVStandalone)
+        {
             hostActions.Children.Add(Action("启用 / 核对 Hyper-V 功能", async (_, _) => await EnableHyperVHostFeatureAsync()));
+            restartAdminButton = Action("以管理员身份重启", (_, _) => RestartAsAdministrator(), true);
+            restartAdminButton.Name = "RestartAsAdminButton";
+            restartAdminButton.Visibility = Machine.HasHyperVConsoleAccess ? Visibility.Collapsed : Visibility.Visible;
+            hostActions.Children.Add(restartAdminButton);
+        }
         var hostTitle = Text("当前电脑", 15, false);
         hostTitle.Margin = new Thickness(0, 0, 0, 6);
         var hostCard = Card(hostTitle, hostText, hostNote, hostActions);
@@ -663,10 +670,15 @@ public sealed partial class SetupWindow : Window
             if (ProductProfile.IsHyperVStandalone)
             {
                 var preflight = Machine.ReadHyperVPreflight(host);
+                if (restartAdminButton is not null)
+                    restartAdminButton.Visibility = preflight.HasConsolePermission ? Visibility.Collapsed : Visibility.Visible;
+                var permissionHint = preflight.HasConsolePermission
+                    ? ""
+                    : "\n\n提示：当前普通会话尚未获得 Hyper-V 控制台权限（新开 Hyper-V 电脑常见）。为避免第 4/7 步弹出「没有完成此任务所需的权限」并导致安装卡顿，建议点击下方「以管理员身份重启」（立即生效），或点击「启用 / 核对 Hyper-V 功能」自动加入 Hyper-V Administrators 组后重新登录 Windows。";
                 hostNote.Text = (Machine.HyperVStandaloneIneligibilityReason(host) is { } reason
                     ? reason
                     : "当前电脑符合 Hyper-V 独立版要求（Windows 11 专业版 / 企业版 x64）。") +
-                    "\n" + preflight.SummaryLine + "\n\n" + memoryNote;
+                    "\n" + preflight.SummaryLine + permissionHint + "\n\n" + memoryNote;
             }
             else
             {

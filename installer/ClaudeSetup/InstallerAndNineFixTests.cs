@@ -405,5 +405,69 @@ internal static class InstallerAndNineFixTests
             Assert(!File.Exists(installRes.StartMenuShortcutPath), "managed shortcut must be removed");
             Assert(File.Exists(Path.Combine(targetDir, "setup-state.json")) && File.Exists(Path.Combine(targetDir, "machines", "DemoVM", "disk.vhdx")), "task state and VHDX must remain intact after uninstall");
         });
+
+        await check("hyperv-console-permission-preflight-and-vmconnect-runas-fallback", () =>
+        {
+            var proHost = new HostInfo("Professional", 16L << 30, 8L << 30, 8, true, 26100, null);
+            var okFacts = new PlatformFacts("Windows", "x64", "Professional", true, true, 16, false, false, Build: 26100);
+            var deniedPreflight = Machine.ReadHyperVPreflight(proHost, okFacts, hasConsolePermissionOverride: false);
+            Assert(!deniedPreflight.HasConsolePermission && deniedPreflight.SummaryLine.Contains("尚未生效"),
+                "preflight must explicitly warn when Hyper-V console permission is absent in current token");
+            var grantedPreflight = Machine.ReadHyperVPreflight(proHost, okFacts, hasConsolePermissionOverride: true);
+            Assert(grantedPreflight.HasConsolePermission && grantedPreflight.ConsolePermissionSummary.Contains("Hyper-V 控制台权限"),
+                "preflight must report console permission ready when token has access");
+
+            var normalStart = HyperV.BuildVmConnectStartInfo("Claude-Workspace", hasConsoleAccess: true);
+            Assert(string.IsNullOrEmpty(normalStart.Verb) && normalStart.ArgumentList.SequenceEqual(["localhost", "Claude-Workspace"]),
+                "normal vmconnect launch must not prompt UAC when token already has access");
+            var elevatedStart = HyperV.BuildVmConnectStartInfo("Claude-Workspace", hasConsoleAccess: false);
+            Assert(string.Equals(elevatedStart.Verb, "runas", StringComparison.OrdinalIgnoreCase) && elevatedStart.ArgumentList.SequenceEqual(["localhost", "Claude-Workspace"]),
+                "vmconnect must auto-elevate via runas when standard token lacks Hyper-V Administrators access");
+            return Task.CompletedTask;
+        });
+
+        await check("apply-route-state-write-guard-blocks-foreign-workspace-overwrite", () =>
+        {
+            var caseDir = Path.Combine(work, "apply-route-guard");
+            var foreignDir = Path.Combine(caseDir, "ForeignTask");
+            var draftDir = Path.Combine(caseDir, "NewDraft");
+            Paths.EnsureWorkspace(foreignDir);
+            Paths.EnsureWorkspace(draftDir);
+
+            // Foreign production task already on disk with a real VmId.
+            var existingProd = new SessionState
+            {
+                VmId = "355f1237-3035-4b66-ae62-d1366ee17f56",
+                SetupFinished = true,
+                Options = new SetupOptions { Root = foreignDir, VmName = "Claude-Workspace", WorkspaceId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+            };
+            existingProd.Save();
+
+            // Uncreated session pointing to foreignDir MUST be blocked from overwriting existingProd.
+            var foreignTarget = new SessionState
+            {
+                VmId = "",
+                Options = new SetupOptions { Root = foreignDir, VmName = "Claude-Workspace", WorkspaceId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+            };
+            var blockedDifferentRoot = false;
+            try { SetupWindow.ValidateApplyRouteStateWriteTarget(foreignTarget, draftDir); }
+            catch (SetupException ex) { blockedDifferentRoot = ex.Message.Contains("已切换到新的任务目录"); }
+            Assert(blockedDifferentRoot, "mismatched UI root must block writing to old state root");
+
+            var blockedForeignState = false;
+            try { SetupWindow.ValidateApplyRouteStateWriteTarget(foreignTarget, foreignDir); }
+            catch (SetupException ex) { blockedForeignState = ex.Message.Contains("已阻止覆写"); }
+            Assert(blockedForeignState, "uncreated session must never overwrite foreign setup-state.json with VmId or different WorkspaceId");
+
+            // Same-WorkspaceId uncreated draft is still allowed.
+            var sameDraft = new SessionState
+            {
+                VmId = "",
+                Options = new SetupOptions { Root = draftDir, VmName = "Claude-Test", WorkspaceId = "cccccccccccccccccccccccccccccccc" }
+            };
+            sameDraft.Save();
+            SetupWindow.ValidateApplyRouteStateWriteTarget(sameDraft, draftDir);
+            return Task.CompletedTask;
+        });
     }
 }
