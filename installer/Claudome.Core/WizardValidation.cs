@@ -83,6 +83,7 @@ public static class WizardStepValidator
         var suggestedName = SuggestAvailableVmName(vmName, existingVmNames);
         var suggestedRoot = SuggestAvailableRoot(fullRoot);
 
+        var isSameWorkspaceOnDisk = false;
         if (File.Exists(statePath))
         {
             string? foundWorkspaceId = null;
@@ -107,6 +108,7 @@ public static class WizardStepValidator
                     SuggestedVmName: suggestedName,
                     SuggestedRoot: suggestedRoot);
             }
+            isSameWorkspaceOnDisk = true;
         }
 
         if (existingVmNames is not null && existingVmNames.Any(n => string.Equals(n, vmName.Trim(), StringComparison.OrdinalIgnoreCase)))
@@ -122,6 +124,9 @@ public static class WizardStepValidator
                     SuggestedRoot: suggestedRoot);
             }
         }
+
+        if (isSameWorkspaceOnDisk)
+            return null;
 
         if (Directory.Exists(fullRoot) && Directory.EnumerateFileSystemEntries(fullRoot).Any())
         {
@@ -232,7 +237,7 @@ public static class WizardStepValidator
             case 2:
                 if (s.HasCreatedVm) return new(true);
                 if (s.IsOfficialIsoDownloadActive)
-                    return new(true, "微软官方 Windows 11 ISO 正在后台下载，可先前往配置网络节点与账号；开始安装前须等待下载与版本读取完成。", ParallelDownloadNotice: true);
+                    return new(true, "Windows 11 镜像正在后台下载或读取版本，可先前往配置网络节点与账号；开始安装前须等待完成并勾选许可。", ParallelDownloadNotice: true);
                 if (string.IsNullOrWhiteSpace(s.IsoPath) || !File.Exists(s.IsoPath))
                     return new(false, "请先选择本机 Windows 11 x64 ISO，或启动微软官网直链下载后再进入下一步。");
                 if (!s.MediaLoadedAndMatchesIso)

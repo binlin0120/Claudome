@@ -481,7 +481,7 @@ public sealed partial class SetupWindow : Window
             selectedImg is not null &&
             string.Equals(selectedMedia.Sha256, isoHash.Text.Trim(), StringComparison.OrdinalIgnoreCase);
         var officialDlActive = mediaBusy && mediaCancellation is { IsCancellationRequested: false } &&
-            !string.IsNullOrWhiteSpace(isoUrl.Text);
+            (!string.IsNullOrWhiteSpace(isoUrl.Text) || (!string.IsNullOrWhiteSpace(isoPathVal) && File.Exists(isoPathVal)));
         var netSource = source.SelectedItem?.ToString() ?? "稍后配置";
         var chainOn = source.SelectedIndex != 3 && (chain.IsChecked == true || (node.SelectedItem as ProxyNode)?.Upstream is not null);
         var hasUpstream = (upstreamNode.SelectedItem as ProxyNode) is not null || (node.SelectedItem as ProxyNode)?.Upstream is not null;
@@ -525,16 +525,52 @@ public sealed partial class SetupWindow : Window
         if (step2CollisionBanner is null || step2CollisionText is null) return;
         if (queryHostVms && string.IsNullOrEmpty(state.VmId) && ProductProfile.IsHyperVStandalone)
         {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var idsByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             try
             {
-                var found = VmInventory.ListHyperVReadOnly();
-                cachedHostVmNames = found.Select(v => v.Name).Where(n => !string.IsNullOrWhiteSpace(n)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-                cachedHostVmIdsByName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var v in found)
-                    if (!string.IsNullOrWhiteSpace(v.Name) && !string.IsNullOrWhiteSpace(v.Id))
-                        cachedHostVmIdsByName[v.Name] = v.Id;
+                foreach (var v in VmInventory.ListHyperVReadOnly())
+                {
+                    if (string.IsNullOrWhiteSpace(v.Name)) continue;
+                    names.Add(v.Name);
+                    if (!string.IsNullOrWhiteSpace(v.Id)) idsByName[v.Name] = v.Id;
+                }
             }
             catch { }
+            // Non-elevated users may not have WMI Hyper-V query access; supplement read-only from known local task states (zero UAC).
+            var knownStateFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                Path.Combine(ProductProfile.DefaultWorkspaceRoot, "setup-state.json")
+            };
+            try
+            {
+                var prefPath = Path.Combine(ProductProfile.AppDataDirectory, "preferences.json");
+                if (File.Exists(prefPath))
+                {
+                    using var pdoc = JsonDocument.Parse(File.ReadAllText(prefPath));
+                    if (pdoc.RootElement.TryGetProperty("StatePath", out var sp) && sp.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(sp.GetString()))
+                        knownStateFiles.Add(sp.GetString()!);
+                }
+            }
+            catch { }
+            foreach (var sf in knownStateFiles)
+            {
+                if (!File.Exists(sf)) continue;
+                try
+                {
+                    var st = JsonFile.Read<SessionState>(sf);
+                    if (!string.IsNullOrWhiteSpace(st.VmId) &&
+                        !string.Equals(st.Options.WorkspaceId, state.Options.WorkspaceId, StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(st.Options.VmName))
+                    {
+                        names.Add(st.Options.VmName);
+                        idsByName[st.Options.VmName] = st.VmId;
+                    }
+                }
+                catch { }
+            }
+            cachedHostVmNames = [.. names];
+            cachedHostVmIdsByName = idsByName;
         }
         var col = WizardStepValidator.InspectStep2Collision(
             root.Text.Trim(), vmName.Text.Trim(), !string.IsNullOrEmpty(state.VmId),
@@ -996,7 +1032,10 @@ public sealed partial class SetupWindow : Window
             {
                 ValidateSavedRouteSnapshot(state.Options, saved);
                 if (HasUnappliedNetworkDraft(o, secrets, state.Options, saved))
-                    throw new SetupException("存在尚未应用的网络草稿。请在「4 网络节点」点击「应用线路」，或点击「恢复原已保存线路」后再继续部署。");
+                {
+                    Go(3);
+                    throw new SetupException("存在尚未应用的网络草稿。已自动跳转至「4 网络节点」，请点击「应用线路」或「恢复原已保存线路」后再继续部署。");
+                }
                 secrets = MergeRuntimeCredentials(saved, secrets);
                 o.NetworkSource = state.Options.NetworkSource;
                 o.NodeName = state.Options.NodeName;
@@ -1008,7 +1047,10 @@ public sealed partial class SetupWindow : Window
                 o.TimeZoneId = state.Options.TimeZoneId;
             }
             else if (o.NetworkSource != "稍后配置")
-                throw new SetupException("存在尚未应用的网络草稿。请在「4 网络节点」点击「应用线路」，或恢复为「稍后配置」后再继续部署。");
+            {
+                Go(3);
+                throw new SetupException("存在尚未应用的网络草稿。已自动跳转至「4 网络节点」，请点击「应用线路」或恢复为「稍后配置」后再继续部署。");
+            }
         }
         else
         {

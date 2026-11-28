@@ -115,6 +115,16 @@ internal static class InstallerAndNineFixTests
             Directory.CreateDirectory(Path.Combine(draftDir, "downloads"));
             Directory.CreateDirectory(Path.Combine(draftDir, "private"));
             Assert(WizardStepValidator.ValidateStep(1, MakeSnap(targetRoot: draftDir)).Allowed, "step 1 must allow initialized draft workspace without setup-state.json");
+            // Same WorkspaceId setup-state.json with VmId="" (e.g. returning to Step 2 to rename VM after a collision) must NOT trigger NonEmptyDirectory!
+            var retrySameWsDir = Path.Combine(dirRoot, "RetrySameWs");
+            Paths.EnsureWorkspace(retrySameWsDir);
+            JsonFile.Write(Path.Combine(retrySameWsDir, "setup-state.json"), new SessionState
+            {
+                VmId = "",
+                Options = new SetupOptions { Root = retrySameWsDir, VmName = "Fresh-VM-2", WorkspaceId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+            });
+            Directory.CreateDirectory(Path.Combine(retrySameWsDir, "checkpoints-history"));
+            Assert(WizardStepValidator.ValidateStep(1, MakeSnap(targetRoot: retrySameWsDir, vmName: "Fresh-VM-2")).Allowed, "same WorkspaceId draft state must not trigger NonEmptyDirectory");
             // If a foreign machines folder exists in a draft dir without setup-state.json, step 1 still blocks!
             var dirtyDraftDir = Path.Combine(dirRoot, "DirtyDraft");
             Paths.EnsureWorkspace(dirtyDraftDir);

@@ -68,10 +68,25 @@ public sealed partial class SetupWindow
         routeActionsCard.Visibility = hasContext ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    internal bool HasSavedRouteSnapshot() =>
-        state.Completed.Contains("software") ||
-        (!string.IsNullOrEmpty(state.VmId) && (appliedSecrets is not null || state.Options.NetworkSource == "稍后配置")) ||
-        (File.Exists(state.Options.StatePath) && (!string.IsNullOrEmpty(appliedSecrets?.SelectedNodeJson) || state.Options.NetworkSource == "稍后配置"));
+    internal bool HasSavedRouteSnapshot()
+    {
+        if (state.Completed.Contains("software")) return true;
+        if (!string.IsNullOrEmpty(state.VmId) && (appliedSecrets is not null || state.Options.NetworkSource == "稍后配置"))
+            return true;
+        // For an uncreated task, ONLY treat the active target directory as having a saved snapshot if its own
+        // setup-state.json exists and belongs to THIS WorkspaceId (never inheriting another task's default dir).
+        var activeRoot = string.IsNullOrWhiteSpace(root.Text) ? state.Options.Root : root.Text.Trim();
+        var activeStatePath = Path.Combine(activeRoot, "setup-state.json");
+        if (!File.Exists(activeStatePath)) return false;
+        try
+        {
+            var onDisk = JsonFile.Read<SessionState>(activeStatePath);
+            if (!string.Equals(onDisk.Options.WorkspaceId, state.Options.WorkspaceId, StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+        catch { return false; }
+        return !string.IsNullOrEmpty(appliedSecrets?.SelectedNodeJson) || state.Options.NetworkSource == "稍后配置";
+    }
 
     private Secrets ResolveAppliedSnapshotSecrets(bool throwOnSecretError = false)
     {
