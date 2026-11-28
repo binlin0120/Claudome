@@ -40,6 +40,29 @@ public static class SelfTests
         await BootstrapTests.Run(Check,root);
         await NetworkSniTests.Run(Check,root);
         await InstallerAndNineFixTests.Run(Check, root);
+        await Check("network-paste-normalizes-chat-yaml-without-changing-node-secrets", () => Sync(() =>
+        {
+            const string pasted = """
+                proxies:\
+                &#x20; \- name: "sample"\
+                &#x20;   type: vless\
+                &#x20;   server: example.test\
+                &#x20;   port: 443\
+                &#x20;   uuid: "00000000-0000-0000-0000-000000000001"\
+                &#x20;   servername: www\.example.test\
+                &#x20;   reality-opts:\
+                &#x20;     short-id: ""\
+                &#x20;   network: tcp
+                """;
+            var result = NetworkImport.Parse(NetworkImport.NormalizePastedYaml(pasted));
+            var node = result.Nodes.Single();
+            using var json = JsonDocument.Parse(node.Json);
+            Assert(result.Unsupported == 0 && json.RootElement.GetProperty("servername").GetString() == "www.example.test" &&
+                json.RootElement.GetProperty("reality-opts").GetProperty("short-id").GetString() == "",
+                "chat-escaped config should import with the original Reality short ID");
+            const string normal = "socks5://u:p%26amp%3B@example.test:1080#Proxy";
+            Assert(NetworkImport.NormalizePastedYaml(normal) == normal, "ordinary share links must retain encoded credentials");
+        }));
         await Check("clipboard-transfers-unicode-multiline-and-checks-operation-identity", () => Sync(() => {
             const string text = "汉字 / English / 😀\r\n第二行\t!@#\n";
             const string runId = "c10b2def939a4a3480262dff0e95cb4c";

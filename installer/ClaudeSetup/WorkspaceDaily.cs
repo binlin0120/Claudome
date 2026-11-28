@@ -57,6 +57,8 @@ public sealed partial class SetupWindow
         }
         enteringWorkspace = true;
         string? dailyNetworkError = null;
+        var showDailyNetworkDialog = true;
+        var dailyEntrySucceeded = false;
         try
         {
             Navigate(7);
@@ -64,12 +66,15 @@ public sealed partial class SetupWindow
             autoConnectDesktop = true;
             if (!hasNetwork)
             {
-                await ConnectDesktop(requested: true);
+                if (state.Options.PlatformId != "hyperv" || !state.Completed.Contains("guest-ready"))
+                    await ConnectDesktop(requested: true);
                 var engine = Engine();
                 await Perform(async (_, token) =>
                 {
                     if (BoundaryRuntime.BackendFor(state) is not null) return;
                     await engine.OpenOriginalOffline(state, token);
+                    if (state.SetupFinished) state.Status = "设置已完成";
+                    dailyEntrySucceeded = true;
                 }, useSavedOptions: true);
             }
             else
@@ -79,21 +84,39 @@ public sealed partial class SetupWindow
                     using var taskLock = WorkspaceLock.Acquire(state);
                     RequireCurrentCheckpoint(state, JsonFile.Read<SessionState>(state.Options.StatePath));
                     var login = AppliedLogin();
+                    state.NetworkPassed = false;
                     try
                     {
-                        if (BoundaryRuntime.BackendFor(state) is not null)
+                        var engine = Engine();
+                        Task<bool> EstablishNewConnection() => engine.ReconnectConfiguredWorkspace(state, login, token, networkOnly,
+                            RecordTaskActivity, () => ConnectReadyHyperVDesktopDuringNetwork(token));
+                        async Task<bool> OpenUsingCurrentConnection()
                         {
+                            if (BoundaryRuntime.BackendFor(state) is not { } active)
+                                return await EstablishNewConnection();
+
                             await BoundaryRuntime.VerifyCurrent(state, token);
-                            var active = BoundaryRuntime.BackendFor(state)!;
-                            await Engine().StartOriginalDesktop(state, active, token);
-                            var opened = await Engine().ReadDailyGuest(active, state, login, token, networkOnly);
-                            RecordTaskActivity(networkOnly ? "受控网络已连接，来宾出口已核对。" : DailyReadyMessage(opened));
-                            return;
+                            await engine.StartOriginalDesktop(state, active, token);
+                            await ConnectReadyHyperVDesktopDuringNetwork(token);
+                            RecordTaskActivity("受控通道已建立，正在核验来宾出口…");
+                            return await engine.ReadDailyGuest(active, state, login, token, networkOnly);
                         }
-                        var browserOpened = await Engine().ReconnectConfiguredWorkspace(state, login, token, networkOnly);
+                        var browserOpened = state.Options.PlatformId == "hyperv"
+                            ? await Deployment.RetryDailyGuestSessionWithFreshConnection(OpenUsingCurrentConnection, EstablishNewConnection,
+                                () => RecordTaskActivity("来宾管理连接暂未就绪，正在自动重连…"), token)
+                            : await OpenUsingCurrentConnection();
+                        if (state.SetupFinished) state.Status = "设置已完成";
+                        dailyEntrySucceeded = true;
                         RecordTaskActivity(networkOnly ? "受控网络已连接，来宾出口已核对。" : DailyReadyMessage(browserOpened));
                     }
                     catch (OperationCanceledException) { throw; }
+                    catch (GuestCopySessionPendingException error)
+                    {
+                        state.NetworkPassed = false;
+                        showDailyNetworkDialog = false;
+                        dailyNetworkError = error.Message;
+                        RecordTaskActivity(dailyNetworkError);
+                    }
                     catch (GuestCheckPendingException error) when (BoundaryRuntime.BackendFor(state) is not null)
                     {
                         state.NetworkPassed = false;
@@ -126,11 +149,28 @@ public sealed partial class SetupWindow
                 if (!string.IsNullOrEmpty(dailyNetworkError))
                 {
                     SetDesktopConnectionStatus(dailyNetworkError);
-                    Notice(dailyNetworkError);
+                    if (showDailyNetworkDialog) Notice(dailyNetworkError);
                 }
+                else if (dailyEntrySucceeded && state.SetupFinished && HasConnectedDesktop)
+                    SetDesktopConnectionStatus(DesktopConnectedStatus());
             }
         }
-        finally { enteringWorkspace = false; }
+        finally
+        {
+            enteringWorkspace = false;
+            if (!closeAfterPause)
+            {
+                UpdateDesktopGuide();
+                UpdateDesktopFrameGeometry();
+            }
+        }
+    }
+
+    private Task ConnectReadyHyperVDesktopDuringNetwork(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        return state.Options.PlatformId == "hyperv" && state.Completed.Contains("guest-ready")
+            ? ConnectDesktop(requested: true) : Task.CompletedTask;
     }
 
     private string DailyReadyMessage(bool browserOpened) =>
@@ -149,6 +189,8 @@ public sealed partial class Deployment
     {
         await backend.EnsureMachine(state, token);
         if (backend is VirtualBox box) await box.EnsureRunning(state, token);
+        else if (backend is HyperV hyperV && state.Completed.Contains("guest-ready"))
+            await hyperV.EnsureRunning(state, token);
         else if (!await backend.IsRunning(state, token)) await backend.Open(state, token);
     }
 
@@ -204,7 +246,24 @@ public sealed partial class Deployment
         return result.GetProperty("browserOpened").GetBoolean();
     }
 
-    internal async Task<bool> ReconnectConfiguredWorkspace(SessionState state, Secrets secrets, CancellationToken token, bool networkOnly)
+    internal static async Task<bool> RetryDailyGuestSessionWithFreshConnection(
+        Func<Task<bool>> open, Func<Task<bool>> reconnect, Action showRetry, CancellationToken token)
+    {
+        try
+        {
+            return await open();
+        }
+        catch (GuestCopySessionPendingException)
+        {
+            token.ThrowIfCancellationRequested();
+            showRetry();
+            await Task.Delay(TimeSpan.FromSeconds(3), token);
+            return await reconnect();
+        }
+    }
+
+    internal async Task<bool> ReconnectConfiguredWorkspace(SessionState state, Secrets secrets, CancellationToken token, bool networkOnly,
+        Action<string>? progress = null, Func<Task>? guestStarted = null)
     {
         IsolationPolicy.RequireSupportedPlatform(state);
         if (!HasConfiguredWorkspaceNetwork(state) || string.IsNullOrEmpty(secrets.SelectedNodeJson) ||
@@ -229,6 +288,7 @@ public sealed partial class Deployment
         var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(config)));
         if (!hash.Equals(state.CoreConfigSha256, StringComparison.OrdinalIgnoreCase))
             throw new SetupException("线路端点或来宾配置已变化，请在网络节点页重新应用已保存的线路。");
+        progress?.Invoke("正在核对节点并建立外层受控通道…");
         var backend = Backends.Create(state.Options.PlatformId);
         var retained = false;
         BusPacketRelay? relay = null;
@@ -255,15 +315,34 @@ public sealed partial class Deployment
             gateway = null;
             relay = null;
             await StartOriginalDesktop(state, backend, token);
+            if (guestStarted is not null) await guestStarted();
+            progress?.Invoke("受控通道已建立，等待来宾工具就绪…");
             var ready = false;
             for (var attempt = 0; attempt < 12 && !ready; attempt++)
             {
                 token.ThrowIfCancellationRequested();
-                ready = await backend.GuestReady(state, secrets, token);
+                if (backend is HyperV hyperV)
+                {
+                    var guest = await hyperV.ReadGuestStatus(state, secrets, token);
+                    ready = guest == HyperVGuestStatus.Ready;
+                    if (!ready)
+                        progress?.Invoke("受控通道已建立 · " + HyperV.DescribeGuestStatus(guest));
+                    if (guest is HyperVGuestStatus.CredentialsRejected or HyperVGuestStatus.AccessDenied)
+                        throw new SetupException(HyperV.DescribeGuestStatus(guest));
+                }
+                else ready = await backend.GuestReady(state, secrets, token);
                 if (!ready) await Task.Delay(1000, token);
             }
             if (!ready) throw new SetupException("来宾未登录或工具尚未就绪。进入桌面后点「一键连接网络」。");
-            var opened = await ReadDailyGuest(backend, state, secrets, token, networkOnly);
+            progress?.Invoke("虚拟机已就绪，正在核验来宾出口…");
+            bool opened;
+            try { opened = await ReadDailyGuest(backend, state, secrets, token, networkOnly); }
+            catch (GuestCheckPendingException) when (!networkOnly && state.Options.PlatformId == "hyperv")
+            {
+                progress?.Invoke("来宾出口暂未返回有效结果，正在补做一次核验…");
+                await Task.Delay(TimeSpan.FromSeconds(1), token);
+                opened = await ReadDailyGuest(backend, state, secrets, token, networkOnly: true);
+            }
             BoundaryRuntime.RetainBackend(backend, state);
             retained = true;
             return opened;

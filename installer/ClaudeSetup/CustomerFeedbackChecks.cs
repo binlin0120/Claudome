@@ -353,6 +353,22 @@ public sealed partial class SetupWindow
         await SaveAlignmentView("desktop-network-progress");
         var liveProgress=!desktopContinue!.IsEnabled&&desktopActivity!.Text.Contains("37%")&&desktopActivity.Text.Contains("安装网络组件")&&desktopActivityProgress!.Value==37&&desktopActivityProgress.Visibility==Visibility.Visible&&!consolePlaceholder!.Text.Contains("已暂停");
         if(!liveProgress)failed++;rows.Add(new{name="network-preparation-progress-visible-on-desktop",passed=liveProgress});
+        var previousSetupFinished = state.SetupFinished;
+        var previousPendingActions = state.PendingActions;
+        var hadGuestReady = state.Completed.Contains("guest-ready");
+        if (!hadGuestReady) state.Completed.Add("guest-ready");
+        state.PendingActions = [];
+        desktopFullscreen = enteringWorkspace = state.SetupFinished = true;
+        RecordTaskActivity("正在核验来宾出口…");
+        var stableFullscreen = consoleStatus!.Text == "正在核验来宾出口…" &&
+            consoleStatus.TextWrapping == TextWrapping.NoWrap && desktopActivityProgress!.Visibility == Visibility.Collapsed &&
+            desktopDetailDrawer!.Visibility == Visibility.Collapsed;
+        if (!stableFullscreen) failed++;
+        rows.Add(new { name = "fullscreen-daily-network-progress-keeps-desktop-area-stable", passed = stableFullscreen });
+        desktopFullscreen = enteringWorkspace = false;
+        state.SetupFinished = previousSetupFinished;
+        state.PendingActions = previousPendingActions;
+        if (!hadGuestReady) state.Completed.Remove("guest-ready");
         busy=false;AllowEditing(true);taskFaulted=true;RecordTaskActivity(ExternalGateway.BootstrapFailureMessage("BOOTSTRAP_DNS_TLS_FAILED"));SetDesktopConnectionStatus(DesktopWaitingText());UpdateDesktopGuide();
         await SaveAlignmentView("desktop-network-failure");
         var visibleFailure=consolePlaceholder!.Text.Contains("BOOTSTRAP_DNS_TLS_FAILED")&&desktopActivity!.Text.Contains("BOOTSTRAP_DNS_TLS_FAILED")&&desktopContinue!.IsEnabled&&desktopActivityProgress!.Visibility==Visibility.Collapsed;

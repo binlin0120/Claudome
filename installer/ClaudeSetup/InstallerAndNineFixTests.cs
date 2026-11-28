@@ -366,6 +366,60 @@ internal static class InstallerAndNineFixTests
             catch (SetupException ex) { rolledBack = ex.Message.Contains("已自动完整恢复原程序"); }
             Assert(rolledBack && File.ReadAllText(Path.Combine(targetDir, "Claudome.exe")) == "HYPERV-EXE-0.5.1", "failed upgrade must rollback cleanly to 0.5.1");
 
+            var elsewhere = Path.Combine(caseDir, "unregistered-copy");
+            Directory.CreateDirectory(elsewhere);
+            File.WriteAllText(Path.Combine(elsewhere, "Claudome.exe"), "other copy");
+            var mismatchRejected = false;
+            try { InstallationManager.ExecuteUninstall(elsewhere, writeWindowsRegistry: false, recordPathOverride: recPath); }
+            catch (SetupException) { mismatchRejected = true; }
+            Assert(mismatchRejected && File.Exists(Path.Combine(elsewhere, "Claudome.exe")) &&
+                File.Exists(recPath) && File.Exists(installRes.StartMenuShortcutPath), "unregistered uninstall must not affect either copy");
+
+            var damaged = Path.Combine(caseDir, "interrupted-copy");
+            Directory.CreateDirectory(damaged);
+            File.WriteAllText(Path.Combine(damaged, "Claudome.exe"), "HYPERV-EXE-0.5.1");
+            var damagedRecord = Path.Combine(caseDir, "damaged-record.json");
+            var recoveryOptions = new InstallOperationOptions(damaged, CreateStartMenuShortcut: false, WriteWindowsRegistry: false,
+                RecordPathOverride: damagedRecord, HostCheckOverride: eligibleHost, BinaryIdentityReader: MockIdentity);
+            FileStream? lockExe = null;
+            var recoveryRequired = false;
+            try
+            {
+                await InstallationManager.ExecuteInstallOrUpgradeAsync(new MemoryStream(p52.ZipBytes), p52.Meta,
+                    recoveryOptions with { FaultInjectionBeforeFinalize = () =>
+                    {
+                        lockExe = new FileStream(Path.Combine(damaged, "Claudome.exe"), FileMode.Open, FileAccess.Read, FileShare.Read);
+                        throw new IOException("simulated failure after replacement");
+                    } });
+            }
+            catch (SetupException ex) { recoveryRequired = ex.Message.Contains("备份保留"); }
+            finally { lockExe?.Dispose(); }
+            Assert(recoveryRequired && InstallationManager.HasInterruptedSetup(damaged) &&
+                Directory.GetDirectories(damaged, ".claudome-setup-bak-*").Length == 1,
+                "incomplete rollback must retain verified recovery material");
+            Assert(SelfUpdater.TryGetPendingUpdateBlocker(damaged, out _), "online update must wait for setup recovery");
+            var recovered = await InstallationManager.ExecuteInstallOrUpgradeAsync(new MemoryStream(p51.ZipBytes), p51.Meta, recoveryOptions);
+            Assert(recovered.Succeeded && recovered.InstalledVersion == "0.5.1" && !InstallationManager.HasInterruptedSetup(damaged),
+                "restart the installer to recover before comparing candidate versions");
+
+            var firstInstall = Path.Combine(caseDir, "failed-fresh-install");
+            var failedMenu = Path.Combine(caseDir, "failed-start-menu");
+            var blockedDesktop = Path.Combine(caseDir, "blocked-desktop");
+            File.WriteAllText(blockedDesktop, "not a directory");
+            var failedRecord = Path.Combine(caseDir, "failed-record.json");
+            var failedInstall = false;
+            try
+            {
+                await InstallationManager.ExecuteInstallOrUpgradeAsync(new MemoryStream(p51.ZipBytes), p51.Meta,
+                    new InstallOperationOptions(firstInstall, CreateDesktopShortcut: true, WriteWindowsRegistry: false,
+                        RecordPathOverride: failedRecord, StartMenuDirectoryOverride: failedMenu, DesktopDirectoryOverride: blockedDesktop,
+                        HostCheckOverride: eligibleHost, BinaryIdentityReader: MockIdentity));
+            }
+            catch (SetupException) { failedInstall = true; }
+            Assert(failedInstall && !File.Exists(Path.Combine(failedMenu, "Claudome.lnk")) &&
+                !File.Exists(Path.Combine(firstInstall, "Claudome.exe")) && !File.Exists(failedRecord),
+                "failed shortcut creation must restore all installer-owned artifacts");
+
             // 4. Shared cross-process mutex blocks SelfUpdater while installer holds directory lock!
             using (var dirLock = InstallationManager.AcquireDirectoryMutationLock(targetDir))
             {

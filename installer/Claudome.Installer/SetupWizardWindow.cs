@@ -261,6 +261,16 @@ public sealed class SetupWizardWindow : Window
             return;
         }
 
+        if (InstallationManager.HasInterruptedSetup(selectedCandidate?.DirectoryPath ?? dirInput.Text.Trim()))
+        {
+            statusBannerText.Text = "检测到上次安装未完成。恢复原程序后再继续维护。";
+            primaryBtn.Content = "恢复上次安装";
+            cancelBtn.Content = "退出";
+            dirInput.IsReadOnly = selectedCandidate is not null;
+            if (selectedCandidate is not null) dirInput.Text = selectedCandidate.DirectoryPath;
+            return;
+        }
+
         switch (currentAction)
         {
             case InstallerActionKind.FreshInstall:
@@ -421,7 +431,12 @@ public sealed class SetupWizardWindow : Window
 
     private async Task RunPrimaryActionAsync()
     {
-        if (busy) return;
+        if (busy || !hostCheck.IsEligible) return;
+        if (InstallationManager.HasInterruptedSetup(dirInput.Text.Trim()))
+        {
+            await RunInstallOrUpgradeAsync(isRepair: true);
+            return;
+        }
         if (currentAction is InstallerActionKind.SameVersionMaintenance or InstallerActionKind.NewerAlreadyInstalled)
         {
             LaunchClaudomeAndClose(selectedCandidate!.ExePath);

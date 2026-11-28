@@ -8,6 +8,9 @@ using Claudome.Transport;
 
 namespace ClaudeSetup;
 
+internal sealed class GuestCopySessionPendingException()
+    : SetupException("暂时无法建立虚拟机管理连接。可点击「一键连接网络」重试。");
+
 internal enum HyperVGuestStatus
 {
     StatusUnavailable, Ready, WindowsSetup, SessionUnavailable, CredentialsRejected, AccessDenied, BootstrapMissing,
@@ -23,7 +26,10 @@ internal enum HyperVWindowsInstallState
     NeedsRecovery
 }
 
-public sealed record HyperVDisplaySyncResult(string Before, string After, string Applied, double SelectedZoom, string[] Modes);
+public sealed record HyperVDisplaySyncResult(string Before, string After, string Applied, double SelectedZoom, string[] Modes,
+    bool PowerOffRequired = false, int MaximumWidth = 0, int MaximumHeight = 0,
+    string? WorkerError = null, long? TaskResult = null);
+internal sealed record HyperVVideoLimitResult(string Status, int Width, int Height);
 
 internal sealed record HyperVWindowsInstallDiagnosis(
     HyperVWindowsInstallState State,
@@ -38,6 +44,7 @@ public sealed class HyperV : IVmBackend
 {
     private readonly HyperV? launcher;
     private readonly bool displayOnly;
+    private readonly bool useCurrentDisplayToken;
     private readonly bool spawnerOnly;
     private readonly Func<SetupOptions, CancellationToken, Task<Stream>>? connectFixture;
     private readonly Func<SetupOptions, CancellationToken, Task<Stream>>? displayConnectFixture;
@@ -83,7 +90,11 @@ public sealed class HyperV : IVmBackend
         this.displayOnly = displayOnly;
         this.connectFixture = connectFixture;
     }
-    private HyperV(bool displayOnly) { this.displayOnly = displayOnly; }
+    private HyperV(bool displayOnly, bool useCurrentDisplayToken = false)
+    {
+        this.displayOnly = displayOnly;
+        this.useCurrentDisplayToken = useCurrentDisplayToken;
+    }
     private HyperV(Stream connectedPipe, bool spawnerOnly, Process? workerProcess = null, PrivateFile? ownedWorkerFile = null, bool recoveryChannelOnly = false)
     {
         this.spawnerOnly = spawnerOnly;
@@ -150,7 +161,8 @@ public sealed class HyperV : IVmBackend
         "init" => (spawnerOnly || displayOnly || recoveryChannelOnly) ? SpawnerAttachTimeout : TimeSpan.FromSeconds(30),
         "ready" => TimeSpan.FromSeconds(30),
         "repair-guest-session" => TimeSpan.FromSeconds(90),
-        "sync-display" => TimeSpan.FromSeconds(15),
+        "sync-display" => TimeSpan.FromSeconds(30),
+        "set-display-limit" => TimeSpan.FromSeconds(20),
         "launch-verifier" => LaunchVerifierTimeout,
         _ when IsCancellableReadOperation(operation) => TimeSpan.FromSeconds(30),
         _ => null
@@ -241,7 +253,7 @@ public sealed class HyperV : IVmBackend
         {
             if (launcher is null || (displayOnly && alreadyElevated))
             {
-                var useRunAs = !alreadyElevated;
+                var useRunAs = !alreadyElevated && !useCurrentDisplayToken;
                 var start = useRunAs
                     ? new ProcessStartInfo(Path.Combine(runtime, "pwsh.exe")) { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden }
                     : new ProcessStartInfo(Path.Combine(runtime, "pwsh.exe")) { UseShellExecute = false, CreateNoWindow = true };
@@ -757,6 +769,10 @@ public sealed class HyperV : IVmBackend
                     throw new HandoffException(new("Hyper-V 来宾初始化检查超时",
                         [operation == "ready" ? "来宾 PowerShell Direct 未在 30 秒内返回状态。" : "来宾会话修复未在 90 秒内返回结果。",
                          "请保留原虚拟机和当前安装进度，确认 Windows 桌面及初始化状态后继续原任务。"], "guest-wait"));
+                if (operation == "sync-display")
+                    throw new SetupException("已确认显示档位，但来宾显示调整未在 30 秒内回报结果。保留当前画面。");
+                if (operation == "set-display-limit")
+                    throw new SetupException("未能确认分辨率上限的设置结果，请确认虚拟机已关机后再检查。");
                 throw new HandoffException(new("Hyper-V 状态查询超时",
                     ["宿主机未在 30 秒内完成当前只读状态回读，已安全断开本次通道。",
                      "原虚拟机与磁盘保留完好，请确认 Hyper-V 管理器状态后继续原任务。"], "guest-wait"));
@@ -866,6 +882,8 @@ public sealed class HyperV : IVmBackend
                 if (code == "VM_TPM_ENABLE_FAILED" && result.RootElement.TryGetProperty("tpmErrorHResult", out var tpmResult) &&
                     tpmResult.TryGetInt32(out var tpmNativeCode))
                     detail += $" TPM 诊断：0x{tpmNativeCode:X8}。";
+                if (IsPendingGuestCopySession(operation, code, result.RootElement))
+                    throw new GuestCopySessionPendingException();
                 if ((operation is "copy-to" or "copy-from") &&
                     result.RootElement.TryGetProperty("copyErrorCategory", out var copyCategory) &&
                     copyCategory.GetString() is { Length: > 0 and <= 32 } category &&
@@ -891,6 +909,13 @@ public sealed class HyperV : IVmBackend
             }
             return result.RootElement.GetProperty("value").GetString() ?? "";
     }
+    internal static bool IsPendingGuestCopySession(string operation, string? code, JsonElement response) =>
+        operation == "copy-to" && code == "HYPERV_STEP_FAILED" &&
+        response.TryGetProperty("copyErrorStage", out var stage) && stage.ValueKind == JsonValueKind.String && stage.ValueEquals("session") &&
+        response.TryGetProperty("copyErrorCategory", out var category) && category.ValueKind == JsonValueKind.String && category.ValueEquals("OpenError") &&
+        response.TryGetProperty("copyErrorHResult", out var error) && error.ValueKind == JsonValueKind.Number &&
+        error.TryGetInt32(out var hresult) && hresult is unchecked((int)0x80004005) or unchecked((int)0x80131501);
+
     internal static string FallbackOperationDetail(string operation) => operation switch
     {
         "init" or "prepare" => "宿主机检查或启用 Hyper-V 功能未完成。请核对：1) 本机系统为完整 Windows 11 专业版/企业版且硬件虚拟化已开启；2) 已通过管理员确认且未被安全软件拦截；3) 若下方附带错误码，请据此排查系统功能或 DISM 日志。",
@@ -945,7 +970,8 @@ public sealed class HyperV : IVmBackend
                 createdUtc = DateTime.UtcNow
             });
         }
-        state.VmId = await Call(state.Options, "ensure", new { vmId = state.VmId }, token);
+        state.VmId = await Call(state.Options, "ensure",
+            new { vmId = state.VmId, videoLimitWidth = state.Options.HyperVVideoLimitWidth }, token);
         state.Save();
         if (File.Exists(intentPath)) try { File.Delete(intentPath); } catch { }
         return state.VmId;
@@ -1096,7 +1122,33 @@ public sealed class HyperV : IVmBackend
         var arguments=args.ToArray(); var interactive=arguments.Any(a=>new[]{"Configure.ps1","BridgeInstall.ps1","Rollback.ps1","Validate.ps1"}.Contains(Path.GetFileName(a)));
         return Call(s.Options,"guest",new{vmId=s.VmId,password=secrets.VmPassword,executable,arguments,interactiveScript=interactive?Catalog.EmbeddedText("InteractiveRun.ps1"):null,seconds=Math.Clamp(seconds,30,1800)},token);
     }
-    public async Task<HyperVDisplaySyncResult?> SyncGuestDisplayMode(SessionState s, Secrets secrets, int targetWidth, int targetHeight, CancellationToken token)
+    internal static async Task<HyperVDisplaySyncResult?> SyncLocalFullscreenDisplayAsync(SessionState state,
+        Secrets secrets, int width, int height, CancellationToken token, bool allowElevation = false)
+    {
+        // PowerShell Direct uses the local Hyper-V host. Restricted worker accepts only sync-display.
+        await using var display = new HyperV(displayOnly: true, useCurrentDisplayToken: !allowElevation);
+        return await display.ReadDisplayModeAsync(state, secrets, width, height, fullscreen: true, token);
+    }
+
+    internal static async Task<HyperVVideoLimitResult> SetLocalVideoLimitAsync(SessionState state,
+        int width, int height, CancellationToken token)
+    {
+        await using var display = new HyperV(displayOnly: true);
+        var raw = await display.Call(state.Options, "set-display-limit",
+            new { vmId = state.VmId, width, height }, token);
+        return JsonSerializer.Deserialize<HyperVVideoLimitResult>(raw, JsonFile.Format)
+            ?? throw new SetupException("未读取到虚拟机分辨率上限。");
+    }
+
+    private async Task<HyperVDisplaySyncResult?> ReadDisplayModeAsync(SessionState state, Secrets secrets,
+        int width, int height, bool fullscreen, CancellationToken token)
+    {
+        var raw = await Call(state.Options, "sync-display", new { vmId = state.VmId, password = secrets.VmPassword,
+            width, height, fullscreen }, token);
+        return JsonSerializer.Deserialize<HyperVDisplaySyncResult>(raw, JsonFile.Format);
+    }
+
+    public async Task<HyperVDisplaySyncResult?> SyncGuestDisplayMode(SessionState s, Secrets secrets, int targetWidth, int targetHeight, CancellationToken token, bool fullscreen = false)
     {
         // Always isolate display sync AND its cold-start child spawner away from the shared main management pipe.
         // In elevated mode, displayHelper spawns pwsh directly (zero UAC, zero main-pipe dependency).
@@ -1135,8 +1187,7 @@ public sealed class HyperV : IVmBackend
 
         try
         {
-            var raw = await helper.Call(s.Options, "sync-display", new { vmId = s.VmId, password = secrets.VmPassword, width = targetWidth, height = targetHeight }, token);
-            return JsonSerializer.Deserialize<HyperVDisplaySyncResult>(raw, JsonFile.Format);
+            return await helper.ReadDisplayModeAsync(s, secrets, targetWidth, targetHeight, fullscreen, token);
         }
         catch (Exception ex)
         {
@@ -1158,7 +1209,23 @@ public sealed class HyperV : IVmBackend
         var value = await Call(s.Options, "file-exists", new { vmId = s.VmId, password = secrets.VmPassword, file }, token);
         return bool.TryParse(value, out var exists) ? exists : throw new SetupException("未取得来宾文件核对结果。");
     }
-    public Task CopyTo(SessionState s, Secrets secrets, string local, string destination, CancellationToken token) => Call(s.Options, "copy-to", new { vmId = s.VmId, password = secrets.VmPassword, source = local, destination }, token);
+    public async Task CopyTo(SessionState s, Secrets secrets, string local, string destination, CancellationToken token)
+    {
+        var request = new { vmId = s.VmId, password = secrets.VmPassword, source = local, destination };
+        // Only retry an error that occurred before the guest session or file transfer started.
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await Call(s.Options, "copy-to", request, token);
+                return;
+            }
+            catch (GuestCopySessionPendingException) when (attempt < 5)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(attempt), token);
+            }
+        }
+    }
     internal Task CopyVerifiedResource(SessionState s, Secrets secrets, string local, string destination, Resource resource, CancellationToken token) =>
         Call(s.Options, "copy-to", new { vmId = s.VmId, password = secrets.VmPassword, source = local, destination, sha256 = resource.Sha256, size = resource.Size }, token);
     public Task CopyFrom(SessionState s, Secrets secrets, string guest, string destination, CancellationToken token) => Call(s.Options, "copy-from", new { vmId = s.VmId, password = secrets.VmPassword, source = guest, destination }, token);
@@ -1175,10 +1242,16 @@ public sealed class HyperV : IVmBackend
         return start;
     }
 
+    internal async Task EnsureRunning(SessionState s, CancellationToken token)
+    {
+        if (await IsRunning(s, token)) return;
+        Machine.CheckVmStart(s.Options);
+        await Call(s.Options, "open", Context(s), token);
+    }
+
     public async Task Open(SessionState s, CancellationToken token)
     {
-        if (!await IsRunning(s, token)) Machine.CheckVmStart(s.Options);
-        await Call(s.Options, "open", Context(s), token);
+        await EnsureRunning(s, token);
         var start = BuildVmConnectStartInfo(s.Options.VmName, Machine.HasHyperVConsoleAccess);
         try
         {

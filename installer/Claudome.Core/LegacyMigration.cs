@@ -601,6 +601,8 @@ public static class LegacyMigration
 
         // Hard Gate 2: Acquire shared cross-process directory mutation lock + exclusive migration lock.
         using var sharedDirLock = InstallationManager.AcquireDirectoryMutationLock(targetDir);
+        if (SelfUpdater.IsSwapLockActive(targetDir) || SelfUpdater.TryGetPendingUpdateBlocker(targetDir, out _, ignoreActiveLock: true))
+            throw new SetupException("目标旧版目录还有维护事务，请等待结束后再迁移。");
         var lockPath = Path.Combine(targetDir, MigrationLockFileName);
         FileStream? lockStream = null;
         try

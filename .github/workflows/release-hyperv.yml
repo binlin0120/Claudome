@@ -50,9 +50,16 @@ jobs:
           $outDir = Resolve-Path -LiteralPath 'installer/artifacts/hyperv'
           $zipName = "Claudome-HyperV_${ver}_win-x64.zip"
           $zipPath = Join-Path $outDir $zipName
+          $setupPath = Join-Path $outDir 'Claudome-Setup.exe'
           $sumsPath = Join-Path $outDir 'SHA256SUMS.txt'
           $manifestPath = Join-Path $outDir 'hyperv-latest.json'
-          if (-not (Test-Path -LiteralPath $zipPath)) { throw "Missing published ZIP: $zipPath" }
+          if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) { throw "Missing published ZIP: $zipPath" }
+          if (-not (Test-Path -LiteralPath $setupPath -PathType Leaf)) { throw "Missing published installer: $setupPath" }
+          if (-not (Test-Path -LiteralPath $sumsPath -PathType Leaf)) { throw "Missing published checksums: $sumsPath" }
+          $setupHash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content -LiteralPath $sumsPath) -notcontains "$setupHash  Claudome-Setup.exe") {
+            throw 'Published installer checksum mismatch.'
+          }
           if (-not (Test-Path -LiteralPath $manifestPath)) { throw "Missing Hyper-V manifest: $manifestPath" }
 
           $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -64,6 +71,8 @@ jobs:
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_path=$setupPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup_sha256=$setupHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "sums_path=$sumsPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "manifest_path=$manifestPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "zip_sha256=$($manifest.zipSha256)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -81,7 +90,7 @@ jobs:
 
             > **重要发行说明**：Windows 后续只维护和发布 Hyper-V 专线版；旧多线路版与 Windows 家庭版停止更新，但保留原 `releases/latest` 公共清单与历史安装包供原环境继续使用或回退。
 
-            1. 点击下方 **`${{ steps.pkg.outputs.zip_name }}`** 下载并完整解压到一个**单独的本地目录**，双击该目录中的 `Claudome.exe` 启动。
+            1. **新用户**可运行 **`Claudome-Setup.exe`** 并选择安装位置。已安装用户可在软件内更新，或使用安装器原地升级。若需使用免安装版，点击下方 **`${{ steps.pkg.outputs.zip_name }}`** 下载并完整解压到一个**单独的本地目录**，双击该目录中的 `Claudome.exe` 启动。
             2. **旧多线路版用户一键迁移（已发布的 v0.4.10 客户端本身不含迁移按钮）**：请先将本版 `${{ steps.pkg.outputs.zip_name }}` 完整解压到单独目录，打开解压后的**新版 `Claudome.exe`**，在概览页或「设置」中选择 **「从旧版升级到专线版」**（命令行也可运行新版 `Claudome.exe --migrate-legacy`），再选择旧版程序所在目录，确认宿主机预检与完整备份后再原地升级：
                - **符合条件的宿主**：已有 Hyper-V 任务校验身份后无缝续用；已有 VirtualBox / VMware 任务的磁盘、快照与记录完整保留，并可通过备份目录中的独立多线路版继续打开。
                - **Windows 家庭版或其他不合格宿主**：在任何文件替换前停止并说明原因，零改动继续保留原版与原任务。
@@ -90,7 +99,9 @@ jobs:
             ### 文件校验（SHA-256）
             - ZIP (`${{ steps.pkg.outputs.zip_name }}`): `${{ steps.pkg.outputs.zip_sha256 }}`
             - `Claudome.exe`: `${{ steps.pkg.outputs.exe_sha256 }}`
+            - `Claudome-Setup.exe`: `${{ steps.pkg.outputs.setup_sha256 }}`
           files: |
+            ${{ steps.pkg.outputs.setup_path }}
             ${{ steps.pkg.outputs.zip_path }}
             ${{ steps.pkg.outputs.sums_path }}
             ${{ steps.pkg.outputs.manifest_path }}

@@ -117,6 +117,9 @@ public static class BoundaryRuntime
     internal static int PortFor(SessionState state) => currentVm == state.VmId ? current?.EndpointPort ?? 0 : 0;
     public static Task StopFor(SessionState state) => currentVm == state.VmId ? Replace(null, "") : Task.CompletedTask;
     public static bool HasInstallationNetwork=>current?.IsAlive==true&&current.HasBootstrap;
+    internal static bool HasActiveGateway(SessionState state) =>
+        currentVm == state.VmId && current is { IsAlive: true } && (relay is not BusPacketRelay bus || bus.IsAlive);
+    internal static bool HasInstallationNetworkFor(SessionState state) => HasActiveGateway(state) && HasInstallationNetwork;
     internal static bool IsWindowsSignInNetworkActive(SessionState state) =>
         currentVm == state.VmId && current is { IsAlive: true, HasBootstrap: true, IsHeldForWindowsSignIn: true };
 

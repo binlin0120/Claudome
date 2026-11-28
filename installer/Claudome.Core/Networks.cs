@@ -38,6 +38,44 @@ public static class NetworkImport
         while (true) { var n = await stream.ReadAsync(buffer, token); if (n == 0) break; if (output.Length + n > MaximumBytes) throw new SetupException("订阅文件过大。"); output.Write(buffer, 0, n); }
         return Encoding.UTF8.GetString(output.ToArray());
     }
+    // Some chat clients copy YAML as Markdown with escaped indentation and line breaks.
+    public static string NormalizePastedYaml(string source)
+    {
+        if (Encoding.UTF8.GetByteCount(source) > MaximumBytes) throw new SetupException("配置文件超过 8 MB。");
+        var text = source.Trim();
+        if (text.StartsWith("```", StringComparison.Ordinal) && text.EndsWith("```", StringComparison.Ordinal))
+        {
+            var firstLine = text.IndexOf('\n');
+            if (firstLine >= 0 && text[..firstLine].TrimEnd('\r') is "```" or "```yaml" or "```yml" or "```json")
+                text = text[(firstLine + 1)..^3].Trim();
+        }
+        var lines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        var copiedYaml = lines.Any(line => line.Trim().Equals("proxies:\\", StringComparison.Ordinal)) &&
+            lines.Any(line => line.StartsWith("&#x20;", StringComparison.OrdinalIgnoreCase));
+        if (!copiedYaml) return text;
+
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            var spaces = 0;
+            while (line.AsSpan().StartsWith("&#x20;", StringComparison.OrdinalIgnoreCase))
+            {
+                spaces++;
+                line = line[6..];
+            }
+            if (line.EndsWith('\\')) line = line[..^1];
+            if (line.TrimStart().StartsWith("\\-", StringComparison.Ordinal) || line.TrimStart().StartsWith("\\#", StringComparison.Ordinal))
+            {
+                var index = line.IndexOf('\\');
+                line = line.Remove(index, 1);
+            }
+            if (line.TrimStart().StartsWith("servername:", StringComparison.Ordinal) || line.TrimStart().StartsWith("sni:", StringComparison.Ordinal))
+                line = line.Replace("\\.", ".", StringComparison.Ordinal);
+            lines[i] = new string(' ', spaces) + line;
+        }
+        return string.Join('\n', lines);
+    }
+
     public static NodeList Parse(string source)
     {
         if (Encoding.UTF8.GetByteCount(source) > MaximumBytes) throw new SetupException("配置文件超过 8 MB。");

@@ -389,6 +389,10 @@ public static class SelfUpdater
         if (TryGetPendingUpdateBlocker(fullAppDir, out var preBlocker, registryPath))
             throw new SetupException(preBlocker);
 
+        // The durable pending transaction covers the swap process after this parent releases the shared lock.
+        using var directoryLock = InstallationManager.AcquireDirectoryMutationLock(fullAppDir);
+        if (TryGetPendingUpdateBlocker(fullAppDir, out var freshBlocker, registryPath, ignoreActiveLock: true))
+            throw new SetupException(freshBlocker);
         FileStream authorityLock;
         try
         {
@@ -523,7 +527,8 @@ public static class SelfUpdater
         string appDir,
         out string message,
         string? registryPath = null,
-        bool ignoreActiveLock = false)
+        bool ignoreActiveLock = false,
+        bool ignoreSetupRecovery = false)
     {
         message = "";
         if (string.IsNullOrWhiteSpace(appDir) || !Directory.Exists(appDir))
@@ -537,6 +542,12 @@ public static class SelfUpdater
         if (!ignoreActiveLock && InstallationManager.IsDirectoryBusyBySetupOrMigration(fullAppDir, out var setupBlocker))
         {
             message = setupBlocker;
+            return true;
+        }
+
+        if (!ignoreSetupRecovery && InstallationManager.HasInterruptedSetup(fullAppDir))
+        {
+            message = "上次安装尚待恢复，请运行 Claudome 安装器完成恢复。";
             return true;
         }
 

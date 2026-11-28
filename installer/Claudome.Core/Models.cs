@@ -16,6 +16,8 @@ public sealed class SetupOptions
     public int MemoryMb { get; set; } = 4096;
     public int CpuCount { get; set; } = 2;
     public bool ManualCpuConfirmed { get; set; }
+    public int HyperVVideoLimitWidth { get; set; }
+    public bool HyperVVideoLimitManual { get; set; }
     public static int RecommendedCpuCount(string platformId, bool? hostNemOverride = null) =>
         platformId == "virtualbox" && (hostNemOverride ?? HostPlatform.Environment.IsHostHypervisorActive) ? 1 : 2;
     /// <summary>Returns a user-facing warning when a VirtualBox multi-vCPU configuration runs under Windows NEM.</summary>

@@ -117,15 +117,36 @@ internal static class HyperVRdpDisplayGeometry
         if (sourceWidth <= 0 || sourceHeight <= 0)
         {
             var fallback = ComputeCenteredAspectFrame(availableWidth, availableHeight, Target16By9);
-            return new(fallback, true, 0, 0, "已连接基本会话（等待来宾报告源分辨率，已启用连续缩放）。");
+            return new(fallback, true, 0, 0, "桌面已连接，正在等待来宾分辨率。");
         }
         var is16By9 = Is16By9(sourceWidth, sourceHeight);
         var ratio = is16By9 ? Target16By9 : sourceWidth / (double)sourceHeight;
         var bounds = ComputeCenteredAspectFrame(availableWidth, availableHeight, ratio);
         var status = is16By9
-            ? $"已连续铺满 16:9 桌面（源画面 {sourceWidth}×{sourceHeight} · 设备隔离已锁定）。"
+            ? $"来宾桌面 {sourceWidth}×{sourceHeight}，按比例显示。"
             : $"已按原比例完整显示来宾桌面（源画面 {sourceWidth}×{sourceHeight}，非 16:9 无裁切 · 设备隔离已锁定）。";
         return new(bounds, is16By9, sourceWidth, sourceHeight, status);
+    }
+
+    internal static (int Width, int Height) RecommendInitialVideoLimit(int monitorWidth, int monitorHeight)
+    {
+        var frame = ComputeCenteredAspectFrame(monitorWidth, monitorHeight, Target16By9);
+        if (frame.Width <= 1936 && frame.Height <= 1096) return (1920, 1080);
+        if (frame.Width <= 2560 && frame.Height <= 1440) return (2560, 1440);
+        return (3840, 2160);
+    }
+
+    internal static (int Width, int Height) FullscreenTier(double availableWidth, double availableHeight, DpiScale dpi,
+        int sourceWidth, int sourceHeight)
+    {
+        var frame = ComputeCenteredAspectFrame(availableWidth * dpi.DpiScaleX, availableHeight * dpi.DpiScaleY, Target16By9);
+        if (frame.Width <= 1936 && frame.Height <= 1096) return default;
+        // Basic VMRDP can render a desktop without emitting a source-size event.
+        var knownSource = sourceWidth > 0 && sourceHeight > 0;
+        if (knownSource && frame.Width <= sourceWidth + 16 && frame.Height <= sourceHeight + 16) return default;
+        if (knownSource && sourceWidth >= 3840 && sourceHeight >= 2160) return default;
+        if (frame.Width <= 2560 && frame.Height <= 1440) return (2560, 1440);
+        return (3840, 2160);
     }
 
     internal static bool ShouldUseRouteB(string platformId, bool guestReady, bool explicitFallbackToA) =>
@@ -507,6 +528,8 @@ internal sealed class HyperVStandaloneRdpWindow : Window
     private readonly Border frameBorder;
     private readonly HyperVRdpConsoleHost rdpHost = new();
     private readonly Func<Task> onReturnToEmbedded;
+    private readonly Func<int, int, CancellationToken, Task<FullscreenAdaptationResult?>> adaptResolution;
+    private readonly FullscreenResolutionRequest displayRequest = new();
     private readonly string vmId;
     private bool isFullscreen;
     private WindowStyle savedStyle = WindowStyle.SingleBorderWindow;
@@ -514,10 +537,12 @@ internal sealed class HyperVStandaloneRdpWindow : Window
     private ResizeMode savedResize = ResizeMode.CanResize;
     private bool returning;
 
-    public HyperVStandaloneRdpWindow(string vmName, string vmId, Func<Task> onReturnToEmbedded)
+    public HyperVStandaloneRdpWindow(string vmName, string vmId, Func<Task> onReturnToEmbedded,
+        Func<int, int, CancellationToken, Task<FullscreenAdaptationResult?>> adaptResolution)
     {
         this.vmId = vmId;
         this.onReturnToEmbedded = onReturnToEmbedded;
+        this.adaptResolution = adaptResolution;
         Title = $"Claudome 独立桌面 · {vmName}";
         Width = 1360;
         Height = 820;
@@ -610,7 +635,7 @@ internal sealed class HyperVStandaloneRdpWindow : Window
             }
             catch (Exception ex) { statusText.Text = Redaction.SafeError(ex); }
         };
-        Closing += (_, _) => rdpHost.Dispose();
+        Closing += (_, _) => { displayRequest.Cancel(); rdpHost.Dispose(); };
     }
 
     private static Button MakeButton(string text, RoutedEventHandler onClick)
@@ -649,6 +674,7 @@ internal sealed class HyperVStandaloneRdpWindow : Window
             WindowState = savedState;
         }
         fullscreenBtn.Content = isFullscreen ? "✕ 退出全屏" : "⛶ 全屏";
+        if (!enabled) displayRequest.Cancel();
         UpdateLayout();
         UpdateFrame();
     }
@@ -664,6 +690,9 @@ internal sealed class HyperVStandaloneRdpWindow : Window
             frameBorder.Width = layout.Bounds.Width;
             frameBorder.Height = layout.Bounds.Height;
         }
+        if (isFullscreen && rdpHost.IsConnected)
+            _ = displayRequest.TryAdaptAsync(availW, availH, VisualTreeHelper.GetDpi(root), rdpHost, adaptResolution,
+                message => statusText.Text = message);
     }
 
     public async Task<bool> CloseCleanlyAsync()

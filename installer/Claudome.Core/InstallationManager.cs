@@ -137,7 +137,7 @@ public sealed class AppDirectoryMutationLock : IDisposable
     }
 }
 
-public static class InstallationManager
+public static partial class InstallationManager
 {
     public const string HyperVProductId = "ClaudomeHyperVSetup";
     public const string DisplayName = "Claudome";
@@ -676,6 +676,16 @@ public static class InstallationManager
         var targetDir = NormalizeDir(options.TargetDirectory);
         VerifyDirectoryWritable(targetDir);
 
+        Directory.CreateDirectory(targetDir);
+        using var dirLock = AcquireDirectoryMutationLock(targetDir);
+        if (SelfUpdater.IsSwapLockActive(targetDir) ||
+            SelfUpdater.TryGetPendingUpdateBlocker(targetDir, out _, ignoreActiveLock: true, ignoreSetupRecovery: true))
+            throw new SetupException("目标目录已有在线更新或迁移事务，请等待完成或恢复后重试。");
+        var runningPids = FindRunningClaudomePidsInDirectory(targetDir, Environment.ProcessId);
+        if (runningPids.Count > 0)
+            throw new SetupException("目标 Claudome 正在运行，请保存工作并退出程序后再继续。");
+        RecoverSetupTransaction(targetDir, options);
+
         // Gate 2: Inspect existing target binary to enforce downgrade guard and legacy separation.
         var existingTarget = InspectCandidateDirectory(targetDir, "目标目录", false, options.BinaryIdentityReader);
         if (existingTarget is not null)
@@ -697,19 +707,6 @@ public static class InstallationManager
         if (HasActiveWorkspaceBuildLock(options.KnownWorkspaceRoots, out var busyWorkspace))
             throw new SetupException($"检测到任务目录 {busyWorkspace} 正在执行建机、写盘或配置操作。请等待当前任务完成或安全暂停后再运行安装器（安装器不会强杀建机操作）。");
 
-        // Gate 4: Refuse if target directory has pending in-app update/rollback or active migration.
-        if (SelfUpdater.TryGetPendingUpdateBlocker(targetDir, out var updateBlocker))
-            throw new SetupException($"目标目录存在未收尾的在线更新或回滚状态，请先打开原程序完成核验/恢复后再运行安装器：{updateBlocker}");
-
-        // Gate 5: Acquire shared cross-process directory mutation mutex & lock.
-        Directory.CreateDirectory(targetDir);
-        using var dirLock = AcquireDirectoryMutationLock(targetDir);
-
-        // Check target-path-specific running Claudome.exe (never killing unrelated processes!).
-        var runningPids = FindRunningClaudomePidsInDirectory(targetDir, Environment.ProcessId);
-        if (runningPids.Count > 0)
-            throw new SetupException($"目标目录中的 Claudome.exe 正在运行（PID：{string.Join("、", runningPids)}）。请先保存工作并正常退出主程序后再继续（不会关闭正在运行的虚拟机）。");
-
         var targetExe = Path.Combine(targetDir, "Claudome.exe");
         if (File.Exists(targetExe))
         {
@@ -729,7 +726,8 @@ public static class InstallationManager
                           !string.IsNullOrWhiteSpace(previousRecord.InstallDirectory) &&
                           !string.Equals(NormalizeDir(previousRecord.InstallDirectory), targetDir, StringComparison.OrdinalIgnoreCase);
 
-        var originalFiles = new Dictionary<string, (bool Existed, string Sha256)>(StringComparer.OrdinalIgnoreCase);
+        SetupMutationJournal? transaction = null;
+        var keepRecovery = false;
         var stagedHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var mutationStarted = false;
 
@@ -780,26 +778,12 @@ public static class InstallationManager
             // Backup only the exact release files that already existed (NEVER touching workspace data or user files!).
             progress?.Report("正在准备回退备份…");
             Directory.CreateDirectory(backupDir);
-            foreach (var rel in metadata.ReleaseFiles)
-            {
-                var dst = Path.Combine(targetDir, rel);
-                if (File.Exists(dst))
-                {
-                    if (StorageCleanupService.IsReparsePointPath(dst))
-                        throw new SetupException($"目标文件 {dst} 为符号链接，已拒绝替换。");
-                    var origSha = await SelfUpdater.ComputeSha256Async(dst, token);
-                    File.Copy(dst, Path.Combine(backupDir, rel), overwrite: true);
-                    originalFiles[rel] = (true, origSha);
-                }
-                else
-                {
-                    originalFiles[rel] = (false, "");
-                }
-            }
+            transaction = await CaptureSetupTransaction(targetDir, options, txId, backupDir, metadata.ReleaseFiles, token);
+            JsonFile.Write(Path.Combine(targetDir, SetupTransactionFileName), transaction);
+            mutationStarted = true;
 
             // Atomic staged replacement.
             progress?.Report($"正在写入 Claudome v{metadata.Version} 到 {targetDir}…");
-            mutationStarted = true;
             foreach (var rel in metadata.ReleaseFiles)
             {
                 token.ThrowIfCancellationRequested();
@@ -881,6 +865,7 @@ public static class InstallationManager
             if (options.WriteWindowsRegistry)
                 WriteWindowsUninstallEntry(record, options.UninstallSubKeyOverride);
 
+            File.Delete(Path.Combine(targetDir, SetupTransactionFileName));
             var actionLabel = options.IsRepair ? "修复" : (string.IsNullOrEmpty(previousVersion) ? "安装" : "升级");
             var pinHint = pathChanged ? "（安装目录已变更，请从新版开始菜单启动并重新固定任务栏图标）" : "";
             var summary = $"已完成 Claudome v{metadata.Version} {actionLabel}：{targetDir}{pinHint}";
@@ -901,16 +886,17 @@ public static class InstallationManager
         }
         catch (Exception ex)
         {
-            if (mutationStarted)
+            if (mutationStarted && transaction is not null)
             {
-                var (restoredOk, rollbackDetail) = RollbackInstallMutation(targetDir, backupDir, originalFiles);
+                var (restoredOk, rollbackDetail) = RollbackSetupTransaction(targetDir, options, transaction, backupDir);
+                keepRecovery = !restoredOk;
                 if (restoredOk)
                 {
                     if (ex is OperationCanceledException)
                         throw new OperationCanceledException("安装已取消，已完整恢复先前状态且未残留半成品文件。", ex);
                     throw new SetupException($"安装未完成，已自动完整恢复原程序（{rollbackDetail}）：{ex.Message}");
                 }
-                throw new SetupException($"安装失败且自动回退不完整（{rollbackDetail}），请关闭占用进程后重新运行安装器修复。原始错误：{ex.Message}");
+                throw new SetupException($"安装失败且自动回退不完整（{rollbackDetail}）。原版备份保留在 {backupDir}，请关闭占用进程后重新运行安装器恢复。原始错误：{ex.Message}");
             }
             if (ex is OperationCanceledException)
                 throw new OperationCanceledException("安装已取消，未修改目标目录。", ex);
@@ -919,49 +905,8 @@ public static class InstallationManager
         finally
         {
             try { if (Directory.Exists(stageDir)) Directory.Delete(stageDir, recursive: true); } catch { }
-            try { if (Directory.Exists(backupDir)) Directory.Delete(backupDir, recursive: true); } catch { }
+            if (!keepRecovery) { try { if (Directory.Exists(backupDir)) Directory.Delete(backupDir, recursive: true); } catch { } }
         }
-    }
-
-    private static (bool Succeeded, string Detail) RollbackInstallMutation(
-        string targetDir,
-        string backupDir,
-        Dictionary<string, (bool Existed, string Sha256)> originalFiles)
-    {
-        var failures = new List<string>();
-        foreach (var (rel, info) in originalFiles)
-        {
-            var dst = Path.Combine(targetDir, rel);
-            if (!info.Existed)
-            {
-                if (File.Exists(dst))
-                {
-                    try { File.Delete(dst); }
-                    catch (Exception ex) { failures.Add($"移除新增文件 {rel} 失败：{ex.Message}"); }
-                }
-                continue;
-            }
-            var bak = Path.Combine(backupDir, rel);
-            if (!File.Exists(bak))
-            {
-                failures.Add($"缺少回退备份 {rel}");
-                continue;
-            }
-            try
-            {
-                File.Copy(bak, dst, overwrite: true);
-                var restoredSha = StorageCleanupService.ComputeFileSha256Safe(dst);
-                if (!string.Equals(restoredSha, info.Sha256, StringComparison.OrdinalIgnoreCase))
-                    failures.Add($"恢复后 {rel} 校验不一致");
-            }
-            catch (Exception ex)
-            {
-                failures.Add($"恢复 {rel} 失败：{ex.Message}");
-            }
-        }
-        return failures.Count == 0
-            ? (true, "全部原文件校验一致")
-            : (false, string.Join("；", failures));
     }
 
     /// <summary>
@@ -1029,6 +974,13 @@ public static class InstallationManager
             throw new SetupException($"当前程序目录存在未收尾的更新事务，请先处理后再卸载：{blocker}");
 
         using var dirLock = AcquireDirectoryMutationLock(installDir);
+        if (SelfUpdater.IsSwapLockActive(installDir) || SelfUpdater.TryGetPendingUpdateBlocker(installDir, out _, ignoreActiveLock: true))
+            throw new SetupException("当前程序目录还有维护事务，请等待结束后再卸载。");
+        record = LoadInstallRecord(recordPathOverride);
+        if (record is null || record.ProductId != HyperVProductId || record.Channel != "hyperv" ||
+            !string.Equals(NormalizeDir(record.InstallDirectory), installDir, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(record.ExePath, Path.Combine(installDir, "Claudome.exe"), StringComparison.OrdinalIgnoreCase))
+            throw new SetupException("当前副本与安装登记不一致。请从 Windows 应用列表卸载已登记的 Claudome。");
 
         var runningPids = FindRunningClaudomePidsInDirectory(installDir, excludePid: allowSelfPid);
         if (runningPids.Count > 0)
@@ -1083,7 +1035,8 @@ public static class InstallationManager
         {
             foreach (var lnk in new[] { record.StartMenuShortcutPath, record.DesktopShortcutPath })
             {
-                if (string.IsNullOrWhiteSpace(lnk) || !File.Exists(lnk)) continue;
+                if (string.IsNullOrWhiteSpace(lnk) || !File.Exists(lnk) ||
+                    !string.Equals(TryResolveShortcutTarget(lnk), exePath, StringComparison.OrdinalIgnoreCase)) continue;
                 try
                 {
                     File.Delete(lnk);

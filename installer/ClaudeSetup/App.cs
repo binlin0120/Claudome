@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows.Interop;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Windows;
@@ -119,6 +121,9 @@ public sealed partial class SetupWindow : Window
     private readonly TextBlock title = new(), subtitle = new(), hostText = new(), hostNote = new(), banner = new();
     private readonly List<StackPanel> pages = [];
     private readonly List<Button> navigationButtons = [];
+    private readonly ComboBox initialVideoLimit = Choice([]);
+    private readonly TextBlock initialVideoLimitHint = Text("", 11);
+    private StackPanel? initialVideoLimitField;
     private readonly ComboBox platform = Choice([]), fixedNtfsDrives = Choice([]), candidateIsos = Choice([]);
     private readonly TextBlock platformReason = new() { TextWrapping = TextWrapping.Wrap, Foreground = Muted, LineHeight = 22 };
     private readonly TextBox root = Input(), vmName = Input("Claude-Workspace"), memory = Input("4096"), cpu = Input("2"), disk = Input("80"), iso = Input(), isoUrl = Input(), isoHash = Input(), imageIndex = Input("1"), user = Input("ClaudeUser"), subscription = Input(), expectedIp = Input();
@@ -155,7 +160,7 @@ public sealed partial class SetupWindow : Window
     private Button? pickRootBtn, applySuggestedRootBtn, selectIsoBtn, scanIsoBtn, adoptIsoBtn, downloadIsoBtn, pauseIsoBtn, inspectMediaBtn;
     private readonly Button previous, next;
     private int page;
-    private bool busy, mediaBusy, mediaInElevatedInspect, autoJumpedToDesktopThisRun, refreshingPlatforms, secretsLoaded = true, updatingCpuRecommendation;
+    private bool busy, mediaBusy, downloadingOfficialIso, mediaInElevatedInspect, autoJumpedToDesktopThisRun, refreshingPlatforms, secretsLoaded = true, updatingCpuRecommendation;
     private string guestMicrosoftAddress = "";
     private Button? restartAdminButton;
     private string guestMicrosoftPassword = "";
@@ -191,6 +196,9 @@ public sealed partial class SetupWindow : Window
         useCustomVmConfig.Unchecked += (_, _) => ApplyRecommendedCpuIfNotCustom();
         BuildPages(); ApplyRecommendedCpuIfNotCustom(); RefreshCreationFields(); RefreshHost(); if (restoreTask) RestoreLastTask(); Navigate(0);
         platform.SelectionChanged += (_, _) => { if (!refreshingPlatforms) platformInvalidations++; };
+        SourceInitialized += (_, _) => RefreshInitialVideoLimitHint();
+        LocationChanged += (_, _) => RefreshInitialVideoLimitHint();
+        DpiChanged += (_, _) => RefreshInitialVideoLimitHint();
         InitializeTaskSaving(restoreTask);
         if (restoreTask) Loaded += async (_, _) =>
         {
@@ -255,7 +263,7 @@ public sealed partial class SetupWindow : Window
         hostCard.Margin = new Thickness(0, 0, 5, 9);
         pages[0].Children.Add(hostCard);
         platform.DisplayMemberPath = "Label"; platform.SelectedValuePath = "Id";
-        platform.SelectionChanged += (_, _) => { if(hyperVConsoleCard is not null) hyperVConsoleCard.Visibility = platform.SelectedValue?.ToString() == "hyperv" ? Visibility.Visible : Visibility.Collapsed; ApplyRecommendedCpuIfNotCustom(); UpdateCreationCpuNemWarning(); if (platform.SelectedItem is PlatformChoice choice) { platformReason.Text = choice.Reason + "\n" + string.Join("\n", choice.Instructions); RefreshConsent(); } };
+        platform.SelectionChanged += (_, _) => { if(hyperVConsoleCard is not null) hyperVConsoleCard.Visibility = platform.SelectedValue?.ToString() == "hyperv" ? Visibility.Visible : Visibility.Collapsed; ApplyRecommendedCpuIfNotCustom(); UpdateCreationCpuNemWarning(); UpdateInitialVideoLimitVisibility(); if (platform.SelectedItem is PlatformChoice choice) { platformReason.Text = choice.Reason + "\n" + string.Join("\n", choice.Instructions); RefreshConsent(); } };
         RefreshPlatforms();
         platformReason.FontSize = 12;
         platformReason.LineHeight = 18;
@@ -302,6 +310,15 @@ public sealed partial class SetupWindow : Window
             Visibility = Visibility.Collapsed,
             Child = new StackPanel { Children = { step2CollisionText, Row(step2LoadExistingBtn, step2UseSuggestedBtn) } }
         };
+        initialVideoLimit.ItemsSource = new[] { new ChoiceItem("0", "自动（按本窗口所在屏幕）"),
+            new ChoiceItem("1920", "1920×1080"), new ChoiceItem("2560", "2560×1440"), new ChoiceItem("3840", "3840×2160") };
+        initialVideoLimit.DisplayMemberPath = "Label";
+        initialVideoLimit.SelectedValuePath = "Id";
+        initialVideoLimit.SelectedValue = "0";
+        initialVideoLimit.SelectionChanged += (_, _) => RefreshInitialVideoLimitHint();
+        initialVideoLimitField = Field("来宾分辨率上限", initialVideoLimit);
+        initialVideoLimitHint.Margin = new Thickness(0, 5, 0, 0);
+        initialVideoLimitField.Children.Add(initialVideoLimitHint);
         root.TextChanged += (_, _) => OnStep2IdentityFieldChanged();
         vmName.TextChanged += (_, _) => OnStep2IdentityFieldChanged();
         pages[1].Children.Add(step2CollisionBanner);
@@ -312,7 +329,7 @@ public sealed partial class SetupWindow : Window
             Field("虚拟机名称", vmName, "使用英文字母、数字、短横线或下划线。"),
             Field("来宾内存（MB）", memory),
             Field("虚拟 CPU 数量", cpu, cpuFieldHint),
-            useCustomVmConfig, cpuNemWarning, Field("虚拟磁盘最大容量（GB）", disk), creationNote));
+            useCustomVmConfig, cpuNemWarning, Field("虚拟磁盘最大容量（GB）", disk), initialVideoLimitField, creationNote));
         iso.IsReadOnly = true;
         candidateIsos.DisplayMemberPath = "DisplayLabel";
         candidateIsos.SelectedValuePath = "IsoPath";
@@ -357,7 +374,7 @@ public sealed partial class SetupWindow : Window
         var subscriptionField = Field("已有订阅链接", subscription, "仅在本机读取，不发送到聊天或我们的服务器。");
         var configField = Field("节点链接 / Clash 配置文本", networkText);
         var importRow = Row(Action("选择本地配置", (_, _) => { var d = new OpenFileDialog { Filter = "节点配置|*.yaml;*.yml;*.json;*.txt|全部文件|*.*" }; if (d.ShowDialog() == true) { if (new FileInfo(d.FileName).Length > NetworkImport.MaximumBytes) { Notice("文件超过 8 MB。"); return; } networkText.Text = File.ReadAllText(d.FileName); source.SelectedIndex = 1; } }), Action("读取节点列表", async (_, _) => await ParseNodes()),Action("查看未导入项",(_,_)=>ShowImportIssues()));
-        pages[3].Children.Add(Card(Field("你准备使用哪种网络配置？", source), subscriptionField, configField, importRow, Text("选择稍后配置时，先完成虚拟机与软件安装，网络、节点地区和时区会保留待配置状态。", 11)));
+        pages[3].Children.Add(Card(Field("你准备使用哪种网络配置？", source), Row(Action("粘贴并导入节点", (_, _) => PasteAndImportNodes())), subscriptionField, configField, importRow, Text("选择稍后配置时，先完成虚拟机与软件安装，网络、节点地区和时区会保留待配置状态。", 11)));
         var manual = new Expander { Header = "手动填写 HTTP / SOCKS5 节点", Margin = new Thickness(0, 0, 5, 16) };
         manual.Content = Card(Field("协议", protocol), Field("服务器", server), Field("端口", port), Field("账号（可选）", proxyUser), Field("密码（可选）", proxyPassword), Row(Action("采用手动节点", (_, _) => ManualNode()))); pages[3].Children.Add(manual);
         var nodeProbeNote = Text("选好节点后可点击下方按钮先行测速，自动识别真实出口国家/地区并匹配对应城市时区（全程仅经所选节点探测，不改本机代理）。", 11);
@@ -487,8 +504,7 @@ public sealed partial class SetupWindow : Window
             !string.IsNullOrWhiteSpace(isoPathVal) &&
             selectedImg is not null &&
             string.Equals(selectedMedia.Sha256, isoHash.Text.Trim(), StringComparison.OrdinalIgnoreCase);
-        var officialDlActive = mediaBusy && mediaCancellation is { IsCancellationRequested: false } &&
-            (!string.IsNullOrWhiteSpace(isoUrl.Text) || (!string.IsNullOrWhiteSpace(isoPathVal) && File.Exists(isoPathVal)));
+        var officialDlActive = downloadingOfficialIso && mediaCancellation is { IsCancellationRequested: false };
         var netSource = source.SelectedItem?.ToString() ?? "稍后配置";
         var chainOn = source.SelectedIndex != 3 && (chain.IsChecked == true || (node.SelectedItem as ProxyNode)?.Upstream is not null);
         var hasUpstream = (upstreamNode.SelectedItem as ProxyNode) is not null || (node.SelectedItem as ProxyNode)?.Upstream is not null;
@@ -799,6 +815,7 @@ public sealed partial class SetupWindow : Window
         using var operation = new CancellationTokenSource();
         mediaCancellation = operation;
         mediaBusy = true;
+        downloadingOfficialIso = Deployment.IsOfficialMicrosoftDownloadUri(o.IsoUrl);
         mediaInElevatedInspect = false;
         UpdateMediaLockState("正在连接微软官方下载节点… 可先点击「下一步」配置网络节点与账号资料");
         mediaProgressBar.Visibility = Visibility.Visible;
@@ -823,6 +840,7 @@ public sealed partial class SetupWindow : Window
                     banner.Text = $"⬇ 后台下载镜像：{p.Display} · 可先配置网络与账号";
                 }));
             var (path, computedSha) = await mediaEngine.DownloadIso(o, operation.Token);
+            downloadingOfficialIso = false;
             if (operation.IsCancellationRequested || !IsSameMediaWorkspace(expectedTask, expectedWorkspaceId, expectedRoot))
             {
                 banner.Text = "Windows ISO 下载已完成，但当前任务或目录已变更，未覆盖当前设置。";
@@ -853,6 +871,7 @@ public sealed partial class SetupWindow : Window
         finally
         {
             mediaBusy = false;
+            downloadingOfficialIso = false;
             mediaCancellation = null;
             UpdateMediaLockState();
             CompleteCloseAfterPause();
@@ -886,6 +905,67 @@ public sealed partial class SetupWindow : Window
         cpuNemWarning.Text = warning ?? "";
         cpuNemWarning.Visibility = string.IsNullOrEmpty(warning) ? Visibility.Collapsed : Visibility.Visible;
     }
+    private (int Width, int Height) CurrentMonitorVideoLimit()
+    {
+        var handle = new WindowInteropHelper(this).Handle;
+        if (handle == IntPtr.Zero) return (1920, 1080);
+
+        // Query physical monitor pixels even when WPF uses a different DPI context.
+        var previousContext = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try
+        {
+            var monitor = MonitorFromWindow(handle, 2);
+            var info = new DisplayMonitorInfo { Size = Marshal.SizeOf<DisplayMonitorInfo>() };
+            return monitor != IntPtr.Zero && GetMonitorInfo(monitor, ref info)
+                ? HyperVRdpDisplayGeometry.RecommendInitialVideoLimit(info.Monitor.Right - info.Monitor.Left,
+                    info.Monitor.Bottom - info.Monitor.Top)
+                : (1920, 1080);
+        }
+        finally
+        {
+            if (previousContext != IntPtr.Zero) SetThreadDpiAwarenessContext(previousContext);
+        }
+    }
+
+    private void UpdateInitialVideoLimitVisibility()
+    {
+        if (initialVideoLimitField is null) return;
+        var isHyperV = (platform.SelectedValue?.ToString() ?? state.Options.PlatformId) == "hyperv";
+        initialVideoLimitField.Visibility = isHyperV && string.IsNullOrEmpty(state.VmId)
+            ? Visibility.Visible : Visibility.Collapsed;
+        RefreshInitialVideoLimitHint();
+    }
+
+    private void RefreshInitialVideoLimitHint()
+    {
+        if (initialVideoLimitField?.Visibility != Visibility.Visible) return;
+        if (initialVideoLimit.SelectedValue as string == "0")
+        {
+            var (width, height) = CurrentMonitorVideoLimit();
+            initialVideoLimitHint.Text = $"当前屏幕建议 {width}×{height}。以后使用更高分辨率屏幕，可以提前选高一档。";
+        }
+        else
+        {
+            initialVideoLimitHint.Text = "建机前写入所选上限。来宾 Windows 可以使用更低的分辨率。";
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DisplayMonitorRect { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DisplayMonitorInfo { public int Size; public DisplayMonitorRect Monitor, Work; public int Flags; }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetMonitorInfo(IntPtr monitor, ref DisplayMonitorInfo info);
+
     private SetupOptions Options()
     {
         int Number(TextBox field, string label) => int.TryParse(field.Text.Trim(), out var n) ? n : throw new SetupException(label + "请填写整数。");
@@ -898,6 +978,14 @@ public sealed partial class SetupWindow : Window
         o.ChainFromImport=o.ChainEnabled && chain.IsChecked!=true;
         o.UpstreamSource=upstreamSource.SelectedItem?.ToString() ?? "节点链接 / 本地配置";o.UpstreamName=(upstreamNode.SelectedItem as ProxyNode)?.Name ?? (node.SelectedItem as ProxyNode)?.Upstream?.Name ?? "";
         o.PlatformId = selectedPlatform;
+        if (selectedPlatform == "hyperv")
+        {
+            var configuredWidth = int.TryParse(initialVideoLimit.SelectedValue as string, out var width) ? width : 0;
+            var created = !string.IsNullOrEmpty(state.VmId);
+            o.HyperVVideoLimitWidth = created ? state.Options.HyperVVideoLimitWidth :
+                configuredWidth == 0 ? CurrentMonitorVideoLimit().Width : configuredWidth;
+            o.HyperVVideoLimitManual = created ? state.Options.HyperVVideoLimitManual : configuredWidth != 0;
+        }
         o.VmwareSecurityConfirmed = state.Options.VmwareSecurityConfirmed;
         o.HyperVBasicConsoleConfirmed = state.Options.HyperVBasicConsoleConfirmed;
         o.SharedClipboardEnabled = state.Options.SharedClipboardEnabled;
@@ -1115,6 +1203,30 @@ public sealed partial class SetupWindow : Window
         else
             Notice(state.Stage + "\n\n已进入专属桌面，按上方状态或「安全验真」完成浏览器验收。");
     }
+    private void PasteAndImportNodes()
+    {
+        if (busy) { Notice("请等待当前处理完成后再导入节点。"); return; }
+        try
+        {
+            var text = NetworkImport.NormalizePastedYaml(Clipboard.GetText());
+            if (Uri.TryCreate(text, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && string.IsNullOrEmpty(uri.UserInfo))
+            {
+                source.SelectedIndex = 0;
+                subscription.Text = text;
+                banner.Text = "已填入 HTTPS 订阅地址，请点击「读取节点列表」。";
+                return;
+            }
+            var imported = NetworkImport.Parse(text);
+            source.SelectedIndex = 1;
+            networkText.Text = text;
+            ReplaceFinalDraft(imported);
+            UpdateRouteActionsVisibility();
+            banner.Text = $"已导入 {nodes.Count} 个节点，请选择要应用的线路。" +
+                (imported.Unsupported > 0 ? $" 另有 {imported.Unsupported} 个节点未导入，可查看原因。" : "");
+        }
+        catch (Exception ex) { Notice(Redaction.SafeError(ex)); }
+    }
+
     private async Task ParseNodes(bool interactive = true)
     {
         if (busy) return;
@@ -1124,7 +1236,7 @@ public sealed partial class SetupWindow : Window
             if (selected == "稍后配置") { nodes = []; node.ItemsSource = nodes; UpdateRouteActionsVisibility(); if (interactive) Notice("已选择稍后配置网络。安装结果会保留网络待配置状态。"); return; }
             if (selected == "手动 HTTP / SOCKS5 节点") { ManualNode(); return; }
             var text = selected == "已有订阅链接" ? await NetworkImport.Fetch(subscription.Text.Trim(), cancellation.Token) : networkText.Text;
-            var parsed = NetworkImport.Parse(text);
+            var parsed = NetworkImport.Parse(selected == "节点链接 / 本地配置" ? NetworkImport.NormalizePastedYaml(text) : text);
             ReplaceFinalDraft(parsed);
             UpdateRouteActionsVisibility();
             var parsedSummary = $"载入 {nodes.Count} 个支持的节点。请由你选择一个；可导入不代表已测通。" + (parsed.Unsupported > 0 ? $"另有 {parsed.Unsupported} 个未支持的节点未导入。" : "");
@@ -1320,6 +1432,8 @@ public sealed partial class SetupWindow : Window
         if(state.PendingActions.RemoveAll(a=>a.Id=="isolation-boundary")>0){state.Status="旧任务已载入，请重新检查当前方案";state.Stage="按当前流程重新确认镜像与隔离配置";}
         var o = state.Options;
         platform.SelectedValue = o.PlatformId; RefreshPending();
+        initialVideoLimit.SelectedValue = o.HyperVVideoLimitManual && o.HyperVVideoLimitWidth is 1920 or 2560 or 3840
+            ? o.HyperVVideoLimitWidth.ToString(CultureInfo.InvariantCulture) : "0";
         updatingCpuRecommendation = true;
         try
         {

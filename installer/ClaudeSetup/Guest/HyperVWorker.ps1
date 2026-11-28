@@ -143,22 +143,17 @@ function Save-OwnedVmMarker([string]$MarkerPath,[string]$WorkspaceId,[string]$Vm
 function Set-NewTaskVmDefaultVideo($Vm,[int]$Width=1920,[int]$Height=1080) {
     $result=[ordered]@{requested="${Width}x${Height}";applied='';resolutionType='';verified=$false}
     if(-not $Vm -or -not (Get-Command Set-VMVideo -ErrorAction SilentlyContinue)){return $result}
-    foreach($mode in @('Single','Maximum')) {
-        try {
-            Set-VMVideo -VM $Vm -HorizontalResolution $Width -VerticalResolution $Height -ResolutionType $mode -ErrorAction Stop
-            $video=Get-VMVideo -VM $Vm -ErrorAction Stop
-            $actualW=[int]$video.HorizontalResolution
-            $actualH=[int]$video.VerticalResolution
-            $actualType=[string]$video.ResolutionType
-            $result['applied']="${actualW}x${actualH}"
-            $result['resolutionType']=$actualType
-            if($actualW -eq $Width -and $actualH -eq $Height){
-                $result['verified']=$true
-                return $result
-            }
-        } catch {
-            continue
-        }
+    try {
+        Set-VMVideo -VM $Vm -HorizontalResolution $Width -VerticalResolution $Height -ResolutionType Maximum -ErrorAction Stop
+        $video=Get-VMVideo -VM $Vm -ErrorAction Stop
+        $actualW=[int]$video.HorizontalResolution
+        $actualH=[int]$video.VerticalResolution
+        $actualType=[string]$video.ResolutionType
+        $result['applied']="${actualW}x${actualH}"
+        $result['resolutionType']=$actualType
+        $result['verified']=$actualType -eq 'Maximum' -and $actualW -eq $Width -and $actualH -eq $Height
+    } catch {
+        $result['verified']=$false
     }
     return $result
 }
@@ -186,11 +181,14 @@ function Resolve-OrCreateTaskVm($Data) {
     } else {
         [void][IO.Directory]::CreateDirectory($path)
     }
+    $videoWidth=[int]$Data.videoLimitWidth
+    if($videoWidth -eq 0){$videoWidth=1920}
+    if($videoWidth -notin @(1920,2560,3840)){throw 'DISPLAY_TIER_INVALID'}
+    $videoHeight=[int]($videoWidth*9/16)
     Save-OwnedVmMarker $marker ([string]$o.WorkspaceId) ([string]$o.VmName) ''
     $vm=New-VM -Name $o.VmName -Path $path -Generation 2 -MemoryStartupBytes ([long]$o.MemoryMb*1MB) -NoVHD
     Get-VMNetworkAdapter -VM $vm | Remove-VMNetworkAdapter
-    # Apply 16:9 1920x1080 default video mode ONLY for newly created VMs before first boot.
-    $videoState=Set-NewTaskVmDefaultVideo $vm 1920 1080
+    $videoState=Set-NewTaskVmDefaultVideo $vm $videoWidth $videoHeight
     Save-OwnedVmMarker $marker ([string]$o.WorkspaceId) ([string]$o.VmName) ([string]$vm.Id) $videoState
     return [string]$vm.Id
 }
@@ -1014,7 +1012,7 @@ try {
             } else {
                 if(-not $o){throw 'VM_SCOPE'}
                 if($verificationOnly -and $request.operation -ne 'boundary-verify'){throw 'UNSUPPORTED_OPERATION'}
-                if($displayOnly -and $request.operation -ne 'sync-display'){throw 'UNSUPPORTED_OPERATION'}
+                if($displayOnly -and $request.operation -notin @('sync-display','set-display-limit')){throw 'UNSUPPORTED_OPERATION'}
                 if($spawnerOnly -and $request.operation -ne 'launch-verifier'){throw 'UNSUPPORTED_OPERATION'}
                 if($request.operation -eq 'prepare') {
                     $script:hypervSubstage='edition-check'
@@ -1155,15 +1153,42 @@ try {
                             $hvSocket=([string]$vm.EnhancedSessionTransportType -eq 'HvSocket')
                             $value=@{'hostEnhanced'=$hostEnhanced;'hvSocket'=$hvSocket} | ConvertTo-Json -Compress
                         }
+                        'set-display-limit' {
+                            $vm=Target-VM $d
+                            $width=[int]$d.width
+                            $height=[int]$d.height
+                            if(('{0}x{1}' -f $width,$height) -notin @('1920x1080','2560x1440','3840x2160')){throw 'DISPLAY_TIER_INVALID'}
+                            if($vm.State -ne 'Off'){
+                                $value=@{status='POWER_OFF_REQUIRED'} | ConvertTo-Json -Compress
+                                break
+                            }
+                            Set-VMVideo -VM $vm -HorizontalResolution $width -VerticalResolution $height -ResolutionType Maximum -ErrorAction Stop
+                            $video=Get-VMVideo -VM $vm -ErrorAction Stop
+                            $verified=([string]$video.ResolutionType -eq 'Maximum' -and [int]$video.HorizontalResolution -eq $width -and [int]$video.VerticalResolution -eq $height)
+                            $status=if($verified){'APPLIED'}else{'VERIFY_FAILED'}
+                            $value=@{status=$status;width=[int]$video.HorizontalResolution;height=[int]$video.VerticalResolution} | ConvertTo-Json -Compress
+                        }
                         'sync-display' {
                             $vm=Target-VM $d
                             $targetW=[Math]::Clamp([int]$d.width,320,7680)
                             $targetH=[Math]::Clamp([int]$d.height,240,4320)
+                            $fullscreen=[bool]$d.fullscreen
+                            if($fullscreen){
+                                if(('{0}x{1}' -f $targetW,$targetH) -notin @('2560x1440','3840x2160')){throw 'DISPLAY_TIER_INVALID'}
+                                $video=Get-VMVideo -VM $vm -ErrorAction Stop
+                                $maxW=[int]$video.HorizontalResolution
+                                $maxH=[int]$video.VerticalResolution
+                                if(([string]$video.ResolutionType -in @('Single','Maximum')) -and
+                                    ($maxW -lt $targetW -or $maxH -lt $targetH)){
+                                    $value=@{powerOffRequired=$true;maximumWidth=$maxW;maximumHeight=$maxH} | ConvertTo-Json -Compress
+                                    break
+                                }
+                            }
                             $session=$null
                             try {
                                 $session=Guest-Session $d
                                 $value=[string](Invoke-Command -Session $session -ScriptBlock {
-                                    param($user,$vmId,$workspaceId,$tw,$th)
+                                    param($user,$vmId,$workspaceId,$tw,$th,$fullscreen)
                                     $ErrorActionPreference='Stop'
                                     if($user -notmatch '^[a-zA-Z][a-zA-Z0-9_-]{0,19}$' -or $vmId -notmatch '^[a-fA-F0-9-]{36}$' -or $workspaceId -notmatch '^[a-fA-F0-9]{32}$'){throw 'VM_SCOPE'}
                                     $sys=Get-CimInstance Win32_ComputerSystem
@@ -1188,54 +1213,68 @@ try {
                                     $scriptFile=Join-Path $bundle 'sync.ps1'
                                     $resultFile=Join-Path $bundle 'result.json'
                                     $inFile=Join-Path $bundle 'req.json'
-                                    @{width=$tw;height=$th} | ConvertTo-Json -Compress | Set-Content -LiteralPath $inFile -Encoding utf8NoBOM
+                                    @{width=$tw;height=$th;fullscreen=$fullscreen} | ConvertTo-Json -Compress | Set-Content -LiteralPath $inFile -Encoding utf8NoBOM
                                     @'
 $ErrorActionPreference='Stop'
 $req=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'req.json') -Raw | ConvertFrom-Json
-$cs = "using System; using System.Runtime.InteropServices; namespace Claudome { public static class GuestDisplaySync { [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct DEVMODE { [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName; public ushort dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra; public uint dmFields; public int dmPositionX, dmPositionY; public uint dmDisplayOrientation, dmDisplayFixedOutput; public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName; public ushort dmLogPixels; public uint dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency; public uint dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight; } [DllImport(""user32.dll"", CharSet = CharSet.Unicode)] public static extern bool EnumDisplaySettingsW(string? lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode); [DllImport(""user32.dll"", CharSet = CharSet.Unicode)] public static extern int ChangeDisplaySettingsExW(string? lpszDeviceName, ref DEVMODE lpDevMode, IntPtr hwnd, uint dwflags, IntPtr lParam); } }"
-if (-not ('Claudome.GuestDisplaySync' -as [type])) { Add-Type -TypeDefinition $cs }
-$dm=[Claudome.GuestDisplaySync+DEVMODE]::new()
-$dm.dmSize=[uint16][Runtime.InteropServices.Marshal]::SizeOf([type][Claudome.GuestDisplaySync+DEVMODE])
-$before=''
-if([Claudome.GuestDisplaySync]::EnumDisplaySettingsW($null,-1,[ref]$dm)){$before="$($dm.dmPelsWidth)x$($dm.dmPelsHeight)"}
-$modes=[Collections.Generic.List[object]]::new()
-$seen=[Collections.Generic.HashSet[string]]::new()
-for($i=0;$i -lt 512;$i++){
-    $iter=[Claudome.GuestDisplaySync+DEVMODE]::new();$iter.dmSize=$dm.dmSize
-    if(-not [Claudome.GuestDisplaySync]::EnumDisplaySettingsW($null,$i,[ref]$iter)){break}
-    if($iter.dmBitsPerPel -ne 32 -or $iter.dmPelsWidth -lt 800){continue}
-    $k="$($iter.dmPelsWidth)x$($iter.dmPelsHeight)"
-    if($seen.Add($k)){$modes.Add([pscustomobject]@{width=[int]$iter.dmPelsWidth;height=[int]$iter.dmPelsHeight})}
-}
-$best=$null;$bestScore=-1.0
-foreach($m in $modes){
-    foreach($z in @(1.0,0.75,0.5,0.25)){
-        $sw=[double]$m.width*$z;$sh=[double]$m.height*$z
-        if($sw -le [double]$req.width -and $sh -le [double]$req.height){
-            $fill=($sw*$sh)/([double]$req.width*[double]$req.height)
-            $wide=if($m.width/[double]$m.height -ge 1.5){0.12}else{0.0}
-            $score=$fill+$wide+($z*0.04)
-            if($score -gt $bestScore){$bestScore=$score;$best=[pscustomobject]@{width=$m.width;height=$m.height;zoom=$z}}
-        }
-    }
-}
-$applied='';$selectedZoom=if($best){[double]$best.zoom}else{0.5}
-if($best -and $before -ne "$($best.width)x$($best.height)"){
+$cs = "using System; using System.Runtime.InteropServices; namespace Claudome { public static class GuestDisplaySync { [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct DEVMODE { [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName; public ushort dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra; public uint dmFields; public int dmPositionX, dmPositionY; public uint dmDisplayOrientation, dmDisplayFixedOutput; public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName; public ushort dmLogPixels; public uint dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency; public uint dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight; } [DllImport(""user32.dll"", CharSet = CharSet.Unicode)] public static extern bool EnumDisplaySettingsW(IntPtr lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode); [DllImport(""user32.dll"", CharSet = CharSet.Unicode)] public static extern int ChangeDisplaySettingsExW(IntPtr lpszDeviceName, ref DEVMODE lpDevMode, IntPtr hwnd, uint dwflags, IntPtr lParam); } }"
+$resultPath=Join-Path $PSScriptRoot 'result.json'
+try {
+    if (-not ('Claudome.GuestDisplaySync' -as [type])) { Add-Type -TypeDefinition $cs }
+    $dm=[Claudome.GuestDisplaySync+DEVMODE]::new()
+    $dm.dmSize=[uint16][Runtime.InteropServices.Marshal]::SizeOf([type][Claudome.GuestDisplaySync+DEVMODE])
+    $before=''
+    if([Claudome.GuestDisplaySync]::EnumDisplaySettingsW([IntPtr]::Zero,-1,[ref]$dm)){$before="$($dm.dmPelsWidth)x$($dm.dmPelsHeight)"}
+    $modes=[Collections.Generic.List[object]]::new()
+    $seen=[Collections.Generic.HashSet[string]]::new()
     for($i=0;$i -lt 512;$i++){
-        $cand=[Claudome.GuestDisplaySync+DEVMODE]::new();$cand.dmSize=$dm.dmSize
-        if(-not [Claudome.GuestDisplaySync]::EnumDisplaySettingsW($null,$i,[ref]$cand)){break}
-        if($cand.dmBitsPerPel -eq 32 -and $cand.dmPelsWidth -eq $best.width -and $cand.dmPelsHeight -eq $best.height){
-            $cand.dmFields=0x180000
-            if([Claudome.GuestDisplaySync]::ChangeDisplaySettingsExW($null,[ref]$cand,[IntPtr]::Zero,2,[IntPtr]::Zero) -eq 0){
-                if([Claudome.GuestDisplaySync]::ChangeDisplaySettingsExW($null,[ref]$cand,[IntPtr]::Zero,1,[IntPtr]::Zero) -eq 0){$applied="$($best.width)x$($best.height)"}
+        $iter=[Claudome.GuestDisplaySync+DEVMODE]::new();$iter.dmSize=$dm.dmSize
+        if(-not [Claudome.GuestDisplaySync]::EnumDisplaySettingsW([IntPtr]::Zero,$i,[ref]$iter)){break}
+        if($iter.dmBitsPerPel -ne 32 -or $iter.dmPelsWidth -lt 800){continue}
+        $k="$($iter.dmPelsWidth)x$($iter.dmPelsHeight)"
+        if($seen.Add($k)){$modes.Add([pscustomobject]@{width=[int]$iter.dmPelsWidth;height=[int]$iter.dmPelsHeight})}
+    }
+    $best=$null;$bestScore=-1.0
+    foreach($m in $modes){
+        foreach($z in @(1.0,0.75,0.5,0.25)){
+            $sw=[double]$m.width*$z;$sh=[double]$m.height*$z
+            if($sw -le [double]$req.width -and $sh -le [double]$req.height){
+                $fill=($sw*$sh)/([double]$req.width*[double]$req.height)
+                $wide=if($m.width/[double]$m.height -ge 1.5){0.12}else{0.0}
+                $score=$fill+$wide+($z*0.04)
+                if($score -gt $bestScore){$bestScore=$score;$best=[pscustomobject]@{width=$m.width;height=$m.height;zoom=$z}}
             }
-            break
         }
     }
+    if($req.fullscreen){
+        $wide=@($modes | Where-Object {[Math]::Abs(($_.width/[double]$_.height)-(16.0/9.0)) -le 0.03 -and $_.width -le 3840 -and $_.height -le 2160})
+        $matching=$wide | Where-Object {$_.width -ge $req.width -and $_.height -ge $req.height} | Sort-Object width,height | Select-Object -First 1
+        if(-not $matching){$matching=$wide | Sort-Object width,height -Descending | Select-Object -First 1}
+        $best=if($matching){[pscustomobject]@{width=$matching.width;height=$matching.height;zoom=1.0}}else{$null}
+    }
+    $applied='';$selectedZoom=if($best){[double]$best.zoom}else{0.5}
+    if($best -and $before -ne "$($best.width)x$($best.height)"){
+        for($i=0;$i -lt 512;$i++){
+            $cand=[Claudome.GuestDisplaySync+DEVMODE]::new();$cand.dmSize=$dm.dmSize
+            if(-not [Claudome.GuestDisplaySync]::EnumDisplaySettingsW([IntPtr]::Zero,$i,[ref]$cand)){break}
+            if($cand.dmBitsPerPel -eq 32 -and $cand.dmPelsWidth -eq $best.width -and $cand.dmPelsHeight -eq $best.height){
+                $cand.dmFields=0x180000
+                if([Claudome.GuestDisplaySync]::ChangeDisplaySettingsExW([IntPtr]::Zero,[ref]$cand,[IntPtr]::Zero,2,[IntPtr]::Zero) -eq 0){
+                    if([Claudome.GuestDisplaySync]::ChangeDisplaySettingsExW([IntPtr]::Zero,[ref]$cand,[IntPtr]::Zero,1,[IntPtr]::Zero) -eq 0){$applied="$($best.width)x$($best.height)"}
+                }
+                break
+            }
+        }
+    }
+    $after=$before;$adm=[Claudome.GuestDisplaySync+DEVMODE]::new();$adm.dmSize=$dm.dmSize
+    if([Claudome.GuestDisplaySync]::EnumDisplaySettingsW([IntPtr]::Zero,-1,[ref]$adm)){$after="$($adm.dmPelsWidth)x$($adm.dmPelsHeight)"}
+    $report=@{before=$before;after=$after;applied=$applied;selectedZoom=$selectedZoom;modes=@($modes | ForEach-Object {"$($_.width)x$($_.height)"})}
+} catch {
+    $report=@{workerError='display-helper-failed'}
 }
-$after=$before;$adm=[Claudome.GuestDisplaySync+DEVMODE]::new();$adm.dmSize=$dm.dmSize
-if([Claudome.GuestDisplaySync]::EnumDisplaySettingsW($null,-1,[ref]$adm)){$after="$($adm.dmPelsWidth)x$($adm.dmPelsHeight)"}
-@{before=$before;after=$after;applied=$applied;selectedZoom=$selectedZoom;modes=@($modes | ForEach-Object {"$($_.width)x$($_.height)"})} | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'result.json') -Encoding utf8NoBOM
+$json=$report | ConvertTo-Json -Compress
+[IO.File]::WriteAllText($resultPath+'.new',$json,[Text.UTF8Encoding]::new($false))
+[IO.File]::Move($resultPath+'.new',$resultPath,$true)
 '@ | Set-Content -LiteralPath $scriptFile -Encoding utf8NoBOM
                                     $registered=$false
                                     try {
@@ -1249,7 +1288,8 @@ if([Claudome.GuestDisplaySync]::EnumDisplaySettingsW($null,-1,[ref]$adm)){$after
                                             if([IO.File]::Exists($resultFile)){return [IO.File]::ReadAllText($resultFile)}
                                             Start-Sleep -Milliseconds 200
                                         }
-                                        throw 'GUEST_LOGIN_REQUIRED'
+                                        $taskInfo=Get-ScheduledTaskInfo -TaskName $task -ErrorAction SilentlyContinue
+                                        return (@{workerError='no-result';taskResult=$taskInfo.LastTaskResult} | ConvertTo-Json -Compress)
                                     } finally {
                                         if($registered){
                                             Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
@@ -1257,7 +1297,7 @@ if([Claudome.GuestDisplaySync]::EnumDisplaySettingsW($null,-1,[ref]$adm)){$after
                                         }
                                         Remove-Item -LiteralPath $bundle -Recurse -Force -ErrorAction SilentlyContinue
                                     }
-                                } -ArgumentList ([string]$o.UserName),([string]$vm.Id),([string]$o.WorkspaceId),$targetW,$targetH)
+                                } -ArgumentList ([string]$o.UserName),([string]$vm.Id),([string]$o.WorkspaceId),$targetW,$targetH,$fullscreen)
                             } finally { if($session){Remove-PSSession $session} }
                         }
                         'windows' {Install-WindowsDisk $d;$value='started'}

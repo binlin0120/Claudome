@@ -582,7 +582,9 @@ Check 'hyperv-worker-display-only-isolation-and-task-cleanup' {
     Assert-Case ($parseErrors.Count -eq 0)
     Assert-Case ($workerText -match '\$displayOnly\s*=\s*\$false')
     Assert-Case ($workerText -match '\$spawnerOnly\s*=\s*\[bool\]\$SpawnerOnly')
-    Assert-Case ($workerText -match 'if\s*\(\$displayOnly\s*-and\s*\$request\.operation\s*-ne\s*''sync-display''\)\s*\{\s*throw\s+''UNSUPPORTED_OPERATION''\s*\}')
+    Assert-Case ($workerText -match 'if\s*\(\$displayOnly\s*-and\s*\$request\.operation\s*-notin\s*@\(''sync-display'',''set-display-limit''\)\)\s*\{\s*throw\s+''UNSUPPORTED_OPERATION''\}')
+    Assert-Case ($workerText -match '(?s)''set-display-limit''\s*\{.{0,600}?if\(\$vm.State\s*-ne\s*''Off''\)\s*\{.{0,300}?break.{0,150}?Set-VMVideo')
+    Assert-Case ($workerText -match '(?s)''sync-display''\s*\{.{0,1200}?powerOffRequired=\$true')
     Assert-Case ($workerText -match 'if\s*\(\$spawnerOnly\s*-and\s*\$request\.operation\s*-ne\s*''launch-verifier''\)\s*\{\s*throw\s+''UNSUPPORTED_OPERATION''\s*\}')
     Assert-Case ($workerText -match 'if\s*\(\$verificationOnly\s*-and\s*\$request\.operation\s*-ne\s*''boundary-verify''\)\s*\{\s*throw\s+''UNSUPPORTED_OPERATION''\s*\}')
     Assert-Case ($workerText -match 'ClaudomeDisplay-\*')
@@ -794,7 +796,20 @@ Check 'hyperv-guest-status-probe-returns-ready-unregisters-and-handles-timeout-a
     }
 }
 
-Check 'new-vm-default-video-sets-1920x1080-with-maximum-fallback-and-preserves-existing-vm' {
+Check 'guest-display-helper-compiles-and-can-enumerate-display-settings' {
+    $workerPath = Join-Path $PSScriptRoot '..\ClaudeSetup\Guest\HyperVWorker.ps1'
+    $typeDefinition = @(Get-Content -LiteralPath $workerPath | Where-Object { $_ -match '^\$cs = .*namespace Claudome.*GuestDisplaySync' })
+    Assert-Case ($typeDefinition.Count -eq 1)
+    . ([scriptblock]::Create($typeDefinition[0]))
+    if (-not ('Claudome.GuestDisplaySync' -as [type])) { Add-Type -TypeDefinition $cs -ErrorAction Stop }
+    $mode = [Claudome.GuestDisplaySync+DEVMODE]::new()
+    $mode.dmSize = [uint16][Runtime.InteropServices.Marshal]::SizeOf([type][Claudome.GuestDisplaySync+DEVMODE])
+    # A headless runner can have no monitor. Still verify the native entry point resolves.
+    $enumerated = [Claudome.GuestDisplaySync]::EnumDisplaySettingsW([IntPtr]::Zero, -1, [ref]$mode)
+    if ($enumerated) { Assert-Case ($mode.dmPelsWidth -gt 0 -and $mode.dmPelsHeight -gt 0) }
+}
+
+Check 'new-vm-video-applies-selected-maximum-and-preserves-existing-vm' {
     $workerPath = Join-Path $PSScriptRoot '..\ClaudeSetup\Guest\HyperVWorker.ps1'
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($workerPath, [ref]$null, [ref]$null)
     foreach ($fnName in @('Assert-LocalPath', 'Test-OwnedVmMarker', 'Save-OwnedVmMarker', 'Set-NewTaskVmDefaultVideo', 'Resolve-OrCreateTaskVm')) {
@@ -806,7 +821,7 @@ Check 'new-vm-default-video-sets-1920x1080-with-maximum-fallback-and-preserves-e
     $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('claudome-vmvideo-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     $savedO = $script:o
     $videoCalls = [Collections.Generic.List[string]]::new()
-    $script:failSingle = $false
+    $script:failVideoWrite = $false
     $script:mockVideo = @{ w = 1024; h = 768; t = 'Single' }
     $script:mockExistingVm = $null
     try {
@@ -820,32 +835,34 @@ Check 'new-vm-default-video-sets-1920x1080-with-maximum-fallback-and-preserves-e
         function Remove-VMNetworkAdapter { }
         function Set-VMVideo($VM, [int]$HorizontalResolution, [int]$VerticalResolution, [string]$ResolutionType) {
             $videoCalls.Add("${HorizontalResolution}x${VerticalResolution}:${ResolutionType}")
-            if ($script:failSingle -and $ResolutionType -eq 'Single') { throw 'Single mode unsupported' }
+            if ($script:failVideoWrite) { throw 'Video settings unavailable' }
             $script:mockVideo = @{ w = $HorizontalResolution; h = $VerticalResolution; t = $ResolutionType }
         }
         function Get-VMVideo($VM) {
             return [pscustomobject]@{ HorizontalResolution = $script:mockVideo.w; VerticalResolution = $script:mockVideo.h; ResolutionType = $script:mockVideo.t }
         }
 
-        # 1. Newly created VM gets 1920x1080 Single and records verified video state in owner marker.
-        $createdId = Resolve-OrCreateTaskVm ([pscustomobject]@{ vmId = '' })
+        $createdId = Resolve-OrCreateTaskVm ([pscustomobject]@{ vmId = ''; videoLimitWidth = 2560 })
         Assert-Case ($createdId -eq '66666666-6666-6666-6666-666666666666')
-        Assert-Case ($videoCalls.Count -eq 1 -and $videoCalls[0] -eq '1920x1080:Single')
+        Assert-Case ($videoCalls.Count -eq 1 -and $videoCalls[0] -eq '2560x1440:Maximum')
         $markerPath = Join-Path $tempRoot 'machines\NewVideoVm\.claude-hyperv-owner.json'
         $marker = [IO.File]::ReadAllText($markerPath) | ConvertFrom-Json
-        Assert-Case ($marker.defaultVideo.verified -eq $true -and $marker.defaultVideo.applied -eq '1920x1080' -and $marker.defaultVideo.resolutionType -eq 'Single')
+        Assert-Case ($marker.defaultVideo.verified -eq $true -and $marker.defaultVideo.applied -eq '2560x1440' -and $marker.defaultVideo.resolutionType -eq 'Maximum')
 
         # 2. Existing VM reuse NEVER calls Set-VMVideo (preserves existing VM config).
         $videoCalls.Clear()
         $script:mockExistingVm = [pscustomobject]@{ Id = [guid]'66666666-6666-6666-6666-666666666666'; Name = 'NewVideoVm'; Path = (Join-Path $tempRoot 'machines\NewVideoVm') }
-        $reusedId = Resolve-OrCreateTaskVm ([pscustomobject]@{ vmId = '' })
+        $reusedId = Resolve-OrCreateTaskVm ([pscustomobject]@{ vmId = ''; videoLimitWidth = 3840 })
         Assert-Case ($reusedId -eq '66666666-6666-6666-6666-666666666666' -and $videoCalls.Count -eq 0)
 
-        # 3. Single mode failure falls back cleanly to Maximum and verifies 1920x1080 readback.
         $videoCalls.Clear()
-        $script:failSingle = $true
-        $fallbackRes = Set-NewTaskVmDefaultVideo ([pscustomobject]@{ Name = 'FallbackVm' }) 1920 1080
-        Assert-Case ($fallbackRes.verified -eq $true -and $fallbackRes.resolutionType -eq 'Maximum' -and $videoCalls.Count -eq 2 -and $videoCalls[1] -eq '1920x1080:Maximum')
+        $script:mockExistingVm = $null
+        $script:o.VmName = 'LegacyOptionsVm'
+        $null = Resolve-OrCreateTaskVm ([pscustomobject]@{ vmId = '' })
+        Assert-Case ($videoCalls.Count -eq 1 -and $videoCalls[0] -eq '1920x1080:Maximum')
+        $script:failVideoWrite = $true
+        $result = Set-NewTaskVmDefaultVideo ([pscustomobject]@{ Name = 'UnsupportedVm' }) 3840 2160
+        Assert-Case (-not $result.verified -and $result.requested -eq '3840x2160')
     } finally {
         $script:o = $savedO
         foreach ($mockFn in @('Get-VM','New-VM','Get-VMNetworkAdapter','Remove-VMNetworkAdapter','Set-VMVideo','Get-VMVideo')) {

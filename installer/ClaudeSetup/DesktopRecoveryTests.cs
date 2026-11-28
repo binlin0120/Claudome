@@ -10,6 +10,30 @@ public static class DesktopRecoveryTests
     {
         Task Sync(Action action){action();return Task.CompletedTask;}
         const string id="11111111-1111-1111-1111-111111111111";
+        await check("daily-hyperv-session-loss-rebuilds-the-management-connection-once", async () =>
+        {
+            var attempts = new List<string>();
+            var restored = await Deployment.RetryDailyGuestSessionWithFreshConnection(
+                () => { attempts.Add("initial"); throw new GuestCopySessionPendingException(); },
+                () => { attempts.Add("fresh"); return Task.FromResult(true); },
+                () => attempts.Add("progress"), CancellationToken.None);
+            Assert(restored && attempts.SequenceEqual(["initial", "progress", "fresh"]),
+                "pre-transfer session failure should reconnect exactly once and return the verified result");
+
+            attempts.Clear();
+            try
+            {
+                await Deployment.RetryDailyGuestSessionWithFreshConnection(
+                    () => throw new SetupException("测试中的真实核验失败"),
+                    () => { attempts.Add("fresh"); return Task.FromResult(true); },
+                    () => attempts.Add("progress"), CancellationToken.None);
+                throw new Exception("non-session check error was suppressed");
+            }
+            catch (SetupException ex) when (ex.Message == "测试中的真实核验失败")
+            {
+                Assert(attempts.Count == 0, "other validation errors must not reconnect or be ignored");
+            }
+        });
         await check("console-identity-supports-vbox-versions-and-exact-executable",()=>Sync(()=>{
             foreach(var command in new[]{"VirtualBoxVM.exe --startvm "+id+" --separate","VirtualBoxVM.exe --startvm={"+id+"}","VirtualBoxVM.exe --comment Fixture --startvm \""+id+"\""})
                 Assert(ConsoleWindowLocator.MatchesIdentity(new(1,@"C:\Oracle\VirtualBoxVM.exe",command),id,@"C:\Oracle\VirtualBoxVM.exe"),"valid VBox command rejected");
@@ -170,10 +194,64 @@ public static class DesktopRecoveryTests
                 !HyperVRdpDisplayGeometry.ShouldUseRouteB("virtualbox", guestReady: true, explicitFallbackToA: false),
                 "Route B vs Route A selection policy mismatch");
 
+            using (var openError = System.Text.Json.JsonDocument.Parse("""
+                {"copyErrorStage":"session","copyErrorCategory":"OpenError","copyErrorHResult":-2147467259}
+                """))
+            using (var startupError = System.Text.Json.JsonDocument.Parse("""
+                {"copyErrorStage":"session","copyErrorCategory":"OpenError","copyErrorHResult":-2146233087}
+                """))
+            using (var accessError = System.Text.Json.JsonDocument.Parse("""
+                {"copyErrorStage":"session","copyErrorCategory":"PermissionDenied","copyErrorHResult":-2146233087}
+                """))
+            using (var transferError = System.Text.Json.JsonDocument.Parse("""
+                {"copyErrorStage":"transfer","copyErrorCategory":"OpenError","copyErrorHResult":-2147467259}
+                """))
+            {
+                Assert(HyperV.IsPendingGuestCopySession("copy-to", "HYPERV_STEP_FAILED", openError.RootElement) &&
+                    HyperV.IsPendingGuestCopySession("copy-to", "HYPERV_STEP_FAILED", startupError.RootElement) &&
+                    !HyperV.IsPendingGuestCopySession("copy-to", "HYPERV_STEP_FAILED", accessError.RootElement) &&
+                    !HyperV.IsPendingGuestCopySession("copy-from", "HYPERV_STEP_FAILED", openError.RootElement) &&
+                    !HyperV.IsPendingGuestCopySession("copy-to", "HYPERV_STEP_FAILED", transferError.RootElement),
+                    "only pre-transfer guest session startup errors should be retried");
+            }
+
+            var readyDesktop = SetupWindow.DescribeCompletedDesktop(true, false, false, true, true, true);
+            Assert(readyDesktop.Action is null && readyDesktop.Status.Contains("门禁已激活") && readyDesktop.Status.Contains("来宾网络已核验"),
+                "a connected and verified desktop should show verified status and no entry button");
+            Assert(SetupWindow.DescribeCompletedDesktop(true, false, false, true, true, false).Action == "一键连接网络" &&
+                SetupWindow.DescribeCompletedDesktop(true, false, false, true, false, true).Status.Contains("待连接") &&
+                SetupWindow.DescribeCompletedDesktop(true, false, false, false, false, false).Action is null &&
+                SetupWindow.DescribeCompletedDesktop(false, false, false, true, false, false).Action == "进入桌面" &&
+                SetupWindow.DescribeCompletedDesktop(false, false, false, true, false, false, previouslyConnected: true)
+                    .Action == "重新连接桌面" &&
+                SetupWindow.DescribeCompletedDesktop(true, false, true, true, true, true).Action == "继续任务" &&
+                SetupWindow.DescribeCompletedDesktop(false, true, true, true, true, true).Action == "返回内嵌桌面",
+                "completed desktop actions must match live desktop, network, pause, and standalone state");
+
             var fhd = HyperVRdpDisplayGeometry.ComputeForSource(1920, 900, 1920, 1080);
-            Assert(fhd.IsSource16By9 && fhd.Bounds.Width == 1600 && fhd.Bounds.Height == 900 && fhd.StatusText.Contains("16:9"),
+            Assert(fhd.IsSource16By9 && fhd.Bounds.Width == 1600 && fhd.Bounds.Height == 900 && fhd.StatusText.Contains("1920×1080"),
                 $"16:9 source geometry mismatch: {fhd}");
 
+            Assert(HyperVRdpDisplayGeometry.FullscreenTier(1920, 1080, new System.Windows.DpiScale(1, 1), 1920, 1080) == default,
+                "1080p monitor should not request a guest mode change");
+            Assert(HyperVRdpDisplayGeometry.FullscreenTier(1710, 950, new System.Windows.DpiScale(1.5, 1.5), 1920, 1080) == (2560, 1440),
+                "HiDPI 1440p screen was treated as a 1080p viewport");
+            Assert(HyperVRdpDisplayGeometry.FullscreenTier(2560, 1425, new System.Windows.DpiScale(1.5, 1.5), 1920, 1080) == (3840, 2160),
+                "4K monitor at 150 percent should request the 4K guest tier");
+            Assert(HyperVRdpDisplayGeometry.FullscreenTier(3200, 2150, new System.Windows.DpiScale(1, 1), 3840, 2160) == default,
+                "a larger guest mode should be reused when it already covers the viewport");
+
+            Assert(HyperVRdpDisplayGeometry.FullscreenTier(2538, 1440, new System.Windows.DpiScale(1, 1), 0, 0) == (2560, 1440),
+                "missing Basic VMRDP source event must not suppress the high-resolution request");
+            Assert(HyperVRdpDisplayGeometry.FullscreenTier(2560, 1440, new System.Windows.DpiScale(1.5, 1.5), 0, 0) == (3840, 2160),
+                "HiDPI 4K viewport should select the 4K mode even when the source event is missing");
+            Assert(HyperVRdpDisplayGeometry.FullscreenTier(1920, 1080, new System.Windows.DpiScale(1, 1), 0, 0) == default,
+                "missing source event on 1080p must not unnecessarily increase resolution");
+            Assert(HyperVRdpDisplayGeometry.RecommendInitialVideoLimit(1920, 1200) == (1920, 1080) &&
+                HyperVRdpDisplayGeometry.RecommendInitialVideoLimit(2560, 1600) == (2560, 1440) &&
+                HyperVRdpDisplayGeometry.RecommendInitialVideoLimit(3840, 2160) == (3840, 2160) &&
+                HyperVRdpDisplayGeometry.RecommendInitialVideoLimit(0, 0) == (1920, 1080),
+                "new VM should pick a supported limit from the physical monitor dimensions");
             var non16By9 = HyperVRdpDisplayGeometry.ComputeForSource(1600, 900, 1024, 768);
             Assert(!non16By9.IsSource16By9 && non16By9.Bounds.Width == 1200 && non16By9.Bounds.Height == 900 &&
                 non16By9.StatusText.Contains("非 16:9"),
