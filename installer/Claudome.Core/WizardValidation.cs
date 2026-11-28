@@ -125,6 +125,9 @@ public static class WizardStepValidator
 
         if (Directory.Exists(fullRoot) && Directory.EnumerateFileSystemEntries(fullRoot).Any())
         {
+            if (IsCleanInitializedDraftWorkspace(fullRoot))
+                return null;
+
             var onlyDownloads = Directory.EnumerateFileSystemEntries(fullRoot).All(e =>
                 string.Equals(Path.GetFileName(e), "downloads", StringComparison.OrdinalIgnoreCase));
             var hint = onlyDownloads
@@ -139,6 +142,37 @@ public static class WizardStepValidator
         }
 
         return null;
+    }
+
+    private static bool IsCleanInitializedDraftWorkspace(string fullRoot)
+    {
+        var markerPath = Path.Combine(fullRoot, ".claude-setup-workspace.json");
+        if (!File.Exists(markerPath) || StorageCleanupService.IsReparsePointPath(markerPath))
+            return false;
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(markerPath));
+            if (!doc.RootElement.TryGetProperty("application", out var app) ||
+                app.GetString() != "claude-environment-setup")
+                return false;
+        }
+        catch { return false; }
+
+        // Only allow draft entries created by Step 3/4 (marker, downloads, private, .setup.lock) with no setup-state.json or machines.
+        var allowedDraftEntries = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".claude-setup-workspace.json",
+            "downloads",
+            "private",
+            ".setup.lock"
+        };
+        foreach (var entry in Directory.EnumerateFileSystemEntries(fullRoot))
+        {
+            var name = Path.GetFileName(entry);
+            if (!allowedDraftEntries.Contains(name))
+                return false;
+        }
+        return true;
     }
 
     public static string SuggestAvailableVmName(string baseName, IReadOnlyCollection<string>? existingVmNames)

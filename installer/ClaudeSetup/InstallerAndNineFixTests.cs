@@ -106,9 +106,20 @@ internal static class InstallerAndNineFixTests
             // Step 1 detects existing setup-state.json collision and offers ExistingTask.
             var rTask = WizardStepValidator.ValidateStep(1, MakeSnap(targetRoot: existingTaskDir));
             Assert(!rTask.Allowed && rTask.Collision?.Kind == Step2CollisionKind.ExistingTask, "step 1 must flag existing task");
-            // Step 1 detects non-empty directory with downloads cache.
+            // Step 1 detects non-empty directory with downloads cache (without workspace marker).
             var rNonEmpty = WizardStepValidator.ValidateStep(1, MakeSnap(targetRoot: nonEmptyDir));
             Assert(!rNonEmpty.Allowed && rNonEmpty.Collision?.Kind == Step2CollisionKind.NonEmptyDirectory && rNonEmpty.Message.Contains("Claudome-ISO"), "step 1 must flag non-empty dir with ISO reuse hint");
+            // Step 1 allows navigating back & forward on an already-initialized draft workspace (created by Step 3 InspectMedia / Step 4 probe before setup-state.json exists).
+            var draftDir = Path.Combine(dirRoot, "DraftInitialized");
+            Paths.EnsureWorkspace(draftDir);
+            Directory.CreateDirectory(Path.Combine(draftDir, "downloads"));
+            Directory.CreateDirectory(Path.Combine(draftDir, "private"));
+            Assert(WizardStepValidator.ValidateStep(1, MakeSnap(targetRoot: draftDir)).Allowed, "step 1 must allow initialized draft workspace without setup-state.json");
+            // If a foreign machines folder exists in a draft dir without setup-state.json, step 1 still blocks!
+            var dirtyDraftDir = Path.Combine(dirRoot, "DirtyDraft");
+            Paths.EnsureWorkspace(dirtyDraftDir);
+            Directory.CreateDirectory(Path.Combine(dirtyDraftDir, "machines"));
+            Assert(!WizardStepValidator.ValidateStep(1, MakeSnap(targetRoot: dirtyDraftDir)).Allowed, "step 1 must block draft dir containing machines folder");
             // Step 1 detects duplicate Hyper-V VM name.
             var rDupVm = WizardStepValidator.ValidateStep(1, MakeSnap(targetRoot: cleanDir, vmName: "Claude-Workspace", hostVms: ["Claude-Workspace"]));
             Assert(!rDupVm.Allowed && rDupVm.Collision?.Kind == Step2CollisionKind.DuplicateVmName && rDupVm.Collision.SuggestedVmName == "Claude-Workspace-2", "step 1 must flag duplicate VM name");
