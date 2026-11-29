@@ -306,13 +306,15 @@ public sealed partial class SetupWindow
                 explicitHyperVFallbackToA = false;
                 desktopConnectionPolicy.ResumeExplicitly();
                 autoConnectDesktop = true;
-                await ConnectDesktop(requested: true);
+                await ConnectDesktop(requested: true, renewHyperVRdp: true);
             }, true);
+            desktopReconnectMenuItem.Name = "DesktopReconnectMenuItem";
             desktopNetworkConnectMenuItem = Action("一键连接网络", async (_, _) =>
             {
                 if (desktopMaintenancePopup is not null) desktopMaintenancePopup.IsOpen = false;
                 await EnterOriginalWorkspace(networkOnly: true);
             });
+            desktopNetworkConnectMenuItem.Name = "DesktopNetworkConnectMenuItem";
             desktopPauseMenuItem = Action("保存并暂停", (_, _) =>
             {
                 if (desktopMaintenancePopup is not null) desktopMaintenancePopup.IsOpen = false;
@@ -327,6 +329,7 @@ public sealed partial class SetupWindow
                     {
                         safetyBadgeBox,
                         desktopReconnectMenuItem,
+                        desktopNetworkConnectMenuItem,
                         desktopPauseMenuItem,
                         openStandaloneHyperV,
                         Action("开始验真（安全验真页）", (_, _) => { if (desktopMaintenancePopup is not null) desktopMaintenancePopup.IsOpen = false; Navigate(5); }),
@@ -336,7 +339,6 @@ public sealed partial class SetupWindow
                         Action("同步虚拟机账号密码", async (_, _) => await SyncGuestCredentialsDialog()),
                         fallbackVmConnectMenuItem,
                         Action("重新配置本任务网络", async (_, _) => { if (desktopMaintenancePopup is not null) desktopMaintenancePopup.IsOpen = false; await ReconfigureGuestNetworkWithConfirmation(); }),
-                        desktopNetworkConnectMenuItem,
                         Action("备用线路", async (_, _) => await PickSavedRoute()),
                         Action("检查 Clash / AdsPower", async (_, _) => await RunValidation(false, false)),
                         Action("适配显示区域", async (_, _) => await FitDisplayFromMenuAsync()),
@@ -348,6 +350,16 @@ public sealed partial class SetupWindow
                     }
                 }
             };
+            if (ProductProfile.IsHyperVStandalone && desktopMaintenanceExpander.Content is StackPanel maintenanceItems)
+            {
+                var gpuButton = Action("共享 GPU", (_, _) =>
+                {
+                    if (desktopMaintenancePopup is not null) desktopMaintenancePopup.IsOpen = false;
+                    OpenGpuSharingDialog();
+                });
+                gpuButton.Name = "DesktopGpuSharingButton";
+                maintenanceItems.Children.Insert(5, gpuButton);
+            }
             desktopMaintenancePopup = new System.Windows.Controls.Primitives.Popup
             {
                 PlacementTarget = maintenanceBtn,
@@ -389,6 +401,8 @@ public sealed partial class SetupWindow
             desktopResolutionBadge.Visibility = Visibility.Collapsed;
             persistentCluster.Children.Add(desktopResolutionBadge);
             persistentCluster.Children.Add(desktopClipboardBadge);
+            if(ProductProfile.IsHyperVStandalone)persistentCluster.Children.Add(Action("共享磁盘",(_,_)=>OpenSharedDriveDialog()));
+            persistentCluster.Children.Add(BuildDesktopUpdateNotice());
             persistentCluster.Children.Add(desktopFullscreenButton);
             persistentCluster.Children.Add(desktopTopBarToggle);
             persistentCluster.Children.Add(maintenanceBtn);
@@ -551,7 +565,7 @@ public sealed partial class SetupWindow
                 };
                 desktopTimer.Tick += async (_, _) => {
                     UpdateDesktopGuide();
-                    if (shuttingDownVm) return;
+                    if (shuttingDownVm || changingGpuSharing) return;
                     if (hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp && hyperVRdpHost?.IsConnected == true)
                         return;
                     if (hyperVDesktopMode == HyperVDesktopMode.StandaloneRdp && standaloneRdpWindow?.IsVisible == true)
@@ -974,7 +988,7 @@ public sealed partial class SetupWindow
             catch (Exception ex) { Notice(Redaction.SafeError(ex)); }
             finally { button.IsEnabled = true; }
         }, true));
-        dialog.ShowDialog();
+        ShowDecisionDialog(dialog);
     }
 
     private bool IsDescendantOfHost(DependencyObject? node)
@@ -987,7 +1001,7 @@ public sealed partial class SetupWindow
         return false;
     }
 
-    private void UpdateDesktopClipboardBadge(string? explicitStatus = null)
+    private void UpdateDesktopClipboardBadge()
     {
         if (desktopClipboardBadge is null) return;
         if (state.Options.PlatformId != "hyperv" || string.IsNullOrEmpty(state.VmId) || !IsHyperVRouteBActiveOrPreferred())
@@ -998,34 +1012,24 @@ public sealed partial class SetupWindow
         desktopClipboardBadge.Visibility = Visibility.Visible;
         var clipboardDesktopReady = HasConnectedDesktop || standaloneRdpWindow?.IsVisible == true;
         var clipboardNetworkReady = !state.SetupFinished || BoundaryRuntime.HasActiveGateway(state);
-        desktopClipboardBadge.IsEnabled = state.Options.DirectClipboardDisabled ||
-            (clipboardDesktopReady && clipboardNetworkReady && !hyperVDirectClipboardConnected && !enteringWorkspace);
-        if (state.Options.DirectClipboardDisabled)
-        {
-            desktopClipboardBadge.Content = "剪贴板：已关闭";
-            desktopClipboardBadge.BorderBrush = Line;
-            return;
-        }
-        if (!clipboardDesktopReady)
-        {
-            desktopClipboardBadge.Content = "剪贴板：等待桌面连接";
-            desktopClipboardBadge.BorderBrush = Line;
-            return;
-        }
-        if (hyperVDirectClipboardConnected && string.Equals(hyperVDirectClipboardVm, state.VmId, StringComparison.OrdinalIgnoreCase))
-        {
-            desktopClipboardBadge.Content = "纯文本剪贴板已就绪";
-            desktopClipboardBadge.BorderBrush = Accent;
-            return;
-        }
-        if (!string.IsNullOrEmpty(explicitStatus) && (explicitStatus.Contains("未能") || explicitStatus.Contains("未完成") || explicitStatus.Contains("缺少")))
-        {
-            desktopClipboardBadge.Content = "剪贴板：未连通（点击重试）";
-            desktopClipboardBadge.BorderBrush = Accent;
-            return;
-        }
-        desktopClipboardBadge.Content = clipboardNetworkReady ? "剪贴板：正在连接…" : "剪贴板：等待受控网络";
-        desktopClipboardBadge.BorderBrush = Line;
+        var connected = hyperVDirectClipboardConnected && string.Equals(hyperVDirectClipboardVm, state.VmId, StringComparison.OrdinalIgnoreCase);
+        var badge = DescribeDirectClipboardBadge(state.Options.DirectClipboardDisabled, clipboardDesktopReady,
+            clipboardNetworkReady, connected, hyperVDirectClipboardLaunch is not null,
+            hyperVDirectClipboardFailure is not null, enteringWorkspace);
+        desktopClipboardBadge.Content = badge.Label;
+        desktopClipboardBadge.IsEnabled = badge.CanClick;
+        desktopClipboardBadge.BorderBrush = connected && clipboardDesktopReady && !state.Options.DirectClipboardDisabled ? Accent : Line;
+    }
+
+    private static (string Label, bool CanClick) DescribeDirectClipboardBadge(bool disabled, bool desktopReady,
+        bool networkReady, bool connected, bool launching, bool failed, bool openingDesktop)
+    {
+        if (disabled) return ("剪贴板：已关闭", true);
+        if (!desktopReady) return ("剪贴板：等待桌面连接", false);
+        if (connected) return ("纯文本剪贴板已就绪", false);
+        if (!networkReady) return ("剪贴板：等待受控网络", false);
+        if (launching) return ("剪贴板：正在连接…", false);
+        return (failed ? "剪贴板：点击重试" : "连接剪贴板", !openingDesktop);
     }
 
     private void ResetDesktopForTaskLoad()
@@ -1075,11 +1079,11 @@ public sealed partial class SetupWindow
         catch (SetupException) { }
     }
 
-    private async Task ConnectDesktop(bool requested = false)
+    private async Task ConnectDesktop(bool requested = false, bool renewHyperVRdp = false)
     {
-        if(!taskSavingEnabled||closingDesktop||shuttingDownVm||connectingConsole||desktopConnectionPolicy.Suspended||(!requested&&(taskFaulted||enteringWorkspace))||section!=7)return;
+        if(!taskSavingEnabled||closingDesktop||shuttingDownVm||changingGpuSharing||connectingConsole||desktopConnectionPolicy.Suspended||(!requested&&(taskFaulted||enteringWorkspace))||section!=7)return;
         if(consoleHost is null||string.IsNullOrEmpty(state.VmId))return;
-        if (hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp && hyperVRdpHost?.IsConnected == true &&
+        if (!renewHyperVRdp && hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp && hyperVRdpHost?.IsConnected == true &&
             string.Equals(hyperVRdpHost.ConnectedVmId, state.VmId, StringComparison.OrdinalIgnoreCase))
         {
             desktopConnectionPolicy.ObserveRunning();
@@ -1088,6 +1092,7 @@ public sealed partial class SetupWindow
             return;
         }
         connectingConsole=true;
+        UpdateDesktopActivity();
         desktopConnectionCancellation?.Dispose();desktopConnectionCancellation=new();
         var token=desktopConnectionCancellation.Token;var connectingVm=state.VmId;
         try {
@@ -1156,6 +1161,9 @@ public sealed partial class SetupWindow
                         }
                         lastConsoleWindow = null;
 
+                        var displayRecovery = await RecoverGpuLoginDisplayAsync(state, backend as HyperV, token);
+                        token.ThrowIfCancellationRequested();
+                        if (closingDesktop || section != 7 || state.VmId != connectingVm) return;
                         hyperVRdpHost!.View.Visibility = Visibility.Visible;
                         if (consoleIdleOverlay is not null) consoleIdleOverlay.Visibility = Visibility.Collapsed;
                         if (consoleFrame is not null) consoleFrame.Background = Brush("#0E151C");
@@ -1196,7 +1204,13 @@ public sealed partial class SetupWindow
                             desktopConnectionPolicy.ObserveWindow();
                             var avail = GetDesktopFrameAvailableArea();
                             var layout = HyperVRdpDisplayGeometry.ComputeForSource(avail.Width, avail.Height, hyperVRdpHost.SourceWidth, hyperVRdpHost.SourceHeight);
-                            SetDesktopConnectionStatus(state.SetupFinished ? DesktopConnectedStatus() : layout.StatusText);
+                            SetDesktopConnectionStatus(displayRecovery switch
+                            {
+                                "permissions-repaired" => "已修复共享 GPU 驱动权限。若登录画面仍黑，请在「更多 → 共享 GPU」选择「修复登录黑屏」并确认重启。",
+                                "missing" or "unavailable" => "桌面连接已打开。若登录画面黑屏，可在「更多 → 共享 GPU」运行修复。",
+                                _ => waitingForHyperVLogin ? HyperVLoginStatus
+                                    : state.SetupFinished ? DesktopConnectedStatus() : layout.StatusText
+                            });
                             UpdateDesktopFrameGeometry();
                             UpdateDesktopActivity();
                             UpdateNativeClipboardControl();
@@ -1710,7 +1724,7 @@ public sealed partial class SetupWindow
             standaloneRdpWindow?.IsVisible == true, DesktopTaskPaused, Deployment.HasConfiguredWorkspaceNetwork(state),
             BoundaryRuntime.HasActiveGateway(state), state.NetworkPassed, desktopConnectionPolicy.WindowSeen);
 
-    private string DesktopConnectedStatus() => state.SetupFinished
+    private string DesktopConnectedStatus() => waitingForHyperVLogin ? HyperVLoginStatus : state.SetupFinished
         ? CompletedDesktopPresentation().Status
         : !busy && state.Status.Contains("暂停")
             ? "已连接到虚拟机 · 任务已暂停"
@@ -1755,16 +1769,20 @@ public sealed partial class SetupWindow
         lastCompletedDesktopStatus = state.SetupFinished ? presentation.Status : null;
         if (desktopReconnectMenuItem is not null)
         {
-            var offerReconnect = hasTask && !inStandaloneB && (!HasConnectedDesktop || explicitHyperVFallbackToA);
+            var offerReconnect = hasTask && (state.Options.PlatformId == "hyperv" ||
+                (!inStandaloneB && !HasConnectedDesktop));
             desktopReconnectMenuItem.Visibility = offerReconnect ? Visibility.Visible : Visibility.Collapsed;
-            desktopReconnectMenuItem.IsEnabled = !busy && !connectingConsole && !shuttingDownVm && !recoveringDisplay;
+            desktopReconnectMenuItem.IsEnabled = (!busy || waitingForHyperVLogin) &&
+                !connectingConsole && !shuttingDownVm && !recoveringDisplay && !changingGpuSharing;
         }
         if (desktopNetworkConnectMenuItem is not null)
         {
-            var offerNetwork = hasTask && !state.SetupFinished && Deployment.HasConfiguredWorkspaceNetwork(state) &&
-                (!BoundaryRuntime.HasActiveGateway(state) || !state.NetworkPassed);
+            var canConnectNetwork = hasTask && Deployment.HasConfiguredWorkspaceNetwork(state);
+            var offerNetwork = ProductProfile.IsHyperVStandalone ||
+                (canConnectNetwork && !state.SetupFinished && (!BoundaryRuntime.HasActiveGateway(state) || !state.NetworkPassed));
             desktopNetworkConnectMenuItem.Visibility = offerNetwork ? Visibility.Visible : Visibility.Collapsed;
-            desktopNetworkConnectMenuItem.IsEnabled = !busy && !enteringWorkspace && !shuttingDownVm && !recoveringDisplay;
+            desktopNetworkConnectMenuItem.IsEnabled = canConnectNetwork && !busy && !enteringWorkspace &&
+                !shuttingDownVm && !recoveringDisplay && !changingGpuSharing;
         }
         if (desktopPauseMenuItem is not null)
             desktopPauseMenuItem.Visibility = hasTask && (!DesktopTaskPaused || busy) ? Visibility.Visible : Visibility.Collapsed;
@@ -1784,7 +1802,8 @@ public sealed partial class SetupWindow
         {
             fallbackVmConnectMenuItem.Visibility = state.Options.PlatformId == "hyperv" && hasTask &&
                 hyperVDesktopMode != HyperVDesktopMode.FallbackVmConnect ? Visibility.Visible : Visibility.Collapsed;
-            fallbackVmConnectMenuItem.IsEnabled = !busy && !enteringWorkspace && !connectingConsole && !shuttingDownVm;
+            fallbackVmConnectMenuItem.IsEnabled = ((!busy && !enteringWorkspace) || waitingForHyperVLogin) &&
+                !connectingConsole && !shuttingDownVm && !changingGpuSharing;
         }
         var showOobeBanner = state.Options.PlatformId == "hyperv" && !string.IsNullOrEmpty(state.VmId) &&
             !state.Completed.Contains("guest-ready") && (busy || state.Completed.Contains("windows-started"));
@@ -2147,7 +2166,7 @@ public sealed partial class SetupWindow
         if(busy){Notice("请先暂停并等待当前步骤结束，或使用“强制关闭无响应虚拟机并修复”。");return;}
         if(state.Options.PlatformId!="virtualbox"||string.IsNullOrEmpty(state.VmId)){Notice("此关机后调整入口当前用于本任务的 VirtualBox 虚拟机。");return;}
         var dialog = BuildResourceDialog(out _, out _, out _);
-        dialog.ShowDialog();
+        ShowDecisionDialog(dialog);
     }
 
     internal Window BuildResourceDialog(out TextBox cpuInput, out TextBox memoryInput, out TextBlock nemWarningText,
@@ -2366,7 +2385,7 @@ public sealed partial class SetupWindow
         host?.ReleaseGuestInputCapture();
         if (host?.IsAttached == true) host.Visibility = Visibility.Hidden;
         var accepted = false;
-        try { accepted = dialog.ShowDialog() == true; }
+        try { accepted = ShowDecisionDialog(dialog) == true; }
         finally
         {
             guestPassword.Clear();

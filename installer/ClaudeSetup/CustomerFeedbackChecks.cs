@@ -43,6 +43,13 @@ public sealed partial class SetupWindow
     private async Task VerifyCustomerFeedbackUIInternal(string directory)
     {
         var rows = new List<object>(); var failed = 0;
+        var windowBehavior = VerifyToolAndDecisionWindowBehavior()
+            .Concat(await VerifyProtectionResultWindowBehavior());
+        foreach (var (name, passed) in windowBehavior)
+        {
+            if (!passed) failed++;
+            rows.Add(new { name, passed });
+        }
         async Task Caption(string name, ComboBox combo, string expected)
         {
             await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle); UpdateLayout(); combo.ApplyTemplate();
@@ -1175,6 +1182,35 @@ public sealed partial class SetupWindow
             shellHeading?.Visibility == Visibility.Collapsed &&
             shellBottomBar?.Visibility == Visibility.Collapsed &&
             WindowStyle == WindowStyle.None;
+        bool fullscreenUpdateOk;
+        var previousNoticeStatus=updateStatusText.Text;
+        var previousShellBanner=banner.Text;
+        try
+        {
+            var current=new UpdateCheckResult(false,null,"","当前已是最新版本");
+            RenderUpdateCheck(new(UpdateCheckPhase.Current,current,"",false,DateTime.UtcNow));
+            UpdateLayout();UpdateDesktopFrameGeometry();UpdateLayout();
+            var absent=desktopUpdateNotice?.Visibility==Visibility.Collapsed && desktopUpdateNotice.ActualWidth==0;
+            var beforeW=consoleFrame!.ActualWidth;var beforeH=consoleFrame.ActualHeight;
+            var beforePosition=consoleFrame.TranslatePoint(new Point(0,0),desktopView!);
+            RenderUpdateCheck(new(UpdateCheckPhase.Available,new UpdateCheckResult(true,fakeManifest,"","fixture"),"",false,DateTime.UtcNow));
+            UpdateLayout();UpdateDesktopFrameGeometry();UpdateLayout();
+            var afterPosition=consoleFrame.TranslatePoint(new Point(0,0),desktopView!);
+            fullscreenUpdateOk=absent && desktopUpdateNotice?.IsVisible==true && desktopUpdateNotice.ActualWidth>0 &&
+                Math.Abs(consoleFrame.ActualWidth-beforeW)<0.5 && Math.Abs(consoleFrame.ActualHeight-beforeH)<0.5 &&
+                Math.Abs(afterPosition.X-beforePosition.X)<0.5 && Math.Abs(afterPosition.Y-beforePosition.Y)<0.5;
+            RenderUpdateCheck(new(UpdateCheckPhase.Current,current,"",false,DateTime.UtcNow));
+            UpdateLayout();
+            fullscreenUpdateOk &= desktopUpdateNotice?.Visibility==Visibility.Collapsed && desktopUpdateNotice.ActualWidth==0;
+        }
+        finally
+        {
+            pendingUpdateCheck=null;
+            RefreshDesktopUpdateNotice();
+            updateStatusText.Text=previousNoticeStatus;banner.Text=previousShellBanner;
+        }
+        if (!fullscreenUpdateOk) failed++;
+        rows.Add(new { name = "desktop-update-only-when-new-with-no-fullscreen-frame-shift", passed = fullscreenUpdateOk });
         SetDesktopFullscreen(false);
         ToggleDesktopTopBar();
         await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
@@ -1194,7 +1230,28 @@ public sealed partial class SetupWindow
         var routeBClipboardSafe = nativeClipboardButton?.Visibility == Visibility.Visible &&
             (nativeClipboardButton.Content as string)?.Contains("直贴纯文本") == true &&
             nativeClipboardStatus?.Text.Contains("不改宿主全局增强会话") == true;
+        var clipboardCanRetryAfterFailure =
+            DescribeDirectClipboardBadge(false, true, true, false, true, false, false) == ("剪贴板：正在连接…", false) &&
+            DescribeDirectClipboardBadge(false, true, true, false, false, true, false) == ("剪贴板：点击重试", true) &&
+            DescribeDirectClipboardBadge(false, true, true, true, false, false, false) == ("纯文本剪贴板已就绪", false) &&
+            DescribeDirectClipboardBadge(false, true, false, false, false, true, false) == ("剪贴板：等待受控网络", false);
+        if (!clipboardCanRetryAfterFailure) failed++;
+        rows.Add(new { name = "desktop-clipboard-retry-replaces-connecting-after-failure", passed = clipboardCanRetryAfterFailure });
         var compactMoreMenuPresent = Descendants<Button>(desktopTopBar!).Any(b => b.Name == "DesktopMoreMenuButton" && b.Content as string == "更多 ▾");
+        var savedFinishedForMenu = state.SetupFinished;
+        var savedNetworkPassedForMenu = state.NetworkPassed;
+        state.SetupFinished = true;
+        state.NetworkPassed = true;
+        UpdateDesktopActivity();
+        var networkMenuStaysVisible = !ProductProfile.IsHyperVStandalone ||
+            (desktopMaintenanceExpander?.Content is StackPanel moreItems &&
+                moreItems.Children.Contains(desktopNetworkConnectMenuItem) &&
+                desktopNetworkConnectMenuItem?.Visibility == Visibility.Visible &&
+                desktopNetworkConnectMenuItem.IsEnabled == Deployment.HasConfiguredWorkspaceNetwork(state));
+        state.SetupFinished = savedFinishedForMenu;
+        state.NetworkPassed = savedNetworkPassedForMenu;
+        if (!networkMenuStaysVisible) failed++;
+        rows.Add(new { name = "hyperv-more-menu-keeps-network-connect-after-setup", passed = networkMenuStaysVisible });
         state.Completed.Remove("guest-ready");
         state.Completed.Remove("software");
         state.PendingActions.RemoveAll(a => a.Id == "resume-network");
@@ -1213,6 +1270,13 @@ public sealed partial class SetupWindow
             Descendants<TextBlock>(popRoot).Any(t => t.Text == "外观") &&
             Descendants<TextBlock>(popRoot).Any(t => t.Text == "任务与资源") &&
             Descendants<TextBlock>(popRoot).Any(t => t.Text == "帮助与关于");
+        var sharedDriveMenuPlacementOk = !ProductProfile.IsHyperVStandalone ||
+            (Descendants<Button>(desktopTopBar!).Any(b => b.Content as string == "共享磁盘") &&
+                topMorePopup?.Child is DependencyObject settingsRoot &&
+                !Descendants<Button>(settingsRoot).Any(b => (b.Content as string) is
+                    "共享磁盘" or "↑ 从旧版升级到专线版" or "ⓘ 组件来源与许可"));
+        if (!sharedDriveMenuPlacementOk) failed++;
+        rows.Add(new { name = "hyperv-keeps-shared-disk-in-desktop-toolbar-and-trims-settings", passed = sharedDriveMenuPlacementOk });
         var hyperVWizardHidesApiKeyOk = !ProductProfile.IsHyperVStandalone ||
             (manualAdsPower.Visibility == Visibility.Collapsed && adsApiKey.Visibility == Visibility.Collapsed);
         var legacyMigrationUiOk = true;

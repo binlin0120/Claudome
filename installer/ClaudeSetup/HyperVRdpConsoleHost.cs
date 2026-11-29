@@ -262,17 +262,20 @@ internal sealed class HyperVRdpConsoleHost : IDisposable
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         if (control is not null) return;
-        control = new HyperVRdpAxControl { EventReceived = HandleComEvent };
-        host.Child = control;
-        control.CreateControl();
+        var created = new HyperVRdpAxControl();
+        control = created;
+        created.EventReceived = (name, first, second) => HandleComEvent(created, name, first, second);
+        host.Child = created;
+        created.CreateControl();
     }
 
-    private void HandleComEvent(string name, int arg1, int arg2)
+    private void HandleComEvent(HyperVRdpAxControl source, string name, int arg1, int arg2)
     {
         var eventGeneration = Volatile.Read(ref sessionGeneration);
         host.Dispatcher.BeginInvoke(() =>
         {
-            if (disposed || !ShouldProcessGenerationEvent(eventGeneration, Volatile.Read(ref sessionGeneration)))
+            if (disposed || !ReferenceEquals(control, source) ||
+                !ShouldProcessGenerationEvent(eventGeneration, Volatile.Read(ref sessionGeneration)))
                 return;
             switch (name)
             {
@@ -329,6 +332,15 @@ internal sealed class HyperVRdpConsoleHost : IDisposable
             throw new SetupException("未能确认上一个 B 路线桌面会话断开，已阻止重复连接以避免会话冲突。");
         token.ThrowIfCancellationRequested();
 
+        // Do not reuse the previous paint surface or its events when opening a new RDP session.
+        // Recreate it only after confirming the old connection is released.
+        if (control is { } previous)
+        {
+            control = null;
+            previous.EventReceived = null;
+            host.Child = null;
+            previous.Dispose();
+        }
         EnsureControl();
         if (control?.Ocx is null)
             throw new SetupException("无法初始化本机 RDP 桌面控件，请回退原生控制台。");

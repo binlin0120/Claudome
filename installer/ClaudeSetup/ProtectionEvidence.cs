@@ -247,6 +247,25 @@ public sealed partial class SetupWindow
             _ => ("#F3EFEA", "#6A5D52")
         };
 
+    private Window? protectionResultWindow;
+
+    private void ShowProtectionResult(string text)
+    {
+        if (noticeSinkForTests is { } sink)
+        {
+            sink(text);
+            return;
+        }
+
+        // This read-only report can appear over the embedded desktop. Keep the owner enabled
+        // so dismissing the report does not run WPF's modal owner reactivation path.
+        protectionResultWindow?.Close();
+        var result = BuildNoticeDialog(text, isModal: false);
+        result.Closed += (_, _) => protectionResultWindow = null;
+        result.Show();
+        protectionResultWindow = result;
+    }
+
     private string ProtectionSummary()
     {
         static string Show(ProtectionCheck item) => FormatCheckStatus(item.Status, false) +
@@ -510,7 +529,7 @@ public sealed partial class SetupWindow
         }, useSavedOptions: true);
         if (closeAfterPause) return;
         Navigate(5);
-        if (checkedNow) Notice(ProtectionSummary());
+        if (checkedNow) ShowProtectionResult(ProtectionSummary());
     }
 
     private void SaveProtectionChange(Action mutation)

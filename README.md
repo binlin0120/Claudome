@@ -2,9 +2,9 @@
 
 > **Claudome = Claude + Dome（穹顶）**  
 > 为 Windows 11 打造硬件级隔离的独立安全工作区，给 Claude 一个安静、独立、边界清晰的空间，与你的日常主机环境彻底分离、互不打扰。  
-> **开箱即用**：下载解压双击 `Claudome.exe` 即可运行，无需安装 Go、.NET SDK 或 Codex。
+> **开箱即用**：可运行安装器，或解压 ZIP 后双击 `Claudome.exe`，无需安装 Go、.NET SDK 或 Codex。
 
-- **最新正式版**：[**Claudome v0.5.0 专线版（Windows 11 x64）**](https://github.com/binlin0120/Claudome/releases/tag/hyperv-v0.5.0)
+- **最新正式版**：[**Claudome v0.5.2 专线版（Windows 11 x64）**](https://github.com/binlin0120/Claudome/releases/tag/hyperv-v0.5.2)
 - **历史兼容版**：[**Claudome v0.4.10（Windows 家庭版 / 旧多线路任务）**](https://github.com/binlin0120/Claudome/releases/tag/v0.4.10)
 - **开源许可**：[MIT](LICENSE) · 第三方组件与素材边界见 [NOTICE](NOTICE.md)
 
@@ -55,6 +55,8 @@
 - **无弹窗双向纯文本剪贴板**：在主机和工作区之间直接 `Ctrl+C` / `Ctrl+V` 互传纯文本，同时在底层严格锁定禁用磁盘映射、USB、打印机与音频等设备重定向。
 - **外观与空间管理**：支持日间 / 暗夜视图与自定义窗口背景透明度；内置「存储与备份清理」页面，可按类别安全预览并清理暂存目录与历史备份。
 
+- **桌面常用工具**：专属桌面「更多」常驻「一键连接网络」和「重新连接桌面」。为任务启用共享磁盘后，程序在任务目录内建立专用共享文件夹。兼容的 Hyper-V 来宾可从「更多 → 共享 GPU」启用 GPU，需要重启。
+
 ### 2. 一键四维安全验真与重启复核
 在进入正式使用前，Claudome 会按顺序给出可核查的实测结论，不拿“大概没问题”糊弄：
 1. **防护与运行配置**：核对外层网关、总线隔离、来宾 Clash 运行配置与 Windows 默认拒绝出站防火墙策略；发现非本任务组的放行规则立即告警并阻断外层连接。
@@ -77,8 +79,8 @@
 - **自备资料**：合法的 Windows 11 x64 镜像（ISO）、你自己的网络代理节点/订阅，以及 AdsPower 账号
 
 ### 第一步：下载并启动
-1. 前往 [**Claudome v0.5.0 发布页**](https://github.com/binlin0120/Claudome/releases/tag/hyperv-v0.5.0) 下载最新版 ZIP 安装包，**完整解压到一个单独的本地目录**。
-2. 双击目录中的 `Claudome.exe` 启动。
+1. 前往 [**Claudome v0.5.2 发布页**](https://github.com/binlin0120/Claudome/releases/tag/hyperv-v0.5.2) 下载 `Claudome-Setup-0.5.2.exe` 安装。需要免安装版时，下载 `Claudome-0.5.2.zip` 并**完整解压到一个单独的本地目录**。
+2. 从开始菜单启动 Claudome，或双击免安装版目录里的 `Claudome.exe`。
    > 本项目为开源自建未签名程序，若 Windows SmartScreen 弹出“已保护你的电脑”，点击 **「更多信息」→「仍要运行」**，建议对照发布页的 `SHA256SUMS.txt` 核验 SHA-256。
 
 ### 第二步：按向导部署并完成安全验真
@@ -94,19 +96,19 @@
 
 > **注意**：已发布的 `v0.4.10` 旧客户端本身不含迁移按钮，请通过**新版程序**发起迁移。
 
-1. 从 [**v0.5.0 发布页**](https://github.com/binlin0120/Claudome/releases/tag/hyperv-v0.5.0) 下载最新版 ZIP，完整解压到一个**单独目录**；
+1. 从 [**v0.5.2 发布页**](https://github.com/binlin0120/Claudome/releases/tag/hyperv-v0.5.2) 下载最新版 ZIP，完整解压到一个**单独目录**；
 2. 双击运行解压后的**新版 `Claudome.exe`**，在概览页或顶部「设置」点击 **「从旧版升级到专线版」**（命令行也可运行新版 `Claudome.exe --migrate-legacy`）；
 3. 在向导中选择你原来的旧版程序目录（本机已运行过的安装目录，或刚解压从未运行过的副本均可），预检通过并确认后自动执行 **完整备份 + 原子原地升级**（任一步骤异常自动全量回退至原版）：
 
 | 你当前的环境 | 一键迁移的处理方式 |
 | --- | --- |
-| **Win11 专业/企业/教育版宿主** | 校验专线包 SHA-256 与产品身份后，先完整备份原多线路版，再原地升级到 `v0.5.0`。 |
+| **Win11 专业/企业/教育版宿主** | 校验专线包 SHA-256 与产品身份后，先完整备份原多线路版，再原地升级到 `v0.5.2`。 |
 | **Windows 家庭版 / 不合格宿主** | 在**任何文件替换前**直接停止并说明原因，零改动保留旧版程序与全部原任务；日后升级系统后可随时重新检查。 |
 | **已有硬件隔离任务** | 升级后自动校验任务目录、VM UUID、`WorkspaceId` 与宿主机绑定，无缝续用原任务。 |
 | **已有 VirtualBox / VMware 任务** | 原虚拟磁盘、快照与任务记录 100% 保留，并可通过备份目录中的独立旧版程序（`legacy-multi-route-backup-*\Claudome.exe`）继续打开；如需改用新专线版，请显式新建独立任务目录。 |
 
 ### 后续在线自更新
-`v0.5.0` 专线版拥有专属在线更新通道（与旧版公共清单严格隔离），后续版本只需在软件概览页点击 **「检查在线更新」** 或 **「从本地 ZIP 更新」**，即可通过 SHA-256 校验后原地平滑升级，完整保留任务与虚拟磁盘。
+`v0.5.2` 专线版拥有专属在线更新通道（与旧版公共清单严格隔离），后续版本只需在软件概览页点击 **「检查在线更新」** 或 **「从本地 ZIP 更新」**，即可通过 SHA-256 校验后原地平滑升级，完整保留任务与虚拟磁盘。
 
 ---
 
@@ -114,7 +116,7 @@
 
 | 平台 / 版本 | 当前状态 | 说明 |
 | --- | --- | --- |
-| **Windows 11 x64（专业/企业/教育版）** | **主力维护（`v0.5.0`）** | 持续迭代桌面体验、安全验真与一键部署能力；下一阶段规划 `Claudome-Setup.exe` 独立安装器。 |
+| **Windows 11 x64（专业/企业/教育版）** | **主力维护（`v0.5.2`）** | 提供独立安装器和免安装 ZIP，持续迭代桌面体验、安全验真与一键部署能力。 |
 | **Windows 家庭版 / 历史多线路版** | **维护冻结（`v0.4.10`）** | 停止新增功能，保留 [v0.4.10](https://github.com/binlin0120/Claudome/releases/tag/v0.4.10) 与 `/releases/latest/download/latest.json` 供原环境继续使用或回退。 |
 | **macOS** | **开发中** | 跨平台核心 [Claudome.Core](installer/Claudome.Core/Claudome.Core.csproj)、`darwin` 网关及 [Claudome.Mac](installer/Claudome.Mac/Claudome.Mac.csproj) 桌面端骨架已在仓库推进，待真机完整验收后发布。 |
 
@@ -129,9 +131,9 @@
 </details>
 
 <details>
-<summary><strong>2. 为什么 Windows 家庭版不支持 v0.5.0？</strong></summary>
+<summary><strong>2. 为什么 Windows 家庭版不支持 v0.5.2？</strong></summary>
 
-`v0.5.0` 专线版依赖 Windows 11 专业版 / 企业版 / 教育版原生的硬件级虚拟化隔离能力。如果你当前是 Windows 家庭版，可以继续使用已发布的 [v0.4.10](https://github.com/binlin0120/Claudome/releases/tag/v0.4.10)，或在系统「设置 → 系统 → 激活」升级到 Windows 11 专业版后再使用本版。
+`v0.5.2` 专线版依赖 Windows 11 专业版 / 企业版 / 教育版原生的硬件级虚拟化隔离能力。如果你当前是 Windows 家庭版，可以继续使用已发布的 [v0.4.10](https://github.com/binlin0120/Claudome/releases/tag/v0.4.10)，或在系统「设置 → 系统 → 激活」升级到 Windows 11 专业版后再使用本版。
 </details>
 
 <details>

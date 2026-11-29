@@ -1,4 +1,4 @@
-﻿#requires -Version 7.0
+#requires -Version 7.0
 param([string]$PipeName='',[switch]$ProbeGuestStatus,[string]$SpawnerPipeName='',[string]$RecoveryPipeName='',[switch]$SpawnerOnly)
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
 $script:supervisedChildren=[Collections.Concurrent.ConcurrentDictionary[int,Diagnostics.Process]]::new()
@@ -231,6 +231,351 @@ function Guest-Session($Data,[switch]$Default) {
     if ($Default) { return New-PSSession -VMId $vm.Id -Credential $cred -ErrorAction Stop }
     New-PSSession -VMId $vm.Id -Credential $cred -ConfigurationName 'PowerShell.7' -ErrorAction Stop
 }
+function Get-TaskGpuDevice {
+    $partitions = @(Get-VMHostPartitionableGpu -ErrorAction Stop)
+    foreach ($driver in Get-CimInstance Win32_PnPSignedDriver -Filter "DeviceClass='DISPLAY'") {
+        if (!$driver.IsSigned -or $driver.DeviceID -notlike 'PCI\VEN_10DE&*') { continue }
+        $gpu = @($partitions | Where-Object {
+            ([string]$_.Name).Replace('#','\').StartsWith(('\\?\' + $driver.DeviceID + '\'), [StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($gpu.Count -ne 1) { continue }
+        $serviceName = (Get-PnpDeviceProperty -InstanceId $driver.DeviceID -KeyName DEVPKEY_Device_Service -ErrorAction Stop).Data
+        if ($serviceName -ne 'nvlddmkm') { continue }
+        $service = Get-CimInstance Win32_SystemDriver -Filter "Name='nvlddmkm'" -ErrorAction Stop
+        $driverRoot = Join-Path $env:SystemRoot 'System32\DriverStore\FileRepository'
+        $sys = Assert-LocalPath ([string]$service.PathName) $driverRoot
+        $folder = Split-Path -Parent $sys
+        if ((Split-Path -Parent $folder) -ne $driverRoot -or (Split-Path -Leaf $folder) -notmatch '^nv[a-z0-9]+\.inf_amd64_[a-f0-9]+$' -or !(Test-Path -LiteralPath $sys -PathType Leaf)) { continue }
+        [pscustomobject]@{ Name=[string]$driver.DeviceName; Path=[string]$gpu[0].Name; Folder=$folder; Sys=$sys }
+    }
+}
+function Get-TaskGpuMarkerPath($Vm) {
+    Assert-LocalPath (Join-Path $Vm.Path '.claudome-gpu.json') $Vm.Path
+}
+function Read-TaskGpuMarker($Vm, $Adapters) {
+    $path = Get-TaskGpuMarkerPath $Vm
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    $record = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    if ($record.schema -ne 1 -or $record.vmId -ne [string]$Vm.Id -or $record.workspaceId -ne $o.WorkspaceId -or
+        $record.low -lt 0 -or $record.high -lt 0 -or $record.low -gt 4GB -or $record.high -gt 1TB -or
+        ($Adapters.Count -gt 0 -and ($Adapters.Count -ne 1 -or !$record.adapterId -or $record.adapterId -ne [string]$Adapters[0].Id))) {
+        throw 'GPU_MARKER_MISMATCH'
+    }
+    return $record
+}
+function Read-TaskGpuDeviceProblem($Vm, $Data, [string]$Model) {
+    if (!$Data.password) { return $null }
+    $job = $null
+    try {
+        $credential = [pscredential]::new([string]$o.UserName, (ConvertTo-SecureString -String ([string]$Data.password) -AsPlainText -Force))
+        $job = Invoke-Command -VMId $Vm.Id -Credential $credential -AsJob -ErrorAction Stop -ArgumentList $Model -ScriptBlock {
+            param($model)
+            $devices = @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display' AND Service='VirtualRender'" -ErrorAction Stop |
+                Where-Object Name -eq $model)
+            if ($devices.Count -eq 1 -and $null -ne $devices[0].ConfigManagerErrorCode) {
+                [int]$devices[0].ConfigManagerErrorCode
+            }
+        }
+        $null = Wait-Job -Job $job -Timeout 12
+        if ($job.State -eq 'Completed') {
+            $codes = @(Receive-Job -Job $job -ErrorAction Stop)
+            # Remoting decorates integer results with session properties. Serialize a plain Int32.
+            if ($codes.Count -eq 1 -and $codes[0] -is [int]) { return [int]$codes[0] }
+        }
+    } catch { return $null }
+    finally { if ($job) { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } }
+}
+function Get-TaskGpuStatus($Vm, $Data = $null) {
+    $adapters = @()
+    if (Get-Command Get-VMGpuPartitionAdapter -ErrorAction SilentlyContinue) {
+        $adapters = @(Get-VMGpuPartitionAdapter -VM $Vm -ErrorAction Stop)
+    }
+    $record = Read-TaskGpuMarker $Vm $adapters
+    $eligible = $Vm.Generation -eq 2 -and @(Get-VMNetworkAdapter -VM $Vm -ErrorAction Stop).Count -eq 0
+    $devices = @()
+    if ($eligible -and (Get-Command Get-VMHostPartitionableGpu -ErrorAction SilentlyContinue)) {
+        try { $devices = @(Get-TaskGpuDevice) }
+        catch { if (!$record -and !$adapters.Count) { throw } }
+    }
+    [ordered]@{
+        supported=($eligible -and $devices.Count -eq 1)
+        model=if($record){[string]$record.model}elseif($devices.Count -eq 1){[string]$devices[0].Name}else{''}
+        mode=if($record -and $adapters.Count){'enabled'}elseif($record){'restore'}elseif($adapters.Count){'external'}else{'off'}
+        running=($Vm.State -eq 'Running')
+        problemCode=if($record -and $adapters.Count -eq 1 -and $Vm.State -eq 'Running' -and $Data) {
+            Read-TaskGpuDeviceProblem $Vm $Data ([string]$record.model)
+        }else{$null}
+    } | ConvertTo-Json -Compress
+}
+function Get-TaskGpuDriverAclItems([string]$Path) {
+    $pending = [Collections.Generic.Stack[string]]::new()
+    $pending.Push($Path)
+    while ($pending.Count) {
+        $item = Get-Item -LiteralPath $pending.Pop() -Force -ErrorAction Stop
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'GPU_DRIVER_PATH' }
+        $item
+        if ($item.PSIsContainer) {
+            foreach ($child in [IO.Directory]::EnumerateFileSystemEntries($item.FullName)) { $pending.Push($child) }
+        }
+    }
+}
+function Test-TaskGpuDriverReadAccess([string]$Path) {
+    $rights = [Security.AccessControl.FileSystemRights]::ReadAndExecute
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.IdentityReference.Value -ne 'S-1-5-32-545' -or
+            ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
+        if ($rule.AccessControlType -eq 'Allow' -and ($rule.FileSystemRights -band $rights) -eq $rights) { return $true }
+    }
+    return $false
+}
+function Install-TaskGpuDriver($Session, $Vm, $Device, [switch]$PermissionsOnly) {
+    $package = Split-Path -Leaf $Device.Folder
+    $items = @(Get-TaskGpuDriverAclItems $Device.Folder)
+    $files = @($items | Where-Object { !$_.PSIsContainer })
+    $hash = (Get-FileHash -LiteralPath $Device.Sys -Algorithm SHA256 -ErrorAction Stop).Hash
+    $size = ($files | Measure-Object Length -Sum).Sum
+    $verificationFunctions = @(${function:Get-TaskGpuDriverAclItems}.ToString(), ${function:Test-TaskGpuDriverReadAccess}.ToString())
+    $paths = Invoke-Command -Session $Session -ArgumentList @([string]$Vm.Id, [string]$o.WorkspaceId, $package, $hash, $size, $files.Count, [bool]$PermissionsOnly, $verificationFunctions) -ScriptBlock {
+        param($vmId,$workspaceId,$package,$hash,$size,$count,$permissionsOnly,$verificationFunctions)
+        $ErrorActionPreference = 'Stop'
+        ${function:Get-TaskGpuDriverAclItems} = [scriptblock]::Create($verificationFunctions[0])
+        ${function:Test-TaskGpuDriverReadAccess} = [scriptblock]::Create($verificationFunctions[1])
+        $id = Get-Content -LiteralPath 'C:\ProgramData\ClaudeBootstrap\identity.json' -Raw | ConvertFrom-Json
+        if ($id.vmId -ne $vmId -or $id.workspaceId -ne $workspaceId -or $package -notmatch '^nv[a-z0-9]+\.inf_amd64_[a-f0-9]+$') { throw 'VM_SCOPE' }
+        $root = Join-Path $env:SystemRoot 'System32\HostDriverStore\FileRepository'
+        $path = Join-Path $root $package
+        for ($part = $path; $part; $part = [IO.Path]::GetDirectoryName($part)) {
+            if ((Test-Path -LiteralPath $part) -and ((Get-Item -LiteralPath $part -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'VM_SCOPE' }
+        }
+        if (Test-Path -LiteralPath $path) {
+            # The old installer moved the package from Windows\Temp, retaining its restrictive ACL.
+            $items = @(Get-TaskGpuDriverAclItems $path)
+            $blocked = $items | Where-Object { !(Test-TaskGpuDriverReadAccess $_.FullName) } | Select-Object -First 1
+            if ($permissionsOnly -and !$blocked) { return @{ state='ready' } }
+            $files = @($items | Where-Object { !$_.PSIsContainer })
+            if ($files.Count -ne $count -or ($files | Measure-Object Length -Sum).Sum -ne $size -or
+                (Get-FileHash -LiteralPath (Join-Path $path 'nvlddmkm.sys')).Hash -ne $hash) { throw 'GPU_GUEST_DRIVER_CONFLICT' }
+            if (!$blocked) { return @{ state='ready' } }
+            return @{ state='needs-permissions'; final=$path }
+        }
+        if ($permissionsOnly) { return @{ state='missing' } }
+        if ([IO.DriveInfo]::new($env:SystemDrive).AvailableFreeSpace -lt ($size + 512MB)) { throw 'GPU_GUEST_DISK_FULL' }
+        New-Item -ItemType Directory -Path $root -Force | Out-Null
+        if (!(Test-TaskGpuDriverReadAccess $root)) { throw 'GPU_DRIVER_PERMISSIONS' }
+        # Create staging under the destination parent so every file inherits the DriverStore ACL.
+        $stage = Join-Path $root ('.ClaudomeGpu-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $stage | Out-Null
+        return @{ state='staging'; final=$path; staging=$stage }
+    } -ErrorAction Stop
+    if ($paths.state -in 'ready','missing') { return [string]$paths.state }
+    if ($paths.state -eq 'needs-permissions') {
+        # A reused package must match the signed host package before changing who can load it.
+        $manifest = [ordered]@{}
+        foreach ($file in $files) {
+            $relative = $file.FullName.Substring($Device.Folder.Length + 1)
+            $manifest[$relative] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+        }
+        Invoke-Command -Session $Session -ArgumentList @($paths.final, ($manifest | ConvertTo-Json -Compress), $verificationFunctions) -ScriptBlock {
+            param($path,$manifestJson,$verificationFunctions)
+            $ErrorActionPreference = 'Stop'
+            ${function:Get-TaskGpuDriverAclItems} = [scriptblock]::Create($verificationFunctions[0])
+            ${function:Test-TaskGpuDriverReadAccess} = [scriptblock]::Create($verificationFunctions[1])
+            $items = @(Get-TaskGpuDriverAclItems $path)
+            $files = @($items | Where-Object { !$_.PSIsContainer })
+            $expected = @{}
+            foreach ($property in ($manifestJson | ConvertFrom-Json).PSObject.Properties) { $expected[$property.Name] = [string]$property.Value }
+            if ($files.Count -ne $expected.Count) { throw 'GPU_GUEST_DRIVER_CONFLICT' }
+            foreach ($file in $files) {
+                $relative = $file.FullName.Substring($path.Length + 1)
+                if (!$expected.ContainsKey($relative) -or (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $expected[$relative]) {
+                    throw 'GPU_GUEST_DRIVER_CONFLICT'
+                }
+            }
+            if (!(Test-TaskGpuDriverReadAccess (Split-Path -Parent $path))) { throw 'GPU_DRIVER_PERMISSIONS' }
+            # Reset only this verified package, parent first. This also allows retries after a partial update.
+            $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+            & $icacls $path /reset /t /q | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'GPU_DRIVER_PERMISSIONS' }
+            foreach ($item in $items) {
+                if (!(Test-TaskGpuDriverReadAccess $item.FullName)) { throw 'GPU_DRIVER_PERMISSIONS' }
+            }
+        } -ErrorAction Stop
+        return 'permissions-repaired'
+    }
+    try {
+        Copy-Item -LiteralPath $Device.Folder -Destination $paths.staging -ToSession $Session -Recurse -ErrorAction Stop
+        Invoke-Command -Session $Session -ArgumentList @($paths.staging, $paths.final, $hash, $size, $files.Count, $verificationFunctions) -ScriptBlock {
+            param($stage,$final,$hash,$size,$count,$verificationFunctions)
+            $ErrorActionPreference = 'Stop'
+            ${function:Get-TaskGpuDriverAclItems} = [scriptblock]::Create($verificationFunctions[0])
+            ${function:Test-TaskGpuDriverReadAccess} = [scriptblock]::Create($verificationFunctions[1])
+            $package = Join-Path $stage (Split-Path -Leaf $final)
+            $items = @(Get-TaskGpuDriverAclItems $package)
+            $files = @($items | Where-Object { !$_.PSIsContainer })
+            if ($files.Count -ne $count -or ($files | Measure-Object Length -Sum).Sum -ne $size -or
+                (Get-FileHash -LiteralPath (Join-Path $package 'nvlddmkm.sys')).Hash -ne $hash) { throw 'GPU_DRIVER_VERIFY_FAILED' }
+            foreach ($item in $items) {
+                if (!(Test-TaskGpuDriverReadAccess $item.FullName)) { throw 'GPU_DRIVER_PERMISSIONS' }
+            }
+            [IO.Directory]::Move($package,$final)
+        } -ErrorAction Stop
+    } finally {
+        Invoke-Command -Session $Session -ArgumentList $paths.staging, $verificationFunctions[0] -ScriptBlock {
+            param($stage,$enumerateItems)
+            ${function:Get-TaskGpuDriverAclItems} = [scriptblock]::Create($enumerateItems)
+            $root = Join-Path $env:SystemRoot 'System32\HostDriverStore\FileRepository'
+            if ((Split-Path -Leaf $stage) -notmatch '^\.ClaudomeGpu-[a-f0-9]{32}$' -or
+                (Split-Path -Parent ([IO.Path]::GetFullPath($stage))) -ne $root -or
+                !(Test-Path -LiteralPath $stage -PathType Container)) { return }
+            for ($part = $root; $part; $part = [IO.Path]::GetDirectoryName($part)) {
+                if ((Get-Item -LiteralPath $part -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+            }
+            $entries = @(Get-TaskGpuDriverAclItems $stage)
+            for ($i = $entries.Count - 1; $i -ge 0; $i--) {
+                $entry = $entries[$i]
+                if ($entry.PSIsContainer) { [IO.Directory]::Delete($entry.FullName,$false) }
+                else { [IO.File]::Delete($entry.FullName) }
+            }
+        } -ErrorAction SilentlyContinue
+    }
+    return 'ready'
+}
+function Stop-TaskGpuVmGracefully($Vm) {
+    if ($Vm.State -eq 'Off') { return $Vm }
+    if ($Vm.State -ne 'Running') { throw 'GPU_VM_STATE' }
+    $job = Stop-VM -VM $Vm -AsJob -Confirm:$false -ErrorAction Stop
+    try {
+        $null = Wait-Job -Job $job -Timeout 75
+        if ($job.State -ne 'Completed') { throw 'GPU_VM_SHUTDOWN' }
+        Receive-Job -Job $job -ErrorAction Stop | Out-Null
+    } finally { Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
+    $Vm = Get-VM -Id $Vm.Id -ErrorAction Stop
+    if ($Vm.State -ne 'Off') { throw 'GPU_VM_SHUTDOWN' }
+    return $Vm
+}
+function Save-TaskGpuMarker($Vm, $Record) {
+    $path = Get-TaskGpuMarkerPath $Vm
+    $temp = Assert-LocalPath ($path + '.new') $Vm.Path
+    [IO.File]::WriteAllText($temp, ($Record | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+    [IO.File]::Move($temp,$path,$true)
+}
+function Restore-TaskGpuSettings($Vm, $Record) {
+    Set-VM -VM $Vm -GuestControlledCacheTypes ([bool]$Record.cache) -LowMemoryMappedIoSpace ([long]$Record.low) -HighMemoryMappedIoSpace ([long]$Record.high) -ErrorAction Stop
+    $path = Get-TaskGpuMarkerPath $Vm
+    if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -ErrorAction Stop }
+}
+function Repair-TaskGpuDesktopPairing($Session, $Vm, $Record) {
+    Invoke-Command -Session $Session -ArgumentList ([string]$Vm.Id),([string]$o.WorkspaceId),([string]$Record.model) -ScriptBlock {
+        param($vmId, $workspaceId, $model)
+        $identity = Get-Content -LiteralPath 'C:\ProgramData\ClaudeBootstrap\identity.json' -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ($identity.vmId -ne $vmId -or $identity.workspaceId -ne $workspaceId) { throw 'VM_SCOPE' }
+        $devices = @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display' AND Service='VirtualRender'" -ErrorAction Stop | Where-Object Name -eq $model)
+        if ($devices.Count -ne 1 -or $devices[0].ConfigManagerErrorCode -ne 43) { throw 'GPU_REPAIR_NOT_REQUIRED' }
+        $path = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'
+        $name = 'GpuVirtualizationFlags'
+        $key = Get-Item -LiteralPath $path -ErrorAction Stop
+        $flags = $key.GetValue($name)
+        if ($null -ne $flags -and $key.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::DWord) { throw 'GPU_REPAIR_FLAGS' }
+        # Pairing is enabled by default when the value is absent. Preserve every other bit.
+        $newFlags = [int]$flags -band (-bnot 0x8)
+        New-ItemProperty -LiteralPath $path -Name $name -Value $newFlags -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+        if ((Get-Item -LiteralPath $path -ErrorAction Stop).GetValue($name) -ne $newFlags) { throw 'GPU_REPAIR_FLAGS' }
+    } -ErrorAction Stop
+}
+function Repair-TaskGpuLoginDisplay($Data) {
+    $vm = Target-VM $Data
+    if ($vm.State -ne 'Running' -or !$Data.password -or $vm.Generation -ne 2 -or
+        @(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop).Count -or
+        !(Get-Command Get-VMGpuPartitionAdapter -ErrorAction SilentlyContinue)) { return 'not-applicable' }
+    $gate = [Threading.Mutex]::new($false, ('Global\Claudome-Gpu-' + $vm.Id.ToString('N')))
+    $held = $false
+    $session = $null
+    try {
+        try { $held = $gate.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held = $true }
+        if (!$held) { return 'busy' }
+        $adapters = @(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction Stop)
+        $record = Read-TaskGpuMarker $vm $adapters
+        if ($adapters.Count -ne 1 -or !$record) { return 'not-applicable' }
+        $devices = @(Get-TaskGpuDevice | Where-Object { $_.Path -eq $adapters[0].InstancePath -and $_.Name -eq $record.model })
+        if ($devices.Count -ne 1) { return 'unavailable' }
+        $session = Guest-Session $Data -Default
+        return Install-TaskGpuDriver $session $vm $devices[0] -PermissionsOnly
+    } finally {
+        if ($session) { Remove-PSSession -Session $session -ErrorAction SilentlyContinue }
+        if ($held) { $gate.ReleaseMutex() }
+        $gate.Dispose()
+    }
+}
+function Set-TaskGpuPartition($Data, [bool]$Enable, [switch]$Repair) {
+    $vm = Target-VM $Data
+    $mutex = [Threading.Mutex]::new($false, ('Global\Claudome-Gpu-' + ([guid]$vm.Id).ToString('N')))
+    $held = $false
+    try {
+        try { $held = $mutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $held = $true }
+        if (!$held) { throw 'GPU_CHANGE_IN_PROGRESS' }
+        $vm = Target-VM $Data
+        if ($vm.Generation -ne 2 -or @(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop).Count) { throw 'GPU_VM_SCOPE' }
+        $adapters = @(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction Stop)
+        $record = Read-TaskGpuMarker $vm $adapters
+        if ($Repair) {
+            if (!$record -or $adapters.Count -ne 1 -or $vm.State -ne 'Running') { throw 'GPU_VM_STATE' }
+            $session = Guest-Session $Data -Default
+            try {
+                $devices = @(Get-TaskGpuDevice | Where-Object { $_.Path -eq $adapters[0].InstancePath -and $_.Name -eq $record.model })
+                if ($devices.Count -ne 1) { throw 'GPU_UNSUPPORTED' }
+                $null = Install-TaskGpuDriver $session $vm $devices[0]
+                if ((Read-TaskGpuDeviceProblem $vm $Data $record.model) -eq 43) {
+                    Repair-TaskGpuDesktopPairing $session $vm $record
+                }
+            } finally { Remove-PSSession -Session $session }
+            $vm = Stop-TaskGpuVmGracefully $vm
+            Start-VM -VM $vm -ErrorAction Stop
+        } elseif ($Enable) {
+            if ($record -or $adapters.Count -or $vm.State -ne 'Running') { throw 'GPU_VM_STATE' }
+            $devices = @(Get-TaskGpuDevice)
+            if ($devices.Count -ne 1) { throw 'GPU_UNSUPPORTED' }
+            $gpu = $devices[0]
+            $session = Guest-Session $Data -Default
+            try { $null = Install-TaskGpuDriver $session $vm $gpu }
+            finally { Remove-PSSession -Session $session }
+            $vm = Stop-TaskGpuVmGracefully $vm
+            $original = @{ schema=1; vmId=[string]$vm.Id; workspaceId=[string]$o.WorkspaceId; model=$gpu.Name;
+                low=[long]$vm.LowMemoryMappedIoSpace; high=[long]$vm.HighMemoryMappedIoSpace; cache=[bool]$vm.GuestControlledCacheTypes; adapterId='' }
+            $added = $null
+            try {
+                Save-TaskGpuMarker $vm $original
+                Set-VM -VM $vm -GuestControlledCacheTypes $true -LowMemoryMappedIoSpace 1GB -HighMemoryMappedIoSpace 32GB -ErrorAction Stop
+                $added = Add-VMGpuPartitionAdapter -VM $vm -InstancePath $gpu.Path -Passthru -ErrorAction Stop
+                $original.adapterId = [string]$added.Id
+                $attached = @(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction Stop)
+                if (!$original.adapterId -or $attached.Count -ne 1 -or [string]$attached[0].Id -ne $original.adapterId) { throw 'GPU_MARKER_MISMATCH' }
+                Save-TaskGpuMarker $vm $original
+                Start-VM -VM $vm -ErrorAction Stop
+            } catch {
+                $failure = $_
+                if ((Get-VM -Id $vm.Id).State -eq 'Off') {
+                    if ($added) { Remove-VMGpuPartitionAdapter -VMGpuPartitionAdapter $added -ErrorAction Stop }
+                    Restore-TaskGpuSettings $vm $original
+                    Start-VM -VM $vm -ErrorAction SilentlyContinue
+                }
+                throw $failure
+            }
+        } else {
+            if (!$record) { throw 'GPU_NOT_MANAGED' }
+            $restart = $vm.State -eq 'Running'
+            $vm = Stop-TaskGpuVmGracefully $vm
+            if ($adapters.Count) { Remove-VMGpuPartitionAdapter -VMGpuPartitionAdapter $adapters[0] -ErrorAction Stop }
+            Restore-TaskGpuSettings $vm $record
+            if ($restart) { Start-VM -VM $vm -ErrorAction Stop }
+        }
+        Get-TaskGpuStatus (Get-VM -Id $vm.Id)
+    } finally {
+        if ($held) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
 function Read-GuestBootstrap($Session, $VmId, $WorkspaceId, [bool]$NamedSession) {
     Invoke-Command -Session $Session -ScriptBlock {
         param($vmId, $workspaceId, $namedSession)
@@ -370,9 +715,20 @@ function Copy-VerifiedGuestResource($Session, $Data, $Source, [string]$UserName,
     $alreadyPresent = Invoke-Command -Session $Session -ScriptBlock {
         param($path, $user, $hash, $size)
         $root = [IO.Path]::GetFullPath("C:\Users\$user\AppData\Local\ClaudeEnvironmentSetup")
-        if (![IO.Path]::IsPathFullyQualified($path) -or [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($path)) -ne $root) { throw 'VM_SCOPE' }
-        if (!(Test-Path -LiteralPath $root -PathType Container)) { throw 'GUEST_COPY_DIRECTORY' }
-        for ($part = $root; $part; $part = [IO.Path]::GetDirectoryName($part)) {
+        if (![IO.Path]::IsPathFullyQualified($path)) { throw 'VM_SCOPE' }
+        $canonicalPath = [IO.Path]::GetFullPath($path)
+        $parent = [IO.Path]::GetDirectoryName($canonicalPath)
+        if ($parent -ne $root) {
+            $shareRoot = Join-Path $root 'shared-drive'
+            $approvedFiles = @('ClaudomeGuestDrive.exe', 'winfsp-2.1.25156.msi')
+            $leaf = [IO.Path]::GetFileName($canonicalPath)
+            $approvedShareFile = $parent -eq $shareRoot -and $leaf -in $approvedFiles
+            $approvedClipboardLauncher = $parent -eq (Join-Path $root 'clipboard-sync') -and
+                $leaf -eq ('ClaudomeClipboardLauncher-' + $hash.Substring(0,16) + '.exe')
+            if ($path -ne $canonicalPath -or !($approvedShareFile -or $approvedClipboardLauncher)) { throw 'VM_SCOPE' }
+        }
+        if (!(Test-Path -LiteralPath $parent -PathType Container)) { throw 'GUEST_COPY_DIRECTORY' }
+        for ($part = $parent; $part; $part = [IO.Path]::GetDirectoryName($part)) {
             if ((Get-Item -LiteralPath $part -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'VM_SCOPE' }
         }
         if (Test-Path -LiteralPath $path) {
@@ -675,7 +1031,7 @@ function Save-HyperVErrorContext($ErrorRecord) {
 }
 function Format-HyperVErrorResponse($Request, $ErrorRecord) {
     $code = $ErrorRecord.Exception.Message
-    if ($code -notmatch '^(GUEST_BRIDGE_(2[0-9]|3[01])|GUEST_COPY_(INVALID|DIRECTORY|DISK_FULL|HASH|SOURCE)|HYPERV_(MODULE_UNAVAILABLE|VMMS_MISSING|VMMS_DISABLED|VMMS_STOPPED|FEATURE_NOT_FOUND|FEATURE_QUERY_FAILED))$' -and $code -notin @('HYPERV_RESTART','HYPERV_EDITION','HYPERV_SWITCH','HYPERV_NOT_READY','VM_SCOPE','VM_COLLISION','DISK_SCOPE','HYPERV_DISK_RECOVERY','HYPERV_DISK_MOUNTED','WINDOWS_MEDIA_UNSUPPORTED','WINDOWS_IMAGE_APPLY_FAILED','WINDOWS_BOOT_FILES_FAILED','GUEST_COMMAND_FAILED','GUEST_SHUTDOWN_PENDING','BOUNDARY_NICS','BOUNDARY_SERVICE','BOUNDARY_METADATA','HYPERV_CONSOLE_CONSENT','HYPERV_CONSOLE_SHUTDOWN','HYPERV_CONSOLE_POLICY','GUEST_LOGIN_REQUIRED','VM_SECURITY','VM_KEY_PROTECTOR_READ_FAILED','VM_KEY_PROTECTOR_SETUP_FAILED','VM_TPM_ENABLE_FAILED','UNSUPPORTED_OPERATION')) { $code = 'HYPERV_STEP_FAILED' }
+    if ($code -notmatch '^(GUEST_BRIDGE_(2[0-9]|3[01])|GUEST_COPY_(INVALID|DIRECTORY|DISK_FULL|HASH|SOURCE)|GPU_(REPAIR_NOT_REQUIRED|REPAIR_FLAGS|CHANGE_IN_PROGRESS|MARKER_MISMATCH|VM_STATE|VM_SCOPE|VM_SHUTDOWN|UNSUPPORTED|NOT_MANAGED|GUEST_DRIVER_CONFLICT|GUEST_DISK_FULL|DRIVER_VERIFY_FAILED|DRIVER_PATH)|HYPERV_(MODULE_UNAVAILABLE|VMMS_MISSING|VMMS_DISABLED|VMMS_STOPPED|FEATURE_NOT_FOUND|FEATURE_QUERY_FAILED))$' -and $code -notin @('HYPERV_RESTART','HYPERV_EDITION','HYPERV_SWITCH','HYPERV_NOT_READY','VM_SCOPE','VM_COLLISION','DISK_SCOPE','HYPERV_DISK_RECOVERY','HYPERV_DISK_MOUNTED','WINDOWS_MEDIA_UNSUPPORTED','WINDOWS_IMAGE_APPLY_FAILED','WINDOWS_BOOT_FILES_FAILED','GUEST_COMMAND_FAILED','GUEST_SHUTDOWN_PENDING','BOUNDARY_NICS','BOUNDARY_SERVICE','BOUNDARY_METADATA','HYPERV_CONSOLE_CONSENT','HYPERV_CONSOLE_SHUTDOWN','HYPERV_CONSOLE_POLICY','GUEST_LOGIN_REQUIRED','VM_SECURITY','VM_KEY_PROTECTOR_READ_FAILED','VM_KEY_PROTECTOR_SETUP_FAILED','VM_TPM_ENABLE_FAILED','UNSUPPORTED_OPERATION')) { $code = 'HYPERV_STEP_FAILED' }
     $resp = @{ ok = $false; value = ''; code = $code }
     $cause = $ErrorRecord.Exception.GetBaseException()
     $resp.errorOperation = [string]$Request.operation
@@ -1012,7 +1368,7 @@ try {
             } else {
                 if(-not $o){throw 'VM_SCOPE'}
                 if($verificationOnly -and $request.operation -ne 'boundary-verify'){throw 'UNSUPPORTED_OPERATION'}
-                if($displayOnly -and $request.operation -notin @('sync-display','set-display-limit')){throw 'UNSUPPORTED_OPERATION'}
+                if($displayOnly -and $request.operation -notin @('sync-display','set-display-limit','gpu-login-display')){throw 'UNSUPPORTED_OPERATION'}
                 if($spawnerOnly -and $request.operation -ne 'launch-verifier'){throw 'UNSUPPORTED_OPERATION'}
                 if($request.operation -eq 'prepare') {
                     $script:hypervSubstage='edition-check'
@@ -1121,6 +1477,22 @@ try {
                                 else{New-Item -Path $clipPath -Force | Out-Null;New-ItemProperty -LiteralPath $clipPath -Name ElementName -Value $clipExpected -PropertyType String | Out-Null}
                             }
                             Verify-BusService $d $vm;$value='verified'
+                        }
+                        'gpu-status' { $value = Get-TaskGpuStatus (Target-VM $d) $d }
+                        'gpu-login-display' { $value = Repair-TaskGpuLoginDisplay $d }
+                        'gpu-enable' { $value = Set-TaskGpuPartition $d $true }
+                        'gpu-disable' { $value = Set-TaskGpuPartition $d $false }
+                        'gpu-repair' { $value = Set-TaskGpuPartition $d $false -Repair }
+                        'shared-drive-register' {
+                            $vm=Target-VM $d
+                            $bytes=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('ClaudomeSharedDriveV1:'+([guid]$vm.Id).ToString('D')))
+                            $service=([guid]::new([byte[]]$bytes[0..15])).ToString('D')
+                            if([string]$d.serviceId -ne $service){throw 'VM_SCOPE'}
+                            $path='HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices\'+$service
+                            $label='ClaudomeSharedDrive '+([guid]$vm.Id).ToString('D')
+                            if(Test-Path -LiteralPath $path){if((Get-ItemPropertyValue -LiteralPath $path -Name ElementName) -ne $label){throw 'VM_SCOPE'}}
+                            else{New-Item -Path $path -Force|Out-Null;New-ItemProperty -LiteralPath $path -Name ElementName -Value $label -PropertyType String|Out-Null}
+                            $value='registered'
                         }
                         'boundary-verify' {$vm=Target-VM $d;Verify-BusService $d $vm;$value='verified'}
                         'boundary-offline' {$vm=Target-VM $d;Guard-Console $vm;Disable-HostMetadata $vm;Assert-NoNetworkAdapter $vm;Verify-Console $vm;$value='verified'}

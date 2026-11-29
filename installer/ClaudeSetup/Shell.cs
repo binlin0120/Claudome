@@ -145,21 +145,6 @@ public sealed partial class SetupWindow
         moreUpdateBtn.BorderThickness = new Thickness(0);
         moreUpdateBtn.FontSize = 12;
 
-        Button? moreMigrateBtn = null;
-        if (ProductProfile.IsHyperVStandalone)
-        {
-            moreMigrateBtn = Action("↑ 从旧版升级到专线版", (_, _) =>
-            {
-                if (topMorePopup is not null) topMorePopup.IsOpen = false;
-                OpenLegacyMigrationDialog();
-            });
-            moreMigrateBtn.HorizontalContentAlignment = HorizontalAlignment.Left;
-            moreMigrateBtn.Padding = new Thickness(12, 7, 12, 7);
-            moreMigrateBtn.Margin = new Thickness(0, 1, 0, 1);
-            moreMigrateBtn.BorderThickness = new Thickness(0);
-            moreMigrateBtn.FontSize = 12;
-        }
-
         var moreLicenseBtn = Action("ⓘ 组件来源与许可", (_, _) =>
         {
             if (topMorePopup is not null) topMorePopup.IsOpen = false;
@@ -192,8 +177,7 @@ public sealed partial class SetupWindow
         moreMenuStack.Children.Add(MenuDivider());
         moreMenuStack.Children.Add(MenuGroupHeading("帮助与关于"));
         moreMenuStack.Children.Add(moreUpdateBtn);
-        if (moreMigrateBtn is not null) moreMenuStack.Children.Add(moreMigrateBtn);
-        moreMenuStack.Children.Add(moreLicenseBtn);
+        if (!ProductProfile.IsHyperVStandalone) moreMenuStack.Children.Add(moreLicenseBtn);
         moreMenuStack.Children.Add(moreGroupBtn);
 
         topMoreButton = Action("⚙ 设置 ▾", (_, _) => { if (topMorePopup is not null) topMorePopup.IsOpen = !topMorePopup.IsOpen; });
@@ -521,7 +505,13 @@ public sealed partial class SetupWindow
     }
 
     private static string PreferencesPath => Path.Combine(ProductProfile.AppDataDirectory, "preferences.json");
-    private void RememberTask() => JsonFile.Write(PreferencesPath, new LastTask(state.Options.StatePath));
+    private void RememberTask()
+    {
+#if CLAUDOME_SHARED_DRIVE_FIXTURE
+        if(isolatedSharedDriveRuntime is not null)return;
+#endif
+        JsonFile.Write(PreferencesPath,new LastTask(state.Options.StatePath));
+    }
     private void RestoreLastTask()
     {
         try
@@ -552,7 +542,8 @@ public sealed partial class SetupWindow
     }
     public void Navigate(int value)
     {
-        if (busy && value!=7) return;
+        if ((busy || SharingOperationActive) && value != 7) return;
+        if (value != 7) CloseDesktopToolWindows();
         if (value != 7 && desktopFullscreen) SetDesktopFullscreen(false);
         CloseInlineModal();
         MarkSection(value);
@@ -890,13 +881,16 @@ public sealed partial class SetupWindow
         Set(Canvas, bg);
         Set(Accent, accent);
         Set(Surface, Appearance.WithAlpha(surfaceBase, op));
-        Set(ModalSurface, Appearance.WithAlpha(surfaceBase, Math.Max(0.95, op)));
+        Set(ModalSurface, surfaceBase);
         var lightVeilAlpha = (byte)Math.Clamp((int)Math.Round(30 + (1.0 - op) * 68), 30, 96);
         Set(BackdropVeil, dark ? Color.FromArgb(196, bg.R, bg.G, bg.B) : Color.FromArgb(lightVeilAlpha, 250, 243, 232));
         var inkTarget = dark ? Appearance.Color("#FBF1E6") : Appearance.Color("#251912");
-        var ink = Appearance.Contrast(inkTarget, bg) >= 4.5 ? inkTarget : Appearance.Legible(bg);
+        bool Readable(Color color) => Appearance.Contrast(color, bg) >= 4.5 && Appearance.Contrast(color, surfaceBase) >= 4.5;
+        var ink = Readable(inkTarget) ? inkTarget : Appearance.Legible(bg);
         Set(Ink, ink);
-        var muted = Appearance.Mix(ink, bg, .38); for (var amount = .36; Appearance.Contrast(muted, bg) < 4.5 && amount >= 0; amount -= .04) muted = Appearance.Mix(ink, bg, amount);
+        var muted = Appearance.Mix(ink, bg, .38);
+        for (var amount = .36; !Readable(muted) && amount >= 0; amount -= .04)
+            muted = Appearance.Mix(ink, bg, amount);
         Set(Muted, muted);
         var warmLine = dark
             ? Appearance.Mix(Appearance.Color("#5E4332"), accent, .28)
@@ -978,7 +972,7 @@ public sealed partial class SetupWindow
     {
         if (inlineModalSlot is null || inlineModalOverlay is null)
         {
-            BuildAppearanceDialog(value => value.Save()).ShowDialog();
+            ShowDecisionDialog(BuildAppearanceDialog(value => value.Save()));
             return;
         }
         inlineModalSlot.Children.Clear();
@@ -1164,8 +1158,19 @@ public sealed partial class SetupWindow
     public void PreviewTheme(bool dark, double opacity = Appearance.DefaultOpacity) => ApplyAppearance((dark ? Appearance.Presets[3] : Appearance.Default) with { Opacity = opacity });
     private void ShowLicenses()
     {
-        var dialog = new Window { Title = "组件来源与许可", Owner = this, Width = 760, Height = 620, WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = ModalSurface, Foreground = Ink };
-        dialog.Content = new TextBox { IsReadOnly = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(18), Text = "项目原创代码：MIT\n开发者：李诗恩 · 林琛\n\n" + string.Join("\n\n", Catalog.Resources.Select(r => r.Name + "\n" + r.License)) + "\n\n" + Catalog.EmbeddedText("Gateway-THIRD-PARTY-NOTICES.txt") };
-        dialog.ShowDialog();
+        if (ActivateToolWindow(ToolWindowKind.Licenses)) return;
+        var dialog = new Window { Title = "组件来源与许可", Width = 760, Height = 620, Background = ModalSurface, Foreground = Ink };
+        var notices = new TextBox { IsReadOnly = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(18), Text = "项目原创代码：MIT\n开发者：李诗恩 · 林琛\n\n" + string.Join("\n\n", Catalog.Resources.Select(r => r.Name + "\n" + r.License)) + "\n\n" + Catalog.EmbeddedText("Gateway-THIRD-PARTY-NOTICES.txt") };
+        var layout = new DockPanel();
+        if (ProductProfile.IsHyperVStandalone)
+        {
+            var winFspLink = Action("WinFsp 开源许可与项目", (_, _) => OpenUrl("https://github.com/winfsp/winfsp"));
+            winFspLink.Margin = new Thickness(18, 0, 18, 12);
+            DockPanel.SetDock(winFspLink, Dock.Bottom);
+            layout.Children.Add(winFspLink);
+        }
+        layout.Children.Add(notices);
+        dialog.Content = layout;
+        ShowToolWindow(ToolWindowKind.Licenses, dialog);
     }
 }

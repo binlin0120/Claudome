@@ -390,7 +390,7 @@ public sealed partial class SetupWindow
         var savedRoutes = pendingBackupRoutes ?? appliedSecrets?.BackupRoutes ?? [];
         Populate(items.Where(item => savedRoutes.Any(r => r.NodeJson == item.Json)));
         var dialog = new Window { Owner = this, Title = "多选线路", Width = 730, SizeToContent = SizeToContent.Height,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner };
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = ModalSurface, Foreground = Ink, FontFamily = FontFamily };
         var panel = new StackPanel { Margin = new Thickness(16) };
         var hint = Text("按住 Ctrl 多选，最多 8 条。测速通过主机上的临时代理，当前虚拟机连接会保留。", 12);
         panel.Children.Add(hint);
@@ -454,7 +454,7 @@ public sealed partial class SetupWindow
             catch (Exception ex) { hint.Text = Redaction.SafeError(ex); }
         }), Action("返回", (_, _) => dialog.Close())));
         dialog.Content = panel;
-        if (dialog.ShowDialog() == true && updated)
+        if (ShowDecisionDialog(dialog) == true && updated)
             Notice("备用线路列表已更新。实际切换前会重新核验出口。");
     }
 
@@ -488,7 +488,7 @@ public sealed partial class SetupWindow
             choices.Items.Add(new ListBoxItem { Content = $"{entry.Name} · {entry.Type} · {entry.Server}:{entry.Port}", Tag = route });
         }
         var dialog = new Window { Owner = this, Title = "切换备用线路", Width = 600, SizeToContent = SizeToContent.Height,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner };
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = ModalSurface, Foreground = Ink, FontFamily = FontFamily };
         var panel = new StackPanel { Margin = new Thickness(16) };
         panel.Children.Add(Text("请选择备用线路。应用前会检查当前任务的出口要求，切换期间连接可能短暂中断。", 12));
         panel.Children.Add(choices);
@@ -505,7 +505,7 @@ public sealed partial class SetupWindow
                 catch (Exception error) { Notice(Redaction.SafeError(error)); }
             })));
         dialog.Content = panel;
-        if (dialog.ShowDialog() != true || choices.SelectedItem is not ListBoxItem { Tag: SavedRoute routeToApply }) return;
+        if (ShowDecisionDialog(dialog) != true || choices.SelectedItem is not ListBoxItem { Tag: SavedRoute routeToApply }) return;
         await Perform(async (_, token) =>
         {
             var options = Clone(state.Options);

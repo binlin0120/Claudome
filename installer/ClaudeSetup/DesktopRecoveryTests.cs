@@ -34,6 +34,33 @@ public static class DesktopRecoveryTests
                 Assert(attempts.Count == 0, "other validation errors must not reconnect or be ignored");
             }
         });
+        await check("hyperv-login-resumes-original-action-without-stopping-for-credentials", async () =>
+        {
+            var attempts = 0;
+            var notices = 0;
+            var result = await Deployment.WaitForHyperVLoginAsync(
+                () => ++attempts <= 2 ? throw new HandoffException(new("等待登录", [], "guest-login")) : Task.FromResult("verified"),
+                () => { notices++; return Task.CompletedTask; }, TimeSpan.FromSeconds(5), CancellationToken.None, TimeSpan.Zero);
+            Assert(result == "verified" && attempts == 3 && notices == 1, "login wait did not resume or repeated its connection recovery");
+            var deadlineReached = false;
+            try
+            {
+                await Deployment.WaitForHyperVLoginAsync(
+                    () => throw new HandoffException(new("等待登录", [], "guest-login")),
+                    () => throw new Exception("expired wait must not retry"), TimeSpan.Zero, CancellationToken.None);
+            }
+            catch (HandoffException error) when (error.Action.Id == "guest-login") { deadlineReached = true; }
+            Assert(deadlineReached, "login wait masked an expired handoff");
+            var unrelatedError = false;
+            try
+            {
+                await Deployment.WaitForHyperVLoginAsync(
+                    () => throw new HandoffException(new("其他操作", [], "unrelated")),
+                    () => throw new Exception("unrelated handoff must not retry"), TimeSpan.FromSeconds(5), CancellationToken.None);
+            }
+            catch (HandoffException error) when (error.Action.Id == "unrelated") { unrelatedError = true; }
+            Assert(unrelatedError, "login wait masked unrelated validation requirements");
+        });
         await check("console-identity-supports-vbox-versions-and-exact-executable",()=>Sync(()=>{
             foreach(var command in new[]{"VirtualBoxVM.exe --startvm "+id+" --separate","VirtualBoxVM.exe --startvm={"+id+"}","VirtualBoxVM.exe --comment Fixture --startvm \""+id+"\""})
                 Assert(ConsoleWindowLocator.MatchesIdentity(new(1,@"C:\Oracle\VirtualBoxVM.exe",command),id,@"C:\Oracle\VirtualBoxVM.exe"),"valid VBox command rejected");

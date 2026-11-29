@@ -1,5 +1,6 @@
 #requires -Version 7.0
-param([Parameter(Mandatory)][string]$OutputDirectory)
+param([Parameter(Mandatory)][string]$OutputDirectory,
+      [string]$ProjectAssetsPath=(Join-Path $PSScriptRoot '..\ClaudeSetup\obj\project.assets.json'))
 $ErrorActionPreference='Stop'
 $rows=[Collections.Generic.List[object]]::new()
 function Check($Name,[scriptblock]$Test){try{& $Test;$rows.Add(@{name=$Name;passed=$true})}catch{$rows.Add(@{name=$Name;passed=$false;error=$_.Exception.Message})}}
@@ -278,7 +279,7 @@ foreach($name in @(
         }
     }
 }
-$assets=Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\ClaudeSetup\obj\project.assets.json') -Raw | ConvertFrom-Json -AsHashtable
+$assets=Get-Content -LiteralPath $ProjectAssetsPath -Raw | ConvertFrom-Json -AsHashtable
 $yamlPath=$assets.packageFolders.Keys | ForEach-Object {Join-Path $_ 'yamldotnet\18.1.0\lib\netstandard2.0\YamlDotNet.dll'} |
     Where-Object {Test-Path -LiteralPath $_ -PathType Leaf} | Select-Object -First 1
 if(-not $yamlPath){throw 'Restore the project before testing the production YAML parser.'}

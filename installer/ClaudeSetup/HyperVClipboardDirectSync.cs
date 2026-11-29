@@ -269,10 +269,18 @@ internal sealed class HyperVClipboardDirectSync : IAsyncDisposable
         }), ".json");
 
         await ((IVmBackend)backend).EnsureGuestDirectory(state, secrets, guestDir, token);
+        var launcherBytes = Catalog.EmbeddedBytes("ClaudomeClipboardLauncher.exe");
+        var launcherHash = Convert.ToHexString(SHA256.HashData(launcherBytes));
+        var launcherName = $"ClaudomeClipboardLauncher-{launcherHash[..16]}.exe";
+        var guestLauncher = guestDir + @"\" + launcherName;
+        using var localLauncher = new PrivateFile(state.Options.Private, "", ".exe");
+        File.WriteAllBytes(localLauncher.FileName, launcherBytes);
+        await backend.CopyVerifiedResource(state, secrets, localLauncher.FileName, guestLauncher,
+            new Resource("clipboard-launcher", "Claudome Clipboard Launcher", launcherName, "", launcherHash, launcherBytes.LongLength, "MIT"), token);
         await backend.CopyTo(state, secrets, scriptFile.FileName, guestScript, token);
         await backend.CopyTo(state, secrets, bootFile.FileName, guestBootstrap, token);
         await backend.GuestRun(state, secrets, guestPwsh,
-            ["-NoLogo", "-NoProfile", "-File", guestScript, "-UserName", state.Options.UserName, "-LocalAppData", localAppData, "-SessionId", sessionId],
+            ["-NoLogo", "-NoProfile", "-File", guestScript, "-UserName", state.Options.UserName, "-LocalAppData", localAppData, "-SessionId", sessionId, "-LauncherName", launcherName],
             token, 20);
     }
 

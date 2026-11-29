@@ -22,6 +22,10 @@ public static class Program
         if (args.Length == 2 && args[0] == "--gateway-firewall") return GatewayFirewall.Elevated(args[1]);
         if (args.Length == 2 && args[0] == "--scan-machines") { try { JsonFile.Write(args[1], VmInventory.Scan(CancellationToken.None).GetAwaiter().GetResult()); return 0; } catch { return 1; } }
         if (args.Length == 2 && args[0] == "--diagnostics") { try { using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2)); JsonFile.Write(args[1], Diagnostics.Collect(timeout.Token).GetAwaiter().GetResult()); return 0; } catch { return 1; } }
+#if CLAUDOME_SHARED_DRIVE_FIXTURE
+        if(args.Length==2 && args[0]=="--shared-drive-product-ui-test") return SetupWindow.RunSharedDriveProductUiFixture(args[1]);
+        if(args.Length==2 && args[0]=="--shared-drive-test-host") return SharedDriveLiveFixture.Run(args[1]).GetAwaiter().GetResult();
+#endif
         if (args.Length > 0 && args[0] == "--self-test") return SelfTests.Run(args.Length > 1 ? args[1] : Path.Combine(Path.GetTempPath(), "ClaudeSetup-tests")).GetAwaiter().GetResult();
         if (args.Length > 0 && args[0] == "--uninstall-app")
         {
@@ -203,7 +207,8 @@ public sealed partial class SetupWindow : Window
         if (restoreTask) Loaded += async (_, _) =>
         {
             SurfacePendingUpdateArtifacts();
-            await CheckForUpdatesAsync(interactive: false);
+            if(ProductProfile.IsHyperVStandalone)try{SharedDriveRuntime.Restore();}catch(Exception ex){banner.Text="共享磁盘恢复未完成："+Redaction.SafeError(ex);}
+            if(ProductProfile.OnlineUpdatesEnabled) await UpdateChecks().StartAsync();
         };
     }
     private static SolidColorBrush Brush(string color)
@@ -1412,6 +1417,7 @@ public sealed partial class SetupWindow : Window
     }
     private string ApplyLoadedTask(SessionState loaded, bool loadSecrets, bool interactive = true)
     {
+        CloseDesktopToolWindows();
         // A task without saved secrets must never inherit the previous task's inputs.
         ClearChainInputs();
         showPassword.IsChecked = false;
@@ -1568,48 +1574,68 @@ public sealed partial class SetupWindow : Window
         if (applyUpdateButton is not null) applyUpdateButton.IsEnabled = enabled;
         if (localZipUpdateButton is not null) localZipUpdateButton.IsEnabled = enabled;
     }
+    private UpdateCheckCoordinator? updateChecks;
+    private System.Windows.Controls.Button? desktopUpdateNotice;
+    private UpdateCheckCoordinator UpdateChecks()
+    {
+        if(updateChecks is not null) return updateChecks;
+        updateChecks=new(token=>SelfUpdater.CheckForUpdateAsync(SelfUpdater.CurrentVersion(),token:token));
+        updateChecks.Changed+=snapshot=>Dispatcher.BeginInvoke(new Action(()=>RenderUpdateCheck(snapshot)));
+        return updateChecks;
+    }
+    private void RenderUpdateCheck(UpdateCheckSnapshot snapshot)
+    {
+        checkingUpdates=snapshot.Phase==UpdateCheckPhase.Checking;
+        SetUpdateButtonsEnabled(!checkingUpdates);
+        if(snapshot.Phase==UpdateCheckPhase.Checking) { updateStatusText.Text="正在检查最新版本…"; return; }
+        if(snapshot.Phase==UpdateCheckPhase.Failed) {
+            updateStatusText.Text="检查更新未成功，可手动重试："+snapshot.Error;
+            return; // Preserve a previously confirmed update, including its desktop badge.
+        }
+        if(snapshot.Result is not { } result) return;
+        pendingUpdateCheck=result;
+        if(result.HasUpdate && result.Manifest is {} m) ShowAvailableUpdateNotice(result,m);
+        else {
+            updateStatusText.Text=result.StatusMessage+"（检查时间："+snapshot.CheckedUtc.ToLocalTime().ToString("HH:mm:ss")+"）";
+            if(applyUpdateButton is not null) applyUpdateButton.Visibility=Visibility.Collapsed;
+            if(globalUpdateBanner is not null) globalUpdateBanner.Visibility=Visibility.Collapsed;
+            RefreshDesktopUpdateNotice();
+        }
+    }
+    private System.Windows.Controls.Button BuildDesktopUpdateNotice()
+    {
+        desktopUpdateNotice=Action("检查更新",async (_,_)=> {
+            Navigate(0);
+            await CheckForUpdatesAsync(true);
+        });
+        desktopUpdateNotice.Name="DesktopUpdateNotice";
+        desktopUpdateNotice.Width=104;desktopUpdateNotice.FontSize=11;
+        desktopUpdateNotice.Padding=new Thickness(6,4,6,4);
+        RefreshDesktopUpdateNotice();
+        return desktopUpdateNotice;
+    }
+    private void RefreshDesktopUpdateNotice()
+    {
+        if(desktopUpdateNotice is null) return;
+        bool available=pendingUpdateCheck is { HasUpdate:true, Manifest:not null };
+        desktopUpdateNotice.Content="发现新版 · 查看";
+        desktopUpdateNotice.Visibility=available ? Visibility.Visible : Visibility.Collapsed;
+        desktopUpdateNotice.ToolTip=available ? "发现新版本，点击查看并选择是否更新" : "查看版本与检查更新";
+        desktopUpdateNotice.FontWeight=available ? FontWeights.Bold : FontWeights.Normal;
+    }
     private async Task CheckForUpdatesAsync(bool interactive)
     {
-        if (!ProductProfile.OnlineUpdatesEnabled)
-        {
-            if (interactive)
-                updateStatusText.Text = $"在线更新暂未开放（当前为 {ProductProfile.WindowTitle} v{SelfUpdater.CurrentVersion().ToString(3)}），请前往预发布页手动下载或使用下方“从本地 ZIP 更新”。";
+        if(!ProductProfile.OnlineUpdatesEnabled) {
+            if(interactive) updateStatusText.Text="在线更新暂未开放，请使用本地 ZIP 更新。";
             return;
         }
-        if (checkingUpdates) return;
-        checkingUpdates = true;
-        SetUpdateButtonsEnabled(false);
-        if (interactive) updateStatusText.Text = "正在检查最新版本…";
-        try
-        {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(12));
-            var result = await SelfUpdater.CheckForUpdateAsync(SelfUpdater.CurrentVersion(), token: cts.Token);
-            pendingUpdateCheck = result;
-            if (result.HasUpdate && result.Manifest is { } m)
-            {
-                ShowAvailableUpdateNotice(result, m);
-            }
-            else if (interactive)
-            {
-                updateStatusText.Text = result.StatusMessage;
-                if (applyUpdateButton is not null) applyUpdateButton.Visibility = Visibility.Collapsed;
-                if (globalUpdateBanner is not null) globalUpdateBanner.Visibility = Visibility.Collapsed;
-            }
-        }
-        catch (Exception ex) when (interactive)
-        {
-            updateStatusText.Text = "检查更新未成功（可确认代理或点击下方“从本地 ZIP 更新”）：" + Redaction.SafeError(ex);
-        }
-        catch { /* Keep startup background check silent when offline. */ }
-        finally
-        {
-            checkingUpdates = false;
-            SetUpdateButtonsEnabled(true);
-        }
+        try { RenderUpdateCheck(await UpdateChecks().CheckAsync(interactive)); }
+        catch(OperationCanceledException) { }
     }
     internal void ShowAvailableUpdateNotice(UpdateCheckResult result, ReleaseManifest m)
     {
         pendingUpdateCheck = result;
+        RefreshDesktopUpdateNotice();
         updateStatusText.Text = $"发现新版本 v{m.Version}（{m.ZipName}），已就绪下载校验与本地原地更新。";
         if (applyUpdateButton is not null)
         {
@@ -1863,10 +1889,16 @@ public sealed partial class SetupWindow : Window
             MessageBox.Show(this, text, ProductProfile.WindowTitle, MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
+        ShowDecisionDialog(BuildNoticeDialog(text, isModal: true));
+    }
+
+    private Window BuildNoticeDialog(string text, bool isModal)
+    {
         var dialog = new Window
         {
-            Title = ProductProfile.WindowTitle,
+            Title = isModal ? ProductProfile.WindowTitle : "安全验真结果",
             Owner = this,
+            WindowStyle = isModal ? WindowStyle.SingleBorderWindow : WindowStyle.ToolWindow,
             Width = 560,
             MinWidth = 420,
             MaxWidth = 680,
@@ -1899,15 +1931,31 @@ public sealed partial class SetupWindow : Window
             }
         };
         layout.Children.Add(scroll);
-        var ok = Action("确定", (_, _) => dialog.Close(), true);
+        void Dismiss()
+        {
+            var returnFocus = !isModal && dialog.IsActive;
+            dialog.Close();
+            if (returnFocus && IsVisible && WindowState != WindowState.Minimized) Activate();
+        }
+
+        var ok = Action("确定", (_, _) => Dismiss(), true);
         ok.IsDefault = true;
-        ok.IsCancel = true;
+        ok.IsCancel = isModal;
+        if (!isModal)
+        {
+            dialog.PreviewKeyDown += (_, e) =>
+            {
+                if (e.Key != System.Windows.Input.Key.Escape) return;
+                e.Handled = true;
+                Dismiss();
+            };
+        }
         ok.HorizontalAlignment = HorizontalAlignment.Right;
         ok.Margin = new Thickness(0, 12, 0, 0);
         Grid.SetRow(ok, 1);
         layout.Children.Add(ok);
         dialog.Content = layout;
-        dialog.ShowDialog();
+        return dialog;
     }
     private static void OpenUrl(string url) => Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
     private sealed record ChoiceItem(string Id, string Label);

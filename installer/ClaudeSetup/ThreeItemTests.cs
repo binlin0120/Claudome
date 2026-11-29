@@ -1,0 +1,158 @@
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using Claudome.Transport;
+namespace ClaudeSetup;
+
+internal static class ThreeItemTests
+{
+    private static void Assert(bool condition,string message){if(!condition)throw new Exception(message);}
+    public static async Task Run(Func<string,Func<Task>,Task> check,string root)
+    {
+        var result=new UpdateCheckResult(false,null,"","当前已是最新版本");
+        await check("update-check-manual-and-background-share-one-request",async()=>
+        {
+            int calls=0;var pending=new TaskCompletionSource<UpdateCheckResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var coordinator=new UpdateCheckCoordinator(_=>{calls++;return pending.Task;});
+            var first=coordinator.CheckAsync(false);var second=coordinator.CheckAsync(true);
+            Assert(ReferenceEquals(first,second)&&calls==1,"duplicate update request");
+            pending.SetResult(result);Assert((await second).Phase==UpdateCheckPhase.Current,"current state lost");
+        });
+        await check("update-check-transient-startup-failure-retries-once",async()=>
+        {
+            int calls=0,delays=0;using var coordinator=new UpdateCheckCoordinator(_=>
+                ++calls==1?Task.FromException<UpdateCheckResult>(new HttpRequestException("offline")):Task.FromResult(result),
+                (_,_)=>{delays++;return Task.CompletedTask;});
+            await coordinator.StartAsync();await coordinator.StartAsync();
+            Assert(calls==2&&delays==1&&coordinator.Snapshot.Phase==UpdateCheckPhase.Current,"retry scheduling incorrect");
+        });
+        await check("update-check-manual-success-cancels-queued-retry",async()=>
+        {
+            var delayed=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);int calls=0;
+            using var coordinator=new UpdateCheckCoordinator(_=>++calls==1?Task.FromException<UpdateCheckResult>(new HttpRequestException("offline")):Task.FromResult(result),(_,_)=>delayed.Task);
+            var startup=coordinator.StartAsync();await coordinator.CheckAsync(true);delayed.SetResult();await startup;
+            Assert(calls==2,"queued retry survived manual success");
+        });
+        await check("update-check-permanent-errors-do-not-loop",async()=>
+        {
+            foreach(var error in new Exception[]{new SetupException("bad manifest"),new HttpRequestException("missing",null,HttpStatusCode.NotFound)})
+            {
+                int calls=0;using var coordinator=new UpdateCheckCoordinator(_=>{calls++;return Task.FromException<UpdateCheckResult>(error);},(_,_)=>throw new Exception("unexpected delay"));
+                await coordinator.StartAsync();Assert(calls==1&&coordinator.Snapshot.Phase==UpdateCheckPhase.Failed,"permanent error retried or hidden");
+            }
+        });
+        await check("update-check-two-network-failures-stop-and-retain-update",async()=>
+        {
+            int calls=0;var manifest=new ReleaseManifest("9.0.0","hyperv-v9.0.0","Claudome-9.0.0.zip",new string('a',64),new string('b',64),"","","hyperv");
+            using var coordinator=new UpdateCheckCoordinator(_=>++calls==1?Task.FromResult(new UpdateCheckResult(true,manifest,"","new")):Task.FromException<UpdateCheckResult>(new HttpRequestException("offline")));
+            await coordinator.CheckAsync(true);var failed=await coordinator.CheckAsync(true);
+            Assert(failed.Phase==UpdateCheckPhase.Failed&&failed.Result?.HasUpdate==true,"network error cleared known update");
+            calls=0;using var twice=new UpdateCheckCoordinator(_=>{calls++;return Task.FromException<UpdateCheckResult>(new HttpRequestException("offline"));},(_,_)=>Task.CompletedTask);
+            await twice.StartAsync();Assert(calls==2,"network failures looped");
+        });
+        await check("update-check-exit-cancels-delayed-retry",async()=>
+        {
+            int calls=0;var coordinator=new UpdateCheckCoordinator(_=>{calls++;return Task.FromException<UpdateCheckResult>(new HttpRequestException("offline"));});
+            var task=coordinator.StartAsync();coordinator.Dispose();await task;Assert(calls==1,"retry ran after exit");
+        });
+        await check("shared-drive-real-files-and-boundary",()=>
+        {
+            var dir=Path.Combine(root,"shared-drive-files");Directory.CreateDirectory(dir);
+            using var files=new SharedDriveFiles(dir);
+            foreach(var path in new[]{"..\\outside","\\..\\outside","C:\\secret","\\\\host\\share","a:stream","NUL.txt","folder\\..\\outside"})
+                Assert(files.Execute(new("open",Path:path,Access:0x120089)).Error!=0,"unsafe path accepted: "+path);
+            var create=files.Execute(new("create",Path:"\\中文 file.txt",Access:0x1f01ff));Assert(create.Error==0,"create failed "+create.Error);
+            byte[] content=System.Text.Encoding.UTF8.GetBytes("host and guest share one file");
+            Assert(files.Execute(new("write",create.Handle,Data:content)).Error==0,"write failed");
+            Assert(files.Execute(new("flush",create.Handle)).Error==0,"flush failed");
+            var rename=files.Execute(new("rename",create.Handle,Destination:"\\renamed.txt"));Assert(rename.Error==0,"rename failed: "+rename.Error);
+            Assert(files.Execute(new("read",create.Handle,Count:content.Length)).Data!.SequenceEqual(content),"read differs");
+            Assert(files.Execute(new("close",create.Handle)).Error==0,"close failed");
+            Assert(File.ReadAllBytes(Path.Combine(dir,"renamed.txt")).SequenceEqual(content),"host content differs");
+            Assert(files.Execute(new("read",create.Handle,Count:1)).Error==6,"stale handle survived close");
+            var outside=Path.Combine(root,"outside-share");Directory.CreateDirectory(outside);
+            var external=Path.Combine(outside,"sentinel.txt");File.WriteAllText(external,"sentinel");
+            var junction=Path.Combine(dir,"linked-folder");
+            var psi=new System.Diagnostics.ProcessStartInfo("pwsh"){UseShellExecute=false,CreateNoWindow=true};
+            foreach(var arg in new[]{"-NoLogo","-NoProfile","-NonInteractive","-Command",
+                "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:TEST_JUNCTION -Target $env:TEST_OUTSIDE | Out-Null"})psi.ArgumentList.Add(arg);
+            psi.Environment["TEST_JUNCTION"]=junction;psi.Environment["TEST_OUTSIDE"]=outside;
+            using(var link=System.Diagnostics.Process.Start(psi)!)
+                Assert(link.WaitForExit(15000)&&link.ExitCode==0,"could not create local junction fixture");
+            Assert((File.GetAttributes(junction)&FileAttributes.ReparsePoint)!=0,"test junction not created");
+            Assert(files.Execute(new("open",Path:"\\linked-folder\\sentinel.txt",Access:0x120089)).Error!=0,"junction followed");
+            Assert(File.ReadAllText(external)=="sentinel","external file changed");
+            return Task.CompletedTask;
+        });
+        await check("shared-drive-creates-an-empty-child-without-adopting-existing-directories",()=>
+        {
+            var workspace=Path.Combine(root,"share-task-A");Directory.CreateDirectory(workspace);
+            var privateDir=Path.Combine(workspace,"private");Directory.CreateDirectory(privateDir);
+            File.WriteAllText(Path.Combine(privateDir,"secret.txt"),"private");
+            var occupied=Path.Combine(workspace,SharedDriveFiles.FolderName);Directory.CreateDirectory(occupied);
+            File.WriteAllText(Path.Combine(occupied,"customer.txt"),"do not share");
+            var home=Path.Combine(root,"share-task-broker");
+            using var runtime=new SharedDriveRuntime(home);
+            Assert(runtime.Files is null&&!runtime.Enabled&&!Directory.Exists(Path.Combine(home,"Files")),"share was created before activation");
+            runtime.EnsureFolder(workspace);
+            var share=Path.Combine(workspace,SharedDriveFiles.FolderName+" (2)");
+            Assert(runtime.Files==share&&!Directory.EnumerateFileSystemEntries(share).Any(),"did not create a fresh task child");
+            using var files=runtime.OpenFolder();
+            Assert(files.Execute(new("stat",Path:"\\..\\private\\secret.txt")).Error!=0,"task private directory was exposed");
+            Assert(files.Execute(new("stat",Path:"\\customer.txt")).Error!=0,"existing folder was exposed");
+            Assert(File.ReadAllText(Path.Combine(occupied,"customer.txt"))=="do not share","existing file was changed");
+            return Task.CompletedTask;
+        });
+        await check("shared-drive-reuses-one-task-folder-and-rejects-path-replacement",()=>
+        {
+            var first=Path.Combine(root,"share-original-task");Directory.CreateDirectory(first);
+            var second=Path.Combine(root,"share-other-task");Directory.CreateDirectory(second);
+            var home=Path.Combine(root,"share-restart-broker");
+            var expected=Path.Combine(first,SharedDriveFiles.FolderName);
+            using(var runtime=new SharedDriveRuntime(home))
+            {
+                runtime.EnsureFolder(first);
+                Assert(runtime.Files==expected,"first task was not used");
+                File.WriteAllText(Path.Combine(expected,"persistent.txt"),"same file");
+                using var opened=runtime.OpenFolder();
+                try{Directory.Move(first,first+"-renamed");throw new Exception("active share did not pin its parent");}
+                catch(IOException){}
+            }
+            using(var runtime=new SharedDriveRuntime(home))
+            {
+                runtime.EnsureFolder(second);
+                Assert(runtime.Files==expected&&File.ReadAllText(Path.Combine(expected,"persistent.txt"))=="same file","restart or task switch relocated the share");
+                Assert(!Directory.Exists(Path.Combine(second,SharedDriveFiles.FolderName)),"created a second shared directory");
+            }
+            Directory.Move(expected,expected+"-original");
+            Directory.CreateDirectory(expected);
+            File.WriteAllText(Path.Combine(expected,"not-consented.txt"),"unrelated");
+            using(var runtime=new SharedDriveRuntime(home))
+            {
+                Assert(runtime.FolderIssue() is not null&&!runtime.Enabled,"replacement directory was accepted");
+                try{runtime.EnsureFolder(second);throw new Exception("replacement was silently adopted");}
+                catch(UnauthorizedAccessException){}
+                Assert(File.ReadAllText(Path.Combine(expected,"not-consented.txt"))=="unrelated","replacement file was changed");
+            }
+            return Task.CompletedTask;
+        });
+        await check("shared-drive-does-not-adopt-or-delete-old-prototype-data",()=>
+        {
+            var home=Path.Combine(root,"share-prototype-broker");
+            var old=Path.Combine(home,"Files");Directory.CreateDirectory(old);
+            var sentinel=Path.Combine(old,"prototype.txt");File.WriteAllText(sentinel,"keep");
+            File.WriteAllBytes(Path.Combine(home,"grants.bin"),SecretStore.Protect(System.Text.Encoding.UTF8.GetBytes("{\"Enabled\":true,\"Grants\":[]}")));
+            using var runtime=new SharedDriveRuntime(home);
+            Assert(runtime.Files is null&&!runtime.Enabled&&File.ReadAllText(sentinel)=="keep","prototype data was adopted or deleted");
+            return Task.CompletedTask;
+        });
+        await check("shared-drive-cloud-sync-root-is-rejected",()=>
+        {
+            var original=Environment.GetEnvironmentVariable("OneDrive");
+            var cloud=Path.Combine(root,"fake-cloud");Directory.CreateDirectory(cloud);
+            try{Environment.SetEnvironmentVariable("OneDrive",cloud);try{SharedDriveFiles.ValidateLocalRoot(cloud);throw new Exception("cloud accepted");}catch(UnauthorizedAccessException){}}
+            finally{Environment.SetEnvironmentVariable("OneDrive",original);}
+            return Task.CompletedTask;
+        });
+    }
+}

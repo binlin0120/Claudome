@@ -154,7 +154,7 @@ public sealed class HyperV : IVmBackend
 
     private static bool IsCancellableReadOperation(string operation) => operation is
         "ready" or "running" or "windows-install-state" or "windows-install-diagnose" or
-        "clipboard-status" or "boundary-verify" or "ensure-checkpoint-policy" or "sync-display";
+        "clipboard-status" or "gpu-status" or "boundary-verify" or "ensure-checkpoint-policy" or "sync-display";
 
     private TimeSpan? TimeoutForOperation(string operation) => operation switch
     {
@@ -164,6 +164,9 @@ public sealed class HyperV : IVmBackend
         "sync-display" => TimeSpan.FromSeconds(30),
         "set-display-limit" => TimeSpan.FromSeconds(20),
         "launch-verifier" => LaunchVerifierTimeout,
+        "gpu-enable" => TimeSpan.FromMinutes(15),
+        "gpu-disable" or "gpu-repair" => TimeSpan.FromMinutes(3),
+        "gpu-login-display" => TimeSpan.FromSeconds(80),
         _ when IsCancellableReadOperation(operation) => TimeSpan.FromSeconds(30),
         _ => null
     };
@@ -769,6 +772,8 @@ public sealed class HyperV : IVmBackend
                     throw new HandoffException(new("Hyper-V 来宾初始化检查超时",
                         [operation == "ready" ? "来宾 PowerShell Direct 未在 30 秒内返回状态。" : "来宾会话修复未在 90 秒内返回结果。",
                          "请保留原虚拟机和当前安装进度，确认 Windows 桌面及初始化状态后继续原任务。"], "guest-wait"));
+                if (operation is "gpu-enable" or "gpu-disable" or "gpu-repair")
+                    throw new SetupException("共享 GPU 操作超时。请等待虚拟机状态稳定，再重新检查共享 GPU 状态。");
                 if (operation == "sync-display")
                     throw new SetupException("已确认显示档位，但来宾显示调整未在 30 秒内回报结果。保留当前画面。");
                 if (operation == "set-display-limit")
@@ -833,6 +838,17 @@ public sealed class HyperV : IVmBackend
                     "HYPERV_EDITION" => "当前 Windows 版本不支持 Hyper-V，请升级专业版或选择其他方案。",
                     "HYPERV_SWITCH" => "未找到 Windows 默认虚拟交换机，请确认 Hyper-V 启用并重启后重试；程序没有修改物理网卡。",
                     "VM_COLLISION" => "同名虚拟机或磁盘目录已存在，未覆盖。请载入原任务或另选名称和目录。",
+                    "GPU_CHANGE_IN_PROGRESS" => "已有共享 GPU 操作正在处理。请等待完成后刷新状态。",
+                    "GPU_VM_SCOPE" => "共享 GPU 仅支持没有虚拟网卡的第二代 Hyper-V 虚拟机。",
+                    "GPU_VM_STATE" => "当前虚拟机状态不允许修改共享 GPU。请刷新状态后重试。",
+                    "GPU_UNSUPPORTED" => "没有找到一张可用于此功能的 NVIDIA 显卡。",
+                    "GPU_MARKER_MISMATCH" or "GPU_NOT_MANAGED" => "无法确认此前的 GPU 配置由 Claudome 创建，已停止操作。",
+                    "GPU_VM_SHUTDOWN" => "虚拟机未能正常关机。请在来宾内保存工作，关闭拦截关机的应用后重试。",
+                    "GPU_REPAIR_NOT_REQUIRED" => "当前显卡状态已变化，请刷新状态。",
+                    "GPU_REPAIR_FLAGS" => "无法安全更新虚拟机内的显卡兼容设置。",
+                    "GPU_DRIVER_PERMISSIONS" => "无法修复虚拟机内的显卡驱动权限。请刷新状态后重试。",
+                    "GPU_GUEST_DISK_FULL" => "虚拟机系统盘空间不足，无法复制显卡驱动。",
+                    "GPU_GUEST_DRIVER_CONFLICT" or "GPU_DRIVER_VERIFY_FAILED" or "GPU_DRIVER_PATH" => "显卡驱动文件核对失败。请检查驱动状态后重试。",
                     "VM_SCOPE" => "Hyper-V 虚拟机身份或目录与任务不符，已停止。",
                     "VM_SECURITY" => "Hyper-V 安全启动或虚拟 TPM 回读未通过，未继续安装。",
                     "VM_KEY_PROTECTOR_READ_FAILED" => "无法读取本任务的 Hyper-V 密钥保护器。请查看同一时间的 Hyper-V-VMMS 管理日志。",
@@ -1209,6 +1225,32 @@ public sealed class HyperV : IVmBackend
         var value = await Call(s.Options, "file-exists", new { vmId = s.VmId, password = secrets.VmPassword, file }, token);
         return bool.TryParse(value, out var exists) ? exists : throw new SetupException("未取得来宾文件核对结果。");
     }
+    internal sealed record GpuSharingStatus(bool Supported, string Model, string Mode, bool Running, int? ProblemCode);
+
+    internal Task<GpuSharingStatus> ReadGpuSharingStatus(SessionState target, Secrets? credentials, CancellationToken token) =>
+        RequestGpuSharing(target, "gpu-status", credentials, token);
+
+    internal Task<GpuSharingStatus> ChangeGpuSharing(SessionState target, bool enable, Secrets? credentials) =>
+        RequestGpuSharing(target, enable ? "gpu-enable" : "gpu-disable", credentials, CancellationToken.None);
+
+    internal Task<GpuSharingStatus> RepairGpuSharing(SessionState target, Secrets credentials) =>
+        RequestGpuSharing(target, "gpu-repair", credentials, CancellationToken.None);
+
+    internal Task<string> RepairGpuLoginDisplay(SessionState target, Secrets credentials, CancellationToken token) =>
+        Call(target.Options, "gpu-login-display", Context(target, credentials), token);
+
+    internal static async Task<string> RepairGpuLoginDisplayWithCurrentToken(SessionState target, Secrets credentials, CancellationToken token)
+    {
+        await using var display = new HyperV(displayOnly: true, useCurrentDisplayToken: true);
+        return await display.RepairGpuLoginDisplay(target, credentials, token);
+    }
+
+    private async Task<GpuSharingStatus> RequestGpuSharing(SessionState target, string operation, Secrets? credentials, CancellationToken token) =>
+        JsonSerializer.Deserialize<GpuSharingStatus>(await Call(target.Options, operation, Context(target, credentials), token), JsonFile.Format)
+        ?? throw new SetupException("未取得共享 GPU 状态。");
+
+    internal Task RegisterSharedDriveService(SessionState s,Guid service,CancellationToken token) =>
+        Call(s.Options,"shared-drive-register",new {vmId=s.VmId,serviceId=service.ToString("D")},token);
     public async Task CopyTo(SessionState s, Secrets secrets, string local, string destination, CancellationToken token)
     {
         var request = new { vmId = s.VmId, password = secrets.VmPassword, source = local, destination };

@@ -28,6 +28,12 @@
     <Product>Claudome Hyper-V</Product>
     <Description>Claude 独立环境部署助手（Hyper-V 独立版）</Description>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(ClaudomeSharedDriveFixture)' == 'true'">
+    <DefineConstants>$(DefineConstants);CLAUDOME_SHARED_DRIVE_FIXTURE</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(ClaudomeSharedDriveFixture)' != 'true'">
+    <Compile Remove="SharedDriveLiveFixture.cs" />
+  </ItemGroup>
   <ItemGroup>
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
@@ -35,8 +41,11 @@
     <PackageReference Include="YamlDotNet" Version="18.1.0" />
     <PackageReference Include="System.Management" Version="10.0.0" />
     <Compile Include="..\Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
+    <EmbeddedResource Include="..\artifacts\ClaudomeClipboardLauncher.exe" LogicalName="ClaudeSetup.Guest.ClaudomeClipboardLauncher.exe" />
     <EmbeddedResource Include="..\artifacts\ClaudomeGuestNetwork.exe" LogicalName="ClaudeSetup.Guest.ClaudomeGuestNetwork.exe" />
     <EmbeddedResource Include="$(NuGetPackageRoot)yamldotnet/18.1.0/lib/netstandard2.0/YamlDotNet.dll" LogicalName="ClaudeSetup.Guest.YamlDotNet.dll" />
+    <EmbeddedResource Include="..\artifacts\shared-drive\guest\ClaudomeGuestDrive.exe" LogicalName="ClaudeSetup.Guest.ClaudomeGuestDrive.exe" Condition="'$(ClaudomeEdition)' == 'hyperv'" />
+    <EmbeddedResource Include="..\artifacts\shared-drive\winfsp-2.1.25156.msi" LogicalName="ClaudeSetup.Guest.winfsp-2.1.25156.msi" Condition="'$(ClaudomeEdition)' == 'hyperv'" />
     <Resource Include="Brand\Claudome.png" />
     <Resource Include="Brand\DomeBackdrop.jpg" />
     <Resource Include="Brand\DomeHero.jpg" />

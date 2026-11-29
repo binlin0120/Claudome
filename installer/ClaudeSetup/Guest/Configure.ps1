@@ -1,4 +1,4 @@
-﻿#requires -Version 7.0
+#requires -Version 7.0
 param([Parameter(Mandatory)][string]$PayloadPath)
 $ErrorActionPreference='Stop'
 $progressPreference='SilentlyContinue'
@@ -74,6 +74,7 @@ try {
     }elseif($payload.platformId -eq 'virtualbox') {
         if($model.Model -notmatch 'VirtualBox' -or ([guid]$product.UUID) -ne ([guid]$payload.vmId)){throw 'TARGET_VM_IDENTITY_MISMATCH'}
     }else{throw 'TARGET_VM_IDENTITY_MISMATCH'}
+    $script:GuestIdentityVerified=$true
     $isAdmin=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     if(-not $isAdmin){
         Set-GuestStep '等待来宾管理员确认'

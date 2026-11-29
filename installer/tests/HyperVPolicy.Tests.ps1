@@ -582,7 +582,7 @@ Check 'hyperv-worker-display-only-isolation-and-task-cleanup' {
     Assert-Case ($parseErrors.Count -eq 0)
     Assert-Case ($workerText -match '\$displayOnly\s*=\s*\$false')
     Assert-Case ($workerText -match '\$spawnerOnly\s*=\s*\[bool\]\$SpawnerOnly')
-    Assert-Case ($workerText -match 'if\s*\(\$displayOnly\s*-and\s*\$request\.operation\s*-notin\s*@\(''sync-display'',''set-display-limit''\)\)\s*\{\s*throw\s+''UNSUPPORTED_OPERATION''\}')
+    Assert-Case ($workerText -match 'if\s*\(\$displayOnly\s*-and\s*\$request\.operation\s*-notin\s*@\(''sync-display'',''set-display-limit'',''gpu-login-display''\)\)\s*\{\s*throw\s+''UNSUPPORTED_OPERATION''\}')
     Assert-Case ($workerText -match '(?s)''set-display-limit''\s*\{.{0,600}?if\(\$vm.State\s*-ne\s*''Off''\)\s*\{.{0,300}?break.{0,150}?Set-VMVideo')
     Assert-Case ($workerText -match '(?s)''sync-display''\s*\{.{0,1200}?powerOffRequired=\$true')
     Assert-Case ($workerText -match 'if\s*\(\$spawnerOnly\s*-and\s*\$request\.operation\s*-ne\s*''launch-verifier''\)\s*\{\s*throw\s+''UNSUPPORTED_OPERATION''\s*\}')
@@ -1030,9 +1030,11 @@ Check 'outbound-rule-diagnostics-and-cert-error-no-retry' {
 Check 'region-short-poll-readback-fails-on-real-mismatch' {
     $intPath = Join-Path $PSScriptRoot '..\ClaudeSetup\Guest\Integrations.ps1'
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($intPath, [ref]$null, [ref]$null)
-    $fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Confirm-GuestRegionSettings' }, $true) | Select-Object -First 1
-    Assert-Case ($null -ne $fn)
-    . ([scriptblock]::Create($fn.Extent.Text))
+    foreach($name in @('Read-GuestRegionSnapshot','Test-GuestRegionCultureOnlyMismatch','Confirm-GuestRegionSettings')){
+        $fn = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true) | Select-Object -First 1
+        Assert-Case ($null -ne $fn)
+        . ([scriptblock]::Create($fn.Extent.Text))
+    }
     $threwMismatch = $false
     $script:LastRuntimeMismatchDetail = ''
     try {
@@ -1040,7 +1042,7 @@ Check 'region-short-poll-readback-fails-on-real-mismatch' {
     } catch {
         $threwMismatch = ($_.Exception.Message -eq 'REGION_READBACK_FAILED')
     }
-    Assert-Case ($threwMismatch -and $script:LastRuntimeMismatchDetail.Contains('期望 TZ=NonExistentTimeZone-Test') -and $script:LastRuntimeMismatchDetail.Contains('已重试 2 次'))
+    Assert-Case ($threwMismatch -and $script:LastRuntimeMismatchDetail.Contains('期望 TZ=NonExistentTimeZone-Test') -and $script:LastRuntimeMismatchDetail.Contains('自动续试=False'))
 }
 
 Check 'clipboard-sync-agent-parses-and-enforces-unicode-only-isolation' {
@@ -1114,6 +1116,23 @@ Check 'hyperv-worker-prepare-adds-interactive-user-to-hyperv-administrators-by-s
     } finally {
         if ($savedGet) { Set-Item function:script:Get-LocalGroupMember -Value $savedGet } else { Remove-Item function:script:Get-LocalGroupMember -ErrorAction SilentlyContinue }
         if ($savedAdd) { Set-Item function:script:Add-LocalGroupMember -Value $savedAdd } else { Remove-Item function:script:Add-LocalGroupMember -ErrorAction SilentlyContinue }
+    }
+}
+
+Check 'gpu-problem-code-removes-remoting-metadata-and-keeps-zero' {
+    $definition = $ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Read-TaskGpuDeviceProblem'},$false)
+    Assert-Case ($definition.Count -eq 1)
+    . ([scriptblock]::Create($definition[0].Extent.Text))
+    function Invoke-Command { [CmdletBinding()] param($VMId,$Credential,[switch]$AsJob,$ArgumentList,$ScriptBlock) @{State='Completed'} }
+    function Wait-Job { param($Job,$Timeout) }
+    function Receive-Job { [CmdletBinding()] param($Job) if($null -ne $fakeCode) { $fakeCode | Add-Member -NotePropertyName PSComputerName -NotePropertyValue 'fixture' -PassThru } }
+    function Remove-Job { [CmdletBinding()] param($Job,[switch]$Force) }
+    $o = @{UserName='fixture-user'}
+    foreach($fakeCode in @(43,0,$null)) {
+        $code = Read-TaskGpuDeviceProblem $first @{password='fixture-only'} 'fixture-gpu'
+        $json = @{problemCode=$code} | ConvertTo-Json -Compress
+        $expected = if($null -eq $fakeCode){'null'}else{[string]$fakeCode}
+        Assert-Case ($json -eq ('{"problemCode":'+$expected+'}'))
     }
 }
 

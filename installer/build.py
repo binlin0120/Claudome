@@ -72,6 +72,42 @@ def guest_network(dotnet):
         output.write((destination / "LICENSE.txt").read_text(encoding="utf-8"))
 
 
+def shared_drive(dotnet):
+    """Pinned upstream, unmodified signed installer; no host driver installation."""
+    dep = ARTIFACTS / "shared-drive"
+    dep.mkdir(exist_ok=True)
+    msi = dep / "winfsp-2.1.25156.msi"
+    expected = "073a70e00f77423e34bed98b86e600def93393ba5822204fac57a29324db9f7a"
+    if not msi.exists():
+        run(["curl.exe", "--noproxy", "*", "-fLsS", "--connect-timeout", "10", "--max-time", "90",
+             "https://github.com/winfsp/winfsp/releases/download/v2.1/" + msi.name, "-o", msi], BASE)
+    if hashlib.sha256(msi.read_bytes()).hexdigest() != expected:
+        raise RuntimeError("WinFsp upstream installer SHA-256 mismatch")
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        raise RuntimeError("PowerShell 7 is required to verify the dependency signature")
+    env = dict(os.environ, CLAUDOME_DEPENDENCY=str(msi))
+    subprocess.run([pwsh,"-NoLogo","-NoProfile","-Command",
+        "$s=Get-AuthenticodeSignature -LiteralPath $env:CLAUDOME_DEPENDENCY; if($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'NAVIMATICS LLC'){exit 1}"],env=env,check=True)
+    reference = dep / "winfsp-msil.dll"
+    if not reference.exists():
+        sdk = dep / "sdk"
+        sdk.mkdir(exist_ok=True)
+        result = subprocess.run(["msiexec.exe", "/a", str(msi), "/qn", "TARGETDIR="+str(sdk)])
+        if result.returncode not in (0,3010):
+            raise RuntimeError("WinFsp administrative extraction failed")
+        shutil.copy2(next(sdk.rglob("winfsp-msil.dll")), reference)
+    run([dotnet,"publish",BASE / "GuestDrive" / "GuestDrive.csproj","-c","Release","--nologo","-o",dep / "guest"],BASE)
+    license_path = BASE / "Shared" / "WinFsp-LICENSE.txt"
+    with (ARTIFACTS / "Gateway-THIRD-PARTY-NOTICES.txt").open("a",encoding="utf-8") as output:
+        output.write("\n\n=== WinFsp 2.1.25156 (unmodified installer / FLOSS linking exception) ===\n")
+        output.write("WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos\nhttps://github.com/winfsp/winfsp\n")
+        output.write(license_path.read_text(encoding="utf-8"))
+    (dep / "dependency.json").write_text(json.dumps({"name":msi.name,"version":"2.1.25156","sha256":expected,
+        "source":"https://github.com/winfsp/winfsp/releases/tag/v2.1","signature":"NAVIMATICS LLC / Valid",
+        "license":"GPLv3 + FLOSS exception; Claudome MIT; unmodified installer", "hostDriverInstalled":False},indent=2),encoding="utf-8")
+
+
 def desktop_notices(project, obj_dir):
     assets = json.loads((obj_dir / "project.assets.json").read_text(encoding="utf-8"))
     roots = [Path(p) for p in assets["packageFolders"]]
@@ -129,7 +165,7 @@ def verify_published_zip(zip_path: Path, expected_product: str, expected_version
             "Write-Output ($vi.ProductName + '|' + $vi.FileVersion + '|' + $vi.ProductVersion)"
         )
         env = dict(os.environ, CHECK_EXE=str(exe_path))
-        meta = subprocess.check_output(["powershell", "-NoLogo", "-NoProfile", "-Command", ps_cmd], env=env, text=True, encoding="utf-8").strip()
+        meta = subprocess.check_output([shutil.which("pwsh") or "pwsh", "-NoLogo", "-NoProfile", "-Command", ps_cmd], env=env, text=True, encoding="utf-8").strip()
         product_name, file_version, product_version = meta.split("|", 2)
         if product_name != expected_product:
             raise RuntimeError(f"Unexpected ProductName '{product_name}', expected '{expected_product}'")
@@ -153,7 +189,7 @@ def main():
     parser.add_argument("--publish", action="store_true")
     args = parser.parse_args()
     edition = args.edition
-    version = args.version or ("0.5.1" if edition == "hyperv" else "0.4.10")
+    version = args.version or ("0.5.2" if edition == "hyperv" else "0.4.10")
     edition_props = [f"-p:ClaudomeEdition={edition}", f"-p:Version={version}"]
     is_hyperv = edition == "hyperv"
     edition_artifacts = ARTIFACTS / "hyperv" if is_hyperv else ARTIFACTS
@@ -167,8 +203,12 @@ def main():
         if args.test:
             run([args.go, "test", "./...", "-count=1"], gateway)
         run([args.go, "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w", "-o", ARTIFACTS / "ClaudeNetworkGateway.exe", "."], gateway)
+        run([args.go, "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -H=windowsgui",
+             "-o", ARTIFACTS / "ClaudomeClipboardLauncher.exe", "./cmd/clipboard-launcher"], gateway)
         notices(args.go)
         guest_network(args.dotnet)
+        if is_hyperv:
+            shared_drive(args.dotnet)
         project = BASE / "ClaudeSetup" / "ClaudeSetup.csproj"
         run([args.dotnet, "restore", project, *edition_props, "--nologo"], BASE)
         obj_dir = (ARTIFACTS / "build" / "hyperv" / "obj" / "ClaudeSetup") if is_hyperv else (project.parent / "obj")
@@ -185,8 +225,9 @@ def main():
             pwsh = shutil.which("pwsh")
             if not pwsh:
                 raise RuntimeError("Developer offline PowerShell fixtures require PowerShell 7")
-            for name in ("HyperVPolicy", "InteractivePlan", "GuestSource", "ReleaseReview", "HyperVRecovery", "HyperVInitialization", "GuestBridge", "Alignment", "Experience"):
-                run([pwsh, "-NoLogo", "-NoProfile", "-File", BASE / "tests" / (name + ".Tests.ps1"), "-OutputDirectory", tests_out], BASE)
+            for name in ("RegionRetry", "HyperVPolicy", "InteractivePlan", "GuestSource", "ReleaseReview", "HyperVRecovery", "HyperVInitialization", "GuestBridge", "Alignment", "Experience"):
+                fixture_args = ["-ProjectAssetsPath", obj_dir / "project.assets.json"] if name == "Experience" else []
+                run([pwsh, "-NoLogo", "-NoProfile", "-File", BASE / "tests" / (name + ".Tests.ps1"), "-OutputDirectory", tests_out, *fixture_args], BASE)
             run([sys.executable, BASE / "tests" / "VBoxCliContract.py", "--output-directory", tests_out], BASE)
         if args.ui_test:
             run([executable, "--preview", ui_tests_out], BASE)
@@ -203,7 +244,7 @@ def main():
             quickstart_name = "快速开始-HyperV.txt" if is_hyperv else "快速开始.txt"
             shutil.copy2(BASE / quickstart_name, publish_dir / quickstart_name)
             pkg_prefix = "Claudome-HyperV" if is_hyperv else "Claudome"
-            zip_name = f"{pkg_prefix}_{version}_win-x64.zip"
+            zip_name = f"Claudome-{version}.zip" if is_hyperv else f"{pkg_prefix}_{version}_win-x64.zip"
             zip_path = edition_artifacts / zip_name
             symbols_dir = edition_artifacts / "symbols"
             if symbols_dir.exists():
@@ -281,7 +322,7 @@ def main():
                     f"-p:SetupPayloadMeta={payload_dir / 'payload-metadata.json'}",
                     "--nologo", "-o", setup_publish_dir,
                 ], BASE)
-                setup_exe_path = edition_artifacts / "Claudome-Setup.exe"
+                setup_exe_path = edition_artifacts / f"Claudome-Setup-{version}.exe"
                 shutil.copy2(setup_publish_dir / "Claudome-Setup.exe", setup_exe_path)
                 setup_exe_sha = hashlib.sha256(setup_exe_path.read_bytes()).hexdigest().lower()
                 # Verify Claudome-Setup.exe embedded payload matches published ZIP and EXE byte-for-byte.

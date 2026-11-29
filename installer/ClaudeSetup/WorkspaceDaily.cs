@@ -8,6 +8,26 @@ internal sealed class GuestCheckPendingException(string message) : SetupExceptio
 
 public sealed partial class SetupWindow
 {
+    private const string HyperVLoginStatus = "等待你登录虚拟机 Windows，登录后会自动继续。若画面仍黑，可在「更多」重新连接桌面。";
+    private bool waitingForHyperVLogin;
+
+    private async Task ShowHyperVLoginWaitAsync(bool renewDesktop)
+    {
+        waitingForHyperVLogin = true;
+        if (section != 7) return;
+        SetDesktopConnectionStatus(HyperVLoginStatus);
+        RecordTaskActivity(HyperVLoginStatus);
+        if (renewDesktop && !explicitHyperVFallbackToA && standaloneRdpWindow is null)
+            await ConnectDesktop(requested: true, renewHyperVRdp: true);
+    }
+
+    private void EndHyperVLoginWait()
+    {
+        waitingForHyperVLogin = false;
+        if (section == 7 && consoleStatus?.Text == HyperVLoginStatus)
+            SetDesktopConnectionStatus(HasConnectedDesktop ? DesktopConnectedStatus() : DesktopWaitingText());
+    }
+
     private async Task EnterOriginalWorkspace(bool networkOnly = false)
     {
         if (Machine.HyperVStandaloneIneligibilityReason() is { } ineligibility)
@@ -89,7 +109,8 @@ public sealed partial class SetupWindow
                     {
                         var engine = Engine();
                         Task<bool> EstablishNewConnection() => engine.ReconnectConfiguredWorkspace(state, login, token, networkOnly,
-                            RecordTaskActivity, () => ConnectReadyHyperVDesktopDuringNetwork(token));
+                            RecordTaskActivity, () => ConnectReadyHyperVDesktopDuringNetwork(token),
+                            () => ShowHyperVLoginWaitAsync(renewDesktop: true));
                         async Task<bool> OpenUsingCurrentConnection()
                         {
                             if (BoundaryRuntime.BackendFor(state) is not { } active)
@@ -99,7 +120,8 @@ public sealed partial class SetupWindow
                             await engine.StartOriginalDesktop(state, active, token);
                             await ConnectReadyHyperVDesktopDuringNetwork(token);
                             RecordTaskActivity("受控通道已建立，正在核验来宾出口…");
-                            return await engine.ReadDailyGuest(active, state, login, token, networkOnly);
+                            return await engine.ReadDailyGuest(active, state, login, token, networkOnly,
+                                () => ShowHyperVLoginWaitAsync(renewDesktop: true));
                         }
                         var browserOpened = state.Options.PlatformId == "hyperv"
                             ? await Deployment.RetryDailyGuestSessionWithFreshConnection(OpenUsingCurrentConnection, EstablishNewConnection,
@@ -135,7 +157,11 @@ public sealed partial class SetupWindow
                         SetDesktopConnectionStatus(msg);
                         if (!networkOnly) await Engine().OpenOriginalOffline(state, token);
                     }
-                    finally { Deployment.WriteProtectionReport(state); }
+                    finally
+                    {
+                        EndHyperVLoginWait();
+                        Deployment.WriteProtectionReport(state);
+                    }
                 }, useSavedOptions: true);
             }
             if (section == 7 && !closeAfterPause)
@@ -213,14 +239,16 @@ public sealed partial class Deployment
         await StartOriginalDesktop(state, backend, token);
     }
 
-    internal async Task<bool> ReadDailyGuest(IVmBackend backend, SessionState state, Secrets secrets, CancellationToken token, bool networkOnly)
+    internal async Task<bool> ReadDailyGuest(IVmBackend backend, SessionState state, Secrets secrets, CancellationToken token,
+        bool networkOnly, Func<Task>? loginPending = null)
     {
         if (!state.Options.HasUsableGuestPassword(secrets.VmPassword))
             throw new SetupException("请填写原虚拟机的登录资料。");
         var openBrowser = !networkOnly && state.SetupFinished && state.BrowserProfileConfigured && !state.Options.ManualAdsPower;
         using var report = state.Options.PlatformId == "virtualbox" && !openBrowser
             ? await ReadQuickNetwork(backend, state, secrets, token)
-            : await ReadValidation(backend, state, secrets, false, token, guestOnly: true, quick: true, openBrowser: openBrowser, elevate: networkOnly);
+            : await ReadValidation(backend, state, secrets, false, token, guestOnly: true, quick: true,
+                openBrowser: openBrowser, elevate: networkOnly, loginPending: loginPending);
         var result = report.RootElement;
         var boot = result.GetProperty("bootUtc").GetString() ?? "";
         if (state.Protection.ConfigHash != state.CoreConfigSha256 || (boot.Length > 0 && state.Protection.BootUtc != boot))
@@ -263,7 +291,7 @@ public sealed partial class Deployment
     }
 
     internal async Task<bool> ReconnectConfiguredWorkspace(SessionState state, Secrets secrets, CancellationToken token, bool networkOnly,
-        Action<string>? progress = null, Func<Task>? guestStarted = null)
+        Action<string>? progress = null, Func<Task>? guestStarted = null, Func<Task>? loginPending = null)
     {
         IsolationPolicy.RequireSupportedPlatform(state);
         if (!HasConfiguredWorkspaceNetwork(state) || string.IsNullOrEmpty(secrets.SelectedNodeJson) ||
@@ -336,7 +364,7 @@ public sealed partial class Deployment
             if (!ready) throw new SetupException("来宾未登录或工具尚未就绪。进入桌面后点「一键连接网络」。");
             progress?.Invoke("虚拟机已就绪，正在核验来宾出口…");
             bool opened;
-            try { opened = await ReadDailyGuest(backend, state, secrets, token, networkOnly); }
+            try { opened = await ReadDailyGuest(backend, state, secrets, token, networkOnly, loginPending); }
             catch (GuestCheckPendingException) when (!networkOnly && state.Options.PlatformId == "hyperv")
             {
                 progress?.Invoke("来宾出口暂未返回有效结果，正在补做一次核验…");

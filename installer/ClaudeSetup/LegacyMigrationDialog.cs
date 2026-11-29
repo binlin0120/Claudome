@@ -71,7 +71,7 @@ public sealed partial class SetupWindow
             MinWidth = 640,
             MinHeight = 560,
             WindowStartupLocation = IsVisible ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
-            Background = Surface,
+            Background = ModalSurface,
             Foreground = Ink
         };
 
@@ -316,6 +316,6 @@ public sealed partial class SetupWindow
     internal void OpenLegacyMigrationDialog()
     {
         var dialog = BuildLegacyMigrationDialog();
-        dialog.ShowDialog();
+        ShowDecisionDialog(dialog);
     }
 }

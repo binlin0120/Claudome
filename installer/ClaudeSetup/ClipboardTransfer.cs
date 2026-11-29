@@ -105,7 +105,8 @@ public sealed partial class SetupWindow
     private byte[]? hyperVDirectClipboardKey;
     private long hyperVDirectClipboardGeneration;
     private bool hyperVDirectClipboardConnected;
-    private int hyperVDirectClipboardLaunching;
+    private CancellationTokenSource? hyperVDirectClipboardLaunch;
+    private string? hyperVDirectClipboardFailure;
 
     private bool IsHyperVRouteBActiveOrPreferred() =>
         state.Options.PlatformId == "hyperv" &&
@@ -149,10 +150,11 @@ public sealed partial class SetupWindow
             {
                 if (!ReferenceEquals(hyperVDirectClipboard, sync)) return;
                 hyperVDirectClipboardConnected = connected;
+                hyperVDirectClipboardFailure = connected ? null : "来宾剪贴板已断开，请点击「剪贴板」重试。";
                 UpdateNativeClipboardControl();
             };
-            sync.Start();
             hyperVDirectClipboard = sync;
+            sync.Start();
             hyperVDirectClipboardVm = vmId;
             hyperVDirectClipboardServiceId = clipServiceId;
             hyperVDirectClipboardKey = [.. key];
@@ -162,19 +164,27 @@ public sealed partial class SetupWindow
         }
         catch (Exception ex)
         {
-            UpdateNativeClipboardControl($"B 路线直贴剪贴板未能启动（{Redaction.SafeError(ex)}），可使用手动传送纯文本回退。");
+            StopHyperVDirectClipboardSync();
+            hyperVDirectClipboardFailure = $"B 路线直贴剪贴板未能启动（{Redaction.SafeError(ex)}）。";
+            UpdateNativeClipboardControl();
         }
     }
 
     private async Task LaunchGuestDirectClipboardAgentAsync(SessionState target, Guid serviceId, byte[] key, long generation)
     {
-        if (Interlocked.Exchange(ref hyperVDirectClipboardLaunching, 1) != 0) return;
+        if (hyperVDirectClipboardLaunch is not null || hyperVDirectClipboard is not { } sync) return;
+        using var attempt = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        hyperVDirectClipboardLaunch = attempt;
+        hyperVDirectClipboardFailure = null;
+        var launchKey = key.ToArray();
+        bool IsCurrent() => ReferenceEquals(state, target) && ReferenceEquals(hyperVDirectClipboard, sync);
+        UpdateNativeClipboardControl();
         try
         {
             var backend = BoundaryRuntime.BackendFor(target) as HyperV;
             if (backend is null || !backend.HasManagementConnection || !ReferenceEquals(state, target))
             {
-                UpdateNativeClipboardControl("外层受控网络尚未激活：请先点「一键连接网络」激活受控通道后，直贴纯文本剪贴板将自动连通（也可先用下方手动传送纯文本）。");
+                hyperVDirectClipboardFailure = "请先点击「一键连接网络」，再重试纯文本剪贴板。";
                 return;
             }
             var credentials = new Secrets { VmPassword = CurrentGuestPassword(), VmMicrosoftAddress = guestMicrosoftAddress };
@@ -187,22 +197,36 @@ public sealed partial class SetupWindow
             }
             if (!HasLogin())
             {
-                UpdateNativeClipboardControl("缺少已保存的虚拟机登录密码，请先同步虚拟机账号密码以自动启用直贴纯文本剪贴板。");
+                hyperVDirectClipboardFailure = "缺少虚拟机登录密码，请先同步虚拟机账号密码。";
                 return;
             }
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
-            await HyperVClipboardDirectSync.LaunchGuestAgentAsync(backend, target, credentials, serviceId, key, generation, timeout.Token);
+            await HyperVClipboardDirectSync.LaunchGuestAgentAsync(backend, target, credentials, serviceId, launchKey, generation, attempt.Token);
+            while (!hyperVDirectClipboardConnected && hyperVDirectClipboardFailure is null)
+                await Task.Delay(150, attempt.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            if (IsCurrent() && !hyperVDirectClipboardConnected)
+                hyperVDirectClipboardFailure = "剪贴板连接超时。请确认虚拟机已登录，再点击「剪贴板」重试。";
         }
         catch (Exception ex)
         {
-            if (ReferenceEquals(state, target))
-                UpdateNativeClipboardControl($"来宾直贴剪贴板代理启动未完成（{Redaction.SafeError(ex)}），可使用下方手动传送纯文本。");
+            if (IsCurrent() && !hyperVDirectClipboardConnected)
+                hyperVDirectClipboardFailure = $"来宾剪贴板启动未完成（{Redaction.SafeError(ex)}）。";
         }
-        finally { Interlocked.Exchange(ref hyperVDirectClipboardLaunching, 0); }
+        finally
+        {
+            Array.Clear(launchKey);
+            if (ReferenceEquals(hyperVDirectClipboardLaunch, attempt)) hyperVDirectClipboardLaunch = null;
+            if (IsCurrent()) UpdateNativeClipboardControl();
+        }
     }
 
     internal void StopHyperVDirectClipboardSync()
     {
+        var pending = hyperVDirectClipboardLaunch;
+        hyperVDirectClipboardLaunch = null;
+        hyperVDirectClipboardFailure = null;
         hyperVDirectClipboardVm = "";
         hyperVDirectClipboardConnected = false;
         if (hyperVDirectClipboardKey is { } oldKey)
@@ -212,6 +236,7 @@ public sealed partial class SetupWindow
         }
         var current = hyperVDirectClipboard;
         hyperVDirectClipboard = null;
+        pending?.Cancel();
         if (current is not null)
             _ = current.DisposeAsync().AsTask();
     }
@@ -260,9 +285,11 @@ public sealed partial class SetupWindow
             nativeClipboardStatus.Text = status ?? (directOn
                 ? (hyperVDirectClipboardConnected
                     ? "纯文本剪贴板已就绪（可直接 Ctrl+C / Ctrl+V；严格屏蔽文件、图片、磁盘与宿主增强会话）。"
-                    : "纯文本剪贴板正在连接（待受控网络与来宾桌面就绪后自动连通；仅纯文本，不改宿主全局增强会话）。")
+                    : hyperVDirectClipboardFailure ?? (hyperVDirectClipboardLaunch is not null
+                        ? "纯文本剪贴板正在连接。"
+                        : "纯文本剪贴板尚未连接。可在桌面工具栏连接，仅同步纯文本，不改宿主全局增强会话。"))
                 : "已关闭 B 路线直贴纯文本剪贴板（所有设备与文件保持隔离）。需要时可随时重新开启或使用手动传送纯文本。");
-            UpdateDesktopClipboardBadge(status);
+            UpdateDesktopClipboardBadge();
             return;
         }
         var allowed = WantsNativeClipboard(state);
@@ -274,7 +301,7 @@ public sealed partial class SetupWindow
                     : "已设为允许双向剪贴板，等待来宾策略和增强会话设置核验。可使用手动传送纯文本。")
                 : "本任务的双向剪贴板设置已关闭。如原会话仍在使用，请重连到基本会话。")
             : (allowed ? "来宾工具就绪后自动开启双向剪贴板。" : "双向剪贴板已关闭。"));
-        UpdateDesktopClipboardBadge(status);
+        UpdateDesktopClipboardBadge();
     }
 
     internal static bool AreHyperVClipboardSettingsVerified(bool guestReady, bool hostEnhanced, bool hvSocket, bool guestPolicyVerified) =>

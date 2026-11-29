@@ -23,7 +23,7 @@ public sealed partial class SetupWindow
         {
             Owner = this, Title = "关闭虚拟机",
             Width = 442, SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = Surface,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = ModalSurface,
             Foreground = Ink, FontFamily = FontFamily, ShowInTaskbar = false
         };
         var content = new StackPanel { Margin = new Thickness(22) };
@@ -33,7 +33,7 @@ public sealed partial class SetupWindow
         var confirm = Action("关机并退出", (_, _) => dialog.DialogResult = true, true);
         content.Children.Add(Row(cancel, confirm));
         dialog.Content = content;
-        return dialog.ShowDialog() == true;
+        return ShowDecisionDialog(dialog) == true;
     }
 
     private async Task ShutdownDesktop()

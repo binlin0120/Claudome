@@ -14,7 +14,9 @@ public sealed partial class Deployment
     internal static bool ShouldOpenNativeConsoleAfterRestart(string? platformId, bool routeBConsoleActive) =>
         !(string.Equals(platformId, "hyperv", StringComparison.OrdinalIgnoreCase) && routeBConsoleActive);
 
-    public async Task ValidateExisting(SessionState state,Secrets secrets,bool restart,bool outageTest,CancellationToken token,bool routeBConsoleActive = false)
+    public async Task ValidateExisting(SessionState state, Secrets secrets, bool restart, bool outageTest,
+        CancellationToken token, bool routeBConsoleActive = false, Func<Task>? reconnectAfterRestart = null,
+        Func<Task>? loginPending = null)
     {
         if(string.IsNullOrEmpty(state.VmId)||!state.Options.HasUsableGuestPassword(secrets.VmPassword)||state.CoreConfigSha256.Length!=64)
             throw new SetupException("请载入已完成配置的原任务，并填写虚拟机密码。旧版本任务需先继续部署一次。");
@@ -26,7 +28,7 @@ public sealed partial class Deployment
         if(outageTest){state.OutagePassed=false;state.Protection.Outage=new(CheckStatus.NotTested);}
         state.Save();
         try {
-            using var initial=await ReadValidation(box,state,secrets,outageTest,token);
+            using var initial=await ReadValidation(box,state,secrets,outageTest,token,loginPending: loginPending);
             var result=initial.RootElement;
             ApplyValidation(state,result);
             ApplyProtection(state, result, DateTime.UtcNow, guestOnly: false);
@@ -57,10 +59,12 @@ public sealed partial class Deployment
                     if(i%6==0)messages.Report("等待虚拟机重启和来宾工具；如有保存工作提示，请在虚拟机中处理。");
                     await Task.Delay(TimeSpan.FromSeconds(5),token);
                 }
-                if (ShouldOpenNativeConsoleAfterRestart(state.Options.PlatformId, routeBConsoleActive))
+                if (routeBConsoleActive && reconnectAfterRestart is not null)
+                    await reconnectAfterRestart();
+                else if (ShouldOpenNativeConsoleAfterRestart(state.Options.PlatformId, routeBConsoleActive))
                     await box.Open(state,token);
                 await BoundaryRuntime.VerifyCurrent(state,token);
-                using var after=await ReadValidation(box,state,secrets,false,token);
+                using var after=await ReadValidation(box,state,secrets,false,token,loginPending: loginPending);
                 result=after.RootElement;
                 ApplyValidation(state,result);
                 ApplyProtection(state, result, DateTime.UtcNow, guestOnly: false);
@@ -86,7 +90,7 @@ public sealed partial class Deployment
             state.Status="运行检查待继续";state.Save();WriteValidationAcceptance(state);throw;
         }
     }
-    private async Task<JsonDocument> ReadValidation(IVmBackend box,SessionState state,Secrets secrets,bool outageTest,CancellationToken token,bool guestOnly = false,bool quick = false,bool measure = false,bool openBrowser = false,bool elevate = false,bool enableBlockAudit = false)
+    private async Task<JsonDocument> ReadValidation(IVmBackend box,SessionState state,Secrets secrets,bool outageTest,CancellationToken token,bool guestOnly = false,bool quick = false,bool measure = false,bool openBrowser = false,bool elevate = false,bool enableBlockAudit = false,Func<Task>? loginPending = null)
     {
         var o=state.Options;var guestRoot=o.GuestSetupDirectory;
         TimeZoneInfo.TryConvertWindowsIdToIanaId(o.TimeZoneId,o.Country,out var zone);
@@ -98,7 +102,15 @@ public sealed partial class Deployment
         }
         await box.CopyTo(state,secrets,input.FileName,guestRoot+@"\validation-input.json",token);
         SetupException? guestRunFailure = null;
-        try{_=await box.GuestRun(state,secrets,guestRoot+@"\pwsh\pwsh.exe",["-NoProfile","-File",guestRoot+@"\Validate.ps1","-PayloadPath",guestRoot+@"\validation-input.json" , ..(quick && !elevate ? new[] { "-Quick" } : [])],token,quick && !elevate ? 125 : 600);}
+        try
+        {
+            Task<string> RunValidationInGuest() => box.GuestRun(state, secrets, guestRoot+@"\pwsh\pwsh.exe",
+                ["-NoProfile", "-File", guestRoot+@"\Validate.ps1", "-PayloadPath", guestRoot+@"\validation-input.json",
+                    ..(quick && !elevate ? new[] { "-Quick" } : [])], token, quick && !elevate ? 125 : 600);
+            _ = box is HyperV && loginPending is not null
+                ? await WaitForHyperVLoginAsync(RunValidationInGuest, loginPending, TimeSpan.FromMinutes(2), token)
+                : await RunValidationInGuest();
+        }
         catch(HandoffException){throw;}catch(SetupException ex){ guestRunFailure = ex; /* Only a fresh identity-bound report is accepted below. */ }
         var path=Paths.Under(o.Private,"validation-result.json");if(File.Exists(path))File.Delete(path);
         try { await box.CopyFrom(state,secrets,guestRoot+@"\validation-result.json",path,token); }
@@ -115,6 +127,27 @@ public sealed partial class Deployment
         }
         catch{report.Dispose();throw;}
     }
+    internal static async Task<string> WaitForHyperVLoginAsync(Func<Task<string>> run, Func<Task> notify,
+        TimeSpan wait, CancellationToken token, TimeSpan? retryDelay = null)
+    {
+        var deadline = System.Diagnostics.Stopwatch.StartNew();
+        var notified = false;
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            try { return await run(); }
+            catch (HandoffException error) when (error.Action.Id == "guest-login" && deadline.Elapsed < wait)
+            {
+                if (!notified)
+                {
+                    notified = true;
+                    await notify();
+                }
+                await Task.Delay(retryDelay ?? TimeSpan.FromSeconds(2), token);
+            }
+        }
+    }
+
     private static void ApplyValidation(SessionState state,JsonElement result)
     {
         state.NetworkPassed=result.GetProperty("networkPassed").GetBoolean();

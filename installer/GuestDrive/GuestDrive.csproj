@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><AssemblyName>ClaudomeGuestDrive</AssemblyName><SelfContained>true</SelfContained><RuntimeIdentifier>win-x64</RuntimeIdentifier><PublishSingleFile>true</PublishSingleFile><IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract><EnableCompressionInSingleFile>true</EnableCompressionInSingleFile><DebugType>embedded</DebugType></PropertyGroup>
+  <ItemGroup><Compile Include="..\Shared\*.cs" Link="Shared\%(Filename)%(Extension)"/><Reference Include="winfsp-msil"><HintPath>..\artifacts\shared-drive\winfsp-msil.dll</HintPath></Reference></ItemGroup>
+</Project>

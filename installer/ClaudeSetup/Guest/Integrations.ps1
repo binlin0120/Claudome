@@ -1,4 +1,4 @@
-﻿# Loaded only by Configure.ps1 after target-VM identity verification.
+# Loaded only by Configure.ps1 after target-VM identity verification.
 function Clear-StaleClipboardState([string]$BaseDir, [string]$ActiveRunId = '', [int]$MaxAgeSeconds = 120, [DateTime]$NowUtc = [DateTime]::UtcNow) {
     if (-not [IO.Directory]::Exists($BaseDir)) { return }
     $baseInfo = [IO.DirectoryInfo]::new($BaseDir)
@@ -386,49 +386,60 @@ function Repair-VirtualBoxUplink {
     throw 'VBOX_DHCP_LEASE_NOT_READY'
 }
 
-function Confirm-GuestRegionSettings([string]$ExpectedTimeZoneId, [int]$ExpectedGeoId, [string]$ExpectedCulture, [int]$MaxAttempts = 5, [int]$IntervalMs = 1000, [int]$ChildTimeoutMs = 5000) {
-    $lastTz = ''
-    $lastGeo = -1
-    $lastCulture = ''
-    $lastExit = -1
-    $pwshExe = Join-Path $PSHOME 'pwsh.exe'
-    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
-        $lastTz = (Get-TimeZone).Id
-        $lastGeo = (Get-WinHomeLocation).GeoId
-        $lastCulture = ''
-        $lastExit = -1
-        $psi = [Diagnostics.ProcessStartInfo]::new($pwshExe)
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        foreach ($arg in @('-NoLogo', '-NoProfile', '-Command', '(Get-Culture).Name')) { $psi.ArgumentList.Add($arg) }
-        $proc = $null
-        try {
-            $proc = [Diagnostics.Process]::Start($psi)
-            $outTask = $proc.StandardOutput.ReadToEndAsync()
-            if ($proc.WaitForExit($ChildTimeoutMs)) {
-                $lastExit = $proc.ExitCode
-                if ($lastExit -eq 0) {
-                    $lastCulture = ($outTask.GetAwaiter().GetResult()).Trim()
-                }
-            } else {
-                try { $proc.Kill($true) } catch {}
-                $lastExit = -2
+function Read-GuestRegionSnapshot([int]$ChildTimeoutMs = 5000) {
+    $snap = @{ timeZoneId=(Get-TimeZone).Id; geoId=(Get-WinHomeLocation).GeoId; culture=''; childExit=-1; sid=''; user=''; elapsedMs=0 }
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $psi=[Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
+    $psi.UseShellExecute=$false;$psi.CreateNoWindow=$true;$psi.RedirectStandardOutput=$true;$psi.RedirectStandardError=$true
+    foreach($arg in @('-NoLogo','-NoProfile','-Command',"`$id=[Security.Principal.WindowsIdentity]::GetCurrent();@{culture=(Get-Culture).Name;sid=`$id.User.Value;user=`$id.Name}|ConvertTo-Json -Compress")){$psi.ArgumentList.Add($arg)}
+    $proc=$null
+    try {
+        $proc=[Diagnostics.Process]::Start($psi)
+        $stdout=$proc.StandardOutput.ReadToEndAsync();$stderr=$proc.StandardError.ReadToEndAsync()
+        if($proc.WaitForExit($ChildTimeoutMs)){
+            $snap.childExit=$proc.ExitCode
+            if($snap.childExit -eq 0){
+                $actual=$stdout.GetAwaiter().GetResult()|ConvertFrom-Json
+                $snap.culture=[string]$actual.culture;$snap.sid=[string]$actual.sid;$snap.user=[string]$actual.user
             }
-        } catch {
-            $lastExit = -3
-        } finally {
-            if ($proc) { $proc.Dispose() }
+        }else{try{$proc.Kill($true)}catch{};$snap.childExit=-2}
+    }catch{$snap.childExit=-3}finally{if($proc){$proc.Dispose()};$snap.elapsedMs=$clock.ElapsedMilliseconds}
+    return $snap
+}
+function Test-GuestRegionCultureOnlyMismatch($Snapshot,[string]$TimeZoneId,[int]$GeoId,[string]$Culture,[string]$ExpectedSid) {
+    return $ExpectedSid -and $Snapshot.sid -eq $ExpectedSid -and $Snapshot.childExit -eq 0 -and
+        $Snapshot.timeZoneId -eq $TimeZoneId -and $Snapshot.geoId -eq $GeoId -and $Snapshot.culture -ne $Culture
+}
+function Confirm-GuestRegionSettings([string]$ExpectedTimeZoneId,[int]$ExpectedGeoId,[string]$ExpectedCulture,[int]$MaxAttempts=5,[int]$IntervalMs=1000,[int]$ChildTimeoutMs=5000,
+    [switch]$AllowCultureRetry,[string]$ExpectedSid='', [int]$RetryDelayMs=3000) {
+    $rows=[Collections.Generic.List[object]]::new();$retried=$false;$attempt=0
+    for($round=0;$round -le 1;$round++){
+        for($i=1;$i -le $MaxAttempts;$i++){
+            $attempt++;$snap=Read-GuestRegionSnapshot $ChildTimeoutMs
+            $rows.Add(@{phase=if($round -eq 0){'initial'}else{'retry'};attempt=$attempt;expectedCulture=$ExpectedCulture;actual=$snap})
+            if($ExpectedSid -and $snap.childExit -eq 0 -and $snap.sid -ne $ExpectedSid){
+                $script:LastRuntimeMismatchDetail='区域设置的来宾用户身份与任务不一致';throw 'TARGET_VM_IDENTITY_MISMATCH'
+            }
+            if($snap.childExit -eq 0 -and $snap.timeZoneId -eq $ExpectedTimeZoneId -and $snap.geoId -eq $ExpectedGeoId -and $snap.culture -eq $ExpectedCulture){
+                return @{attempts=$attempt;timeZoneId=$snap.timeZoneId;geoId=$snap.geoId;culture=$snap.culture;retried=$retried;diagnostics=@($rows.ToArray())}
+            }
+            if($i -lt $MaxAttempts){Start-Sleep -Milliseconds $IntervalMs}
         }
-        if ($lastTz -eq $ExpectedTimeZoneId -and $lastGeo -eq $ExpectedGeoId -and $lastCulture -eq $ExpectedCulture) {
-            return @{ attempts = $attempt; timeZoneId = $lastTz; geoId = $lastGeo; culture = $lastCulture }
+        if($round -ne 0 -or -not $AllowCultureRetry -or -not(Test-GuestRegionCultureOnlyMismatch $snap $ExpectedTimeZoneId $ExpectedGeoId $ExpectedCulture $ExpectedSid)){break}
+        $retried=$true
+        Set-GuestStep '区域格式正在生效，正在自动续试一次'
+        Start-Sleep -Milliseconds $RetryDelayMs
+        $snap=Read-GuestRegionSnapshot $ChildTimeoutMs
+        $rows.Add(@{phase='before-reapply';attempt=$attempt;expectedCulture=$ExpectedCulture;actual=$snap})
+        if($snap.childExit -eq 0 -and $snap.sid -eq $ExpectedSid -and $snap.timeZoneId -eq $ExpectedTimeZoneId -and $snap.geoId -eq $ExpectedGeoId -and $snap.culture -eq $ExpectedCulture){
+            return @{attempts=$attempt;timeZoneId=$snap.timeZoneId;geoId=$snap.geoId;culture=$snap.culture;retried=$true;diagnostics=@($rows.ToArray())}
         }
-        if ($attempt -lt $MaxAttempts) {
-            Start-Sleep -Milliseconds $IntervalMs
-        }
+        if(-not(Test-GuestRegionCultureOnlyMismatch $snap $ExpectedTimeZoneId $ExpectedGeoId $ExpectedCulture $ExpectedSid)){break}
+        if([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne $ExpectedSid){throw 'TARGET_VM_IDENTITY_MISMATCH'}
+        Set-Culture -CultureInfo $ExpectedCulture
     }
-    $script:LastRuntimeMismatchDetail = "区域回读不一致（期望 TZ=$ExpectedTimeZoneId, Geo=$ExpectedGeoId, Culture=$ExpectedCulture；实际 TZ=$lastTz, Geo=$lastGeo, Culture=$lastCulture, ChildExit=$lastExit；已重试 $MaxAttempts 次）"
+    if($null -ne (Get-Variable report -ErrorAction SilentlyContinue)){$report.regionDiagnostics=@($rows.ToArray())}
+    $script:LastRuntimeMismatchDetail="区域回读不一致（期望 TZ=$ExpectedTimeZoneId, Geo=$ExpectedGeoId, Culture=$ExpectedCulture；实际 TZ=$($snap.timeZoneId), Geo=$($snap.geoId), Culture=$($snap.culture), ChildExit=$($snap.childExit)；自动续试=$retried）。可保留任务手动重试。"
     throw 'REGION_READBACK_FAILED'
 }
 
@@ -441,8 +452,15 @@ function Configure-Clash {
         'JP'='ja-JP';'KR'='ko-KR';'SG'='en-SG';'HK'='zh-HK';'TW'='zh-TW';'MY'='en-MY';'TH'='th-TH';'IN'='en-IN';'BR'='pt-BR'
     }[[string]$payload.country]
     if(-not $culture){throw 'REGION_NOT_SUPPORTED'}
+    $expectedSid=''
+    if($payload.platformId -eq 'hyperv'){
+        if(-not $script:GuestIdentityVerified -or -not $payload.expectedGuestUser){throw 'TARGET_VM_IDENTITY_MISMATCH'}
+        $expectedSid=[string](Get-LocalUser -Name ([string]$payload.expectedGuestUser) -ErrorAction Stop).SID.Value
+        if([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne $expectedSid){throw 'TARGET_VM_IDENTITY_MISMATCH'}
+    }
     Set-Culture -CultureInfo $culture;Set-TimeZone -Id ([string]$payload.timeZoneId)
-    $null = Confirm-GuestRegionSettings ([string]$payload.timeZoneId) ([int]$country.GeoId) ([string]$culture)
+    $regionResult=Confirm-GuestRegionSettings ([string]$payload.timeZoneId) ([int]$country.GeoId) ([string]$culture) -AllowCultureRetry:($payload.platformId -eq 'hyperv') -ExpectedSid $expectedSid
+    $report.regionDiagnostics=$regionResult.diagnostics
     $report.regionConfigured=$true
     $script:ClashExe=Get-ClashExecutable
     if((Get-Item -LiteralPath $script:ClashExe).VersionInfo.ProductVersion -notlike '2.5.10*'){throw 'CLASH_VERSION_REVIEW_REQUIRED'}

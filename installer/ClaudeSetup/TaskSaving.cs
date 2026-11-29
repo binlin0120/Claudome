@@ -48,7 +48,7 @@ public sealed partial class SetupWindow
     {
         taskSavingEnabled=enabled;taskSaveTimer.Tick+=(_,_)=>SaveCurrentTask();if(enabled)taskSaveTimer.Start();
         Closing+=OnTaskClosing;
-        Closed+=(_,_)=>{StopHyperVDirectClipboardSync();taskSaveTimer.Stop();desktopConnectionCancellation?.Cancel();mediaCancellation?.Cancel();desktopTimer.Stop();};
+        Closed+=(_,_)=>{CloseToolWindows();updateChecks?.Dispose(); SharedDriveRuntime.Stop(); StopHyperVDirectClipboardSync();taskSaveTimer.Stop();desktopConnectionCancellation?.Cancel();mediaCancellation?.Cancel();desktopTimer.Stop();};
     }
     private void PauseCurrentTask()
     {
@@ -75,6 +75,7 @@ public sealed partial class SetupWindow
 
     private void OnTaskClosing(object? sender,CancelEventArgs e)
     {
+        if (SharingOperationActive) { e.Cancel = true; return; }
         if (!busy && !mediaBusy) {
             if (closingDesktop) { e.Cancel = pendingConsoleClose; return; }
             if (taskSavingEnabled && !closingPrompt && !closeAfterPause && BoundaryRuntime.BackendFor(state) is not null &&
@@ -92,7 +93,7 @@ public sealed partial class SetupWindow
         closingPrompt=true;
         try {
             SaveCurrentTask();
-            var dialog=new Window{Title="任务正在进行",Owner=this,Width=440,Height=235,ResizeMode=ResizeMode.NoResize,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Surface};
+            var dialog=new Window{Title="任务正在进行",Owner=this,Width=440,Height=235,ResizeMode=ResizeMode.NoResize,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=ModalSurface,Foreground=Ink,FontFamily=FontFamily,ShowInTaskbar=false};
             var promptText = mediaBusy && mediaInElevatedInspect
                 ? "正在执行管理员镜像检查，需等待检查子进程（DISM）安全结束后才能退出。可选择等待完成后继续，或请求在子进程结束后自动退出。"
                 : mediaBusy && !busy
@@ -100,7 +101,7 @@ public sealed partial class SetupWindow
                     : "当前任务正在进行。可以继续等待完成，也可以保存并暂停后退出。已完成的步骤和原磁盘会保留。";
             var body=new StackPanel{Margin=new Thickness(22)};body.Children.Add(Text(promptText,14));
             body.Children.Add(Row(Action("继续任务",(_,_)=>{dialog.DialogResult=false;}),Action("保存并暂停后退出",(_,_)=>{dialog.DialogResult=true;},true)));dialog.Content=body;
-            if(dialog.ShowDialog()==true){closeAfterPause=true;PauseCurrentTask();if(!busy && !mediaBusy)_ = Dispatcher.BeginInvoke(new Action(Close));}
+            if(ShowDecisionDialog(dialog)==true){closeAfterPause=true;PauseCurrentTask();if(!busy && !mediaBusy)_ = Dispatcher.BeginInvoke(new Action(Close));}
         }finally{closingPrompt=false;}
     }
 }

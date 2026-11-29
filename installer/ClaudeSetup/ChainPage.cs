@@ -159,11 +159,26 @@ public sealed partial class SetupWindow
             if (!restart && !outageTest)
                 await Engine().ReadProtection(state, AppliedLogin(), token);
             else
-                await Engine().ValidateExisting(state, AppliedLogin(), restart, outageTest, token, routeBConsoleActive: routeBActive);
+            {
+                try
+                {
+                    await Engine().ValidateExisting(state, AppliedLogin(), restart, outageTest, token,
+                        routeBConsoleActive: routeBActive,
+                        reconnectAfterRestart: routeBActive && restart ? async () =>
+                        {
+                            if (section != 7) Navigate(7);
+                            desktopConnectionPolicy.ResumeExplicitly();
+                            autoConnectDesktop = true;
+                            await ShowHyperVLoginWaitAsync(renewDesktop: true);
+                        } : null,
+                        loginPending: routeBActive && restart ? () => ShowHyperVLoginWaitAsync(renewDesktop: false) : null);
+                }
+                finally { EndHyperVLoginWait(); }
+            }
             showResult = true;
         }, useSavedOptions: true);
         if (restart && routeBActive && !closeAfterPause && hyperVRdpHost?.IsConnected != true && standaloneRdpWindow is null)
             _ = ConnectDesktop(true);
-        if (showResult && !closeAfterPause) Notice(ProtectionSummary());
+        if (showResult && !closeAfterPause) ShowProtectionResult(ProtectionSummary());
     }
 }

@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[\p{L}\p{N}](?:[\p{L}\p{N}_.-]| [\p{L}\p{N}_.-]){0,19}$')][string]$UserName,
     [ValidatePattern('\AC:\\Users\\[\p{L}\p{N}_][\p{L}\p{M}\p{N}_. -]{0,62}\\AppData\\Local\z')][string]$LocalAppData,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{32}$')][string]$SessionId,
+    [ValidatePattern('\AClaudomeClipboardLauncher-[a-fA-F0-9]{16}\.exe\z')][string]$LauncherName,
     [switch]$Interactive,
     [switch]$Stop
 )
@@ -10,7 +11,6 @@ $ErrorActionPreference = 'Stop'
 $profileDirectory = if ($LocalAppData) { $LocalAppData } else { 'C:\Users\' + $UserName + '\AppData\Local' }
 $baseDirectory = $profileDirectory + '\ClaudeEnvironmentSetup'
 $folder = $baseDirectory + '\clipboard-sync'
-$exe = $baseDirectory + '\pwsh\pwsh.exe'
 if ($PSScriptRoot -ne $folder -or $PSCommandPath -ne (Join-Path $folder 'ClipboardSyncAgent.ps1')) { throw 'CLIPBOARD_SCOPE' }
 for ($item = [IO.DirectoryInfo]::new($folder); $null -ne $item; $item = $item.Parent) {
     if ($item.Exists -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'CLIPBOARD_SCOPE' }
@@ -427,11 +427,13 @@ public static class ClaudomeGuestClipboardBridge
 }
 
 # Launcher mode: register & start interactive desktop user session task (replaces any previous sync agent).
+if (!$LauncherName) { throw 'CLIPBOARD_LAUNCHER_MISSING' }
+$launcher = Get-Item -LiteralPath (Join-Path $folder $LauncherName)
+if ($launcher.PSIsContainer -or ($launcher.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'CLIPBOARD_SCOPE' }
 Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-$taskArguments = '-NoProfile -STA -WindowStyle Hidden -File "' + $PSCommandPath + '" -UserName "' + $UserName + '" -SessionId ' + $SessionId + ' -Interactive'
-if ($LocalAppData) { $taskArguments += ' -LocalAppData "' + $LocalAppData + '"' }
-$action = New-ScheduledTaskAction -Execute $exe -Argument $taskArguments -WorkingDirectory $folder
+$taskArguments = '"' + $UserName + '" ' + $SessionId
+$action = New-ScheduledTaskAction -Execute $launcher.FullName -Argument $taskArguments -WorkingDirectory $folder
 $principal = New-ScheduledTaskPrincipal -UserId $account.Value -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings | Out-Null
