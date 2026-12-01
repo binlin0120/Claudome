@@ -1088,6 +1088,7 @@ function Get-DiskExpansionReport($Target,$Data=$null) {
                 prePartitionBytes=if($le.Contains('prePartitionBytes') -and (& $isInt $le.prePartitionBytes)){[long]$le.prePartitionBytes}else{0L}
                 partitionBytes=if($le.Contains('partitionBytes') -and (& $isInt $le.partitionBytes)){[long]$le.partitionBytes}else{0L}
                 volumeBytes=[long]$le.volumeBytes
+                backupPath=if($le.Contains('backupPath')){[string]$le.backupPath}else{''}
                 completedUtc=if($le.Contains('completedUtc')){[string]$le.completedUtc}else{''}
             }
         }

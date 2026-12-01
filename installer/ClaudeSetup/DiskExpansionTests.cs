@@ -1,3 +1,5 @@
+using System.IO;
+
 namespace ClaudeSetup;
 
 internal static class DiskExpansionTests
@@ -236,6 +238,60 @@ internal static class DiskExpansionTests
                 actualCommittedLive with { LastExpansion = staleRecord });
             Assert(!rejected.Completed && rejected.StatusLine.Contains("未确认实际阶段"),
                 "mismatched recovery did not preserve warning state");
+            return Task.CompletedTask;
+        });
+
+        await check("hyperv-disk-expansion-backup-cleanup-guards", () =>
+        {
+            var root = Path.Combine(Path.GetTempPath(), "claudome-backup-guard-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var vmDir = Path.Combine(root, "machines", "VM1", "VM1");
+                var bakDir = Path.Combine(root, "disk-backups", "VM1");
+                Directory.CreateDirectory(vmDir);
+                Directory.CreateDirectory(bakDir);
+                var activeDisk = Path.Combine(vmDir, "Windows11.vhdx");
+                var insideVmBak = Path.Combine(vmDir, "inside.vhdx");
+                var validBak = Path.Combine(bakDir, "Windows11-pre-expand-20261202-000000-abcd1234.vhdx");
+                var nonVhdx = Path.Combine(bakDir, "notes.txt");
+                File.WriteAllText(activeDisk, "active");
+                File.WriteAllText(insideVmBak, "inside");
+                File.WriteAllText(validBak, "backup");
+                File.WriteAllText(nonVhdx, "txt");
+
+                const string vmId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+                const string diskId = "11111111-2222-3333-4444-555555555555";
+                const long from = 80 * DiskExpansionLimits.GiB;
+                const long to = 90 * DiskExpansionLimits.GiB;
+                const long prePart = from - (300 * DiskExpansionLimits.MiB);
+                const long expandedC = to - (300 * DiskExpansionLimits.MiB);
+
+                var rec = new DiskExpansionCompletedRecord(vmId, activeDisk, diskId, from, to, expandedC,
+                    "2026-12-02T00:00:00Z", prePart, expandedC, validBak);
+                var committed = new DiskExpansionPreview(
+                    "Running", activeDisk, diskId, to, 100 * DiskExpansionLimits.GiB, to, 0,
+                    Pending: false, VolumePending: false, LeaveOff: false,
+                    GuestVolumeKnown: true, GuestVolumeBytes: expandedC, GuestPartitionBytes: expandedC,
+                    VmId: vmId, ConfirmedDiskBytes: to, LastExpansion: rec);
+
+                Assert(DiskExpansionLimits.CanDeleteCompletedBackup(committed, root, "VM1", out var resolved) &&
+                    string.Equals(resolved, Path.GetFullPath(validBak), StringComparison.OrdinalIgnoreCase),
+                    "valid completed backup was rejected");
+                Assert(!DiskExpansionLimits.CanDeleteCompletedBackup(committed with { Pending = true }, root, "VM1", out _),
+                    "pending expansion allowed backup deletion");
+                Assert(!DiskExpansionLimits.CanDeleteCompletedBackup(committed with { LastExpansion = rec with { BackupPath = activeDisk } }, root, "VM1", out _),
+                    "active disk was allowed for deletion");
+                Assert(!DiskExpansionLimits.CanDeleteCompletedBackup(committed with { LastExpansion = rec with { BackupPath = insideVmBak } }, root, "VM1", out _),
+                    "file inside VM directory was allowed for deletion");
+                Assert(!DiskExpansionLimits.CanDeleteCompletedBackup(committed with { LastExpansion = rec with { BackupPath = nonVhdx } }, root, "VM1", out _),
+                    "non-vhdx file was allowed for deletion");
+                Assert(!DiskExpansionLimits.CanDeleteCompletedBackup(committed with { LastExpansion = rec with { BackupPath = Path.Combine(bakDir, "missing.vhdx") } }, root, "VM1", out _),
+                    "missing file was allowed for deletion");
+            }
+            finally
+            {
+                if (Directory.Exists(root)) try { Directory.Delete(root, true); } catch { }
+            }
             return Task.CompletedTask;
         });
     }

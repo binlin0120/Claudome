@@ -1381,7 +1381,11 @@ public sealed partial class SetupWindow
             var resume3Texts = string.Join(" ", LogicalDescendants<TextBlock>((DependencyObject)resume3Dialog.Content).Select(t => t.Text));
             var resume3Confirm = LogicalDescendants<Button>((DependencyObject)resume3Dialog.Content).FirstOrDefault(b => (string?)b.Content == "确认并继续本次扩容");
 
-            // Reopen after committed expansion: displays verified last expansion record cleanly.
+            // Reopen after committed expansion: displays verified last expansion record and backup cleanup button when backup exists.
+            var fakeBackupDir = Path.Combine(directory, "disk-backups", "Claude-VM");
+            Directory.CreateDirectory(fakeBackupDir);
+            var fakeBackupFile = Path.Combine(fakeBackupDir, "Windows11-pre-expand-20261202-000000-fixture1.vhdx");
+            File.WriteAllText(fakeBackupFile, "fixture-backup");
             var committedPreview = normalPreview with
             {
                 VhdBytes = 120 * gib,
@@ -1389,10 +1393,11 @@ public sealed partial class SetupWindow
                 ConfirmedDiskBytes = 120 * gib,
                 GuestVolumeBytes = expandedC,
                 GuestPartitionBytes = expandedC,
-                LastExpansion = new DiskExpansionCompletedRecord(vmId, diskPath, diskId, 80 * gib, 120 * gib, expandedC, "2026-12-01T12:00:00Z", preC, expandedC)
+                LastExpansion = new DiskExpansionCompletedRecord(vmId, diskPath, diskId, 80 * gib, 120 * gib, expandedC, "2026-12-01T12:00:00Z", preC, expandedC, fakeBackupFile)
             };
-            var committedDialog = BuildDiskExpansionDialog("Claude-VM", committedPreview, "fixture-secret", out _, out _, out _);
+            var committedDialog = BuildDiskExpansionDialog("Claude-VM", committedPreview, "fixture-secret", out _, out _, out _, directory);
             var committedTexts = string.Join(" ", LogicalDescendants<TextBlock>((DependencyObject)committedDialog.Content).Select(t => t.Text));
+            var committedCleanupBtn = LogicalDescendants<Button>((DependencyObject)committedDialog.Content).FirstOrDefault(b => (string?)b.Content == "清理上次扩容离线备份…");
 
             // Reopen after committed expansion when current probe reports EXPAND_LAYOUT: preserves history and blocks further expansion.
             var committedLayoutBlocked = committedPreview with
@@ -1427,11 +1432,13 @@ public sealed partial class SetupWindow
                 resume3Confirm is { IsEnabled: true } && getTarget3() == 120 * gib &&
                 resume3Texts.Contains("待核验") && resume3Texts.Contains("80 GiB → 120 GiB") && !resume3Texts.Contains("119.71") && !resume3Texts.Contains("159.71") &&
                 committedTexts.Contains("上次已完成扩容：80 GiB → 120 GiB") && committedTexts.Contains("119.71 GiB") &&
+                committedCleanupBtn is { IsEnabled: true } &&
                 committedBlockedConfirm is { IsEnabled: false } &&
                 committedBlockedTexts.Contains("上次已完成扩容：80 GiB → 120 GiB") && committedBlockedTexts.Contains("恢复分区") &&
                 blockedConfirm is { IsEnabled: false } && blockedTexts.Contains("恢复分区");
             if (!diskExpandUiOk) failed++;
             rows.Add(new { name = "hyperv-disk-expansion-dialog-renders-all-resume-committed-and-blocker-states", passed = diskExpandUiOk });
+            try { Directory.Delete(Path.Combine(directory, "disk-backups"), true); } catch { }
         }
 
         Directory.Delete(autoRestoreDir, true);

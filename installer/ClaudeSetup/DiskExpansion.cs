@@ -14,7 +14,8 @@ internal record DiskExpansionCompletedRecord(
     long VolumeBytes,
     string CompletedUtc = "",
     long PrePartitionBytes = 0,
-    long PartitionBytes = 0);
+    long PartitionBytes = 0,
+    string BackupPath = "");
 
 internal record DiskExpansionPreview(
     string State,
@@ -253,6 +254,49 @@ internal static class DiskExpansionLimits
 
     internal static string Capacity(long size) => $"{(double)size / GiB:0.##} GiB";
 
+    internal static bool CanDeleteCompletedBackup(DiskExpansionPreview data, string? taskRoot, string vmName, out string fullBackupPath)
+    {
+        fullBackupPath = "";
+        if (data.Pending || data.VolumePending || data.LastExpansion is not { } last)
+            return false;
+        if (last.From <= 0 || last.To <= last.From || last.VolumeBytes <= 0 ||
+            !string.Equals(last.DiskId, data.DiskId, StringComparison.OrdinalIgnoreCase) ||
+            last.To != data.VhdBytes ||
+            (data.ConfirmedDiskBytes > 0 && last.To != data.ConfirmedDiskBytes))
+            return false;
+        if (string.IsNullOrWhiteSpace(last.BackupPath) ||
+            !string.Equals(Path.GetExtension(last.BackupPath), ".vhdx", StringComparison.OrdinalIgnoreCase))
+            return false;
+        try
+        {
+            if (!Path.IsPathFullyQualified(last.BackupPath) || last.BackupPath.StartsWith(@"\\", StringComparison.Ordinal))
+                return false;
+            var full = Path.GetFullPath(last.BackupPath);
+            if (!File.Exists(full)) return false;
+            var attrs = File.GetAttributes(full);
+            if (attrs.HasFlag(FileAttributes.Directory) || attrs.HasFlag(FileAttributes.ReparsePoint))
+                return false;
+            if (!string.IsNullOrWhiteSpace(data.DiskPath))
+            {
+                var activeFull = Path.GetFullPath(data.DiskPath);
+                if (string.Equals(full, activeFull, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                var diskDir = (Path.GetDirectoryName(activeFull) ?? "").TrimEnd('\\') + @"\";
+                if (diskDir.Length > 1 && full.StartsWith(diskDir, StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            if (!string.IsNullOrWhiteSpace(taskRoot) && !string.IsNullOrWhiteSpace(vmName))
+            {
+                var vmDir = Path.GetFullPath(Path.Combine(taskRoot, "machines", vmName)).TrimEnd('\\') + @"\";
+                if (full.StartsWith(vmDir, StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            fullBackupPath = full;
+            return true;
+        }
+        catch { return false; }
+    }
+
     internal static string? DescribeGuestBlocker(string? blocker) => blocker switch
     {
         "EXPAND_LAYOUT" => "预检发现来宾 C 盘布局不符合首版扩容要求（例如 C 盘后存在恢复分区或其他阻挡分区、多块磁盘或非 GPT/NTFS）。本程序不会自动移动或删除分区。",
@@ -354,6 +398,56 @@ public sealed partial class SetupWindow
             $"当前 VHDX 容量：{DiskExpansionLimits.Capacity(data.VhdBytes)} · 宿主卷剩余：{DiskExpansionLimits.Capacity(data.FreeBytes)}\n" +
             $"当前来宾 C 盘：{currentC}{lastSummary}",
             13, false));
+
+        if (DiskExpansionLimits.CanDeleteCompletedBackup(data, taskRoot, vmName, out var completedBackupPath))
+        {
+            var backupSizeBytes = new FileInfo(completedBackupPath).Length;
+            var cleanupStatus = Text(
+                $"检测到上次扩容前的离线备份：{completedBackupPath}（约 {DiskExpansionLimits.Capacity(backupSizeBytes)}）",
+                12);
+            Button? cleanupButton = null;
+            cleanupButton = Action("清理上次扩容离线备份…", (_, _) =>
+            {
+                if (!DiskExpansionLimits.CanDeleteCompletedBackup(data, taskRoot, vmName, out var verifiedPath))
+                {
+                    cleanupStatus.Text = "未找到可清理的上次扩容离线备份（可能已被移动或删除）。";
+                    if (cleanupButton is not null) cleanupButton.IsEnabled = false;
+                    return;
+                }
+                var sizeNow = new FileInfo(verifiedPath).Length;
+                var answer = MessageBox.Show(
+                    dialog,
+                    $"请先确认扩容后的虚拟机已正常启动且文件和软件均可用。删除后无法通过该备份回退。\n\n" +
+                    $"备份文件：{verifiedPath}\n" +
+                    $"文件大小：约 {DiskExpansionLimits.Capacity(sizeNow)}\n\n" +
+                    "是否永久删除这份扩容前离线备份？",
+                    dialog.Title,
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning,
+                    MessageBoxResult.No);
+                if (answer != MessageBoxResult.Yes) return;
+                try
+                {
+                    File.Delete(verifiedPath);
+                    try
+                    {
+                        var parentDir = Path.GetDirectoryName(verifiedPath);
+                        if (!string.IsNullOrWhiteSpace(parentDir) && Directory.Exists(parentDir) &&
+                            !Directory.EnumerateFileSystemEntries(parentDir).Any())
+                            Directory.Delete(parentDir, recursive: false);
+                    }
+                    catch { /* Best-effort removal of empty backup directory only. */ }
+                    cleanupStatus.Text = $"已清理上次扩容离线备份，释放约 {DiskExpansionLimits.Capacity(sizeNow)} 空间。";
+                    if (cleanupButton is not null) cleanupButton.IsEnabled = false;
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(dialog, "清理离线备份失败（可能被其他程序占用）：\n" + Redaction.SafeError(ex), dialog.Title);
+                }
+            });
+            panel.Children.Add(cleanupStatus);
+            panel.Children.Add(cleanupButton);
+        }
 
         if (commitReady)
         {
