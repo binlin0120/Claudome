@@ -524,6 +524,15 @@ public sealed partial class SetupWindow
                     hyperVDesktopMode = HyperVDesktopMode.None;
                     hyperVRdpHost.View.Visibility = Visibility.Collapsed;
                     if (consoleFrame is not null) consoleFrame.Background = Surface;
+                    if (diskExpansionActive)
+                    {
+                        var progressNote = string.IsNullOrWhiteSpace(diskExpansionProgressText)
+                            ? "系统盘扩容进行中，虚拟机已按计划暂时关机，完成后将自动重连桌面…"
+                            : diskExpansionProgressText + "（虚拟机已按计划暂时关机，完成后将自动重连桌面）";
+                        SetDesktopConnectionStatus(progressNote);
+                        UpdateDesktopActivity();
+                        return;
+                    }
                     var detail = string.IsNullOrWhiteSpace(desc) ? $"连接码 {code}" : desc;
                     SetDesktopConnectionStatus($"B 路线桌面连接已断开（{detail}）。可点击「重新连接桌面」或「回退原生控制台 (VMConnect)」。");
                     UpdateDesktopActivity();

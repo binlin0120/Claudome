@@ -265,6 +265,7 @@ internal static class DiskExpansionLimits
 public sealed partial class SetupWindow
 {
     private bool diskExpansionActive;
+    private string diskExpansionProgressText = "";
 
     private string? ResolveExpansionPreviewPassword(SessionState target)
     {
@@ -647,27 +648,45 @@ public sealed partial class SetupWindow
         busy = true;
         diskExpansionActive = true;
         autoConnectDesktop = false;
-        SetDesktopConnectionStatus(useAutoBackup
-            ? "正在核对、自动创建离线备份并扩容系统盘（备份大盘约需数分钟，请勿同时操作这台虚拟机）…"
-            : "正在核对并扩容系统盘，请勿同时操作这台虚拟机…");
+        void ReportDiskExpansionProgress(string message, int? percent)
+        {
+            if (string.IsNullOrWhiteSpace(message)) return;
+            diskExpansionProgressText = message;
+            progress.IsIndeterminate = percent is null;
+            if (percent is int pct) progress.Value = Math.Clamp(pct, 0, 100);
+            var formatted = percent is int v ? $"{message}（{v}%）" : message;
+            SetDesktopConnectionStatus(formatted);
+            RecordTaskActivity(formatted);
+        }
+        ReportDiskExpansionProgress(
+            useAutoBackup
+                ? "步骤 1/5：正在核对虚拟机与自动备份前提（请勿同时操作这台虚拟机）…"
+                : "步骤 1/5：正在核对虚拟机与原盘状态（请勿同时操作这台虚拟机）…",
+            3);
         try
         {
             using var workspaceLock = WorkspaceLock.Acquire(original);
             await using var backend = new HyperV();
-            var result = await backend.ExpandDisk(original, password, data, selected, backupPath, CancellationToken.None, useAutoBackup, backupDirectory);
-            SetDesktopConnectionStatus("已完成系统盘扩容，并回读确认原 VHDX 与来宾 C 盘容量。");
+            var result = await backend.ExpandDisk(
+                original, password, data, selected, backupPath, CancellationToken.None, useAutoBackup, backupDirectory,
+                (msg, pct) => Dispatcher.InvokeAsync(() =>
+                {
+                    if (diskExpansionActive) ReportDiskExpansionProgress(msg, pct);
+                }));
+            ReportDiskExpansionProgress("已完成系统盘扩容，并回读确认原 VHDX 与来宾 C 盘容量。", 100);
             var backupSummary = string.IsNullOrWhiteSpace(result.BackupPath)
                 ? ""
                 : $"\n扩容前离线备份：{result.BackupPath}\n（进入桌面确认文件与软件均正常后，可直接删除该备份释放空间）";
+            var reconnectNote = !data.LeaveOff ? "\n点击「确定」后将自动重新连接虚拟机桌面。" : "";
             Notice(
                 $"系统盘扩容已完成。\n" +
                 $"原 VHDX 容量：{DiskExpansionLimits.Capacity(result.VhdBytes)}\n" +
                 $"来宾 C 盘容量：{DiskExpansionLimits.Capacity(result.VolumeBytes)}\n" +
-                $"原盘路径：{result.DiskPath}{backupSummary}");
+                $"原盘路径：{result.DiskPath}{backupSummary}{reconnectNote}");
         }
         catch (Exception ex)
         {
-            SetDesktopConnectionStatus("系统盘扩容响应中断，正在通过只读回读核对实际阶段…");
+            ReportDiskExpansionProgress("系统盘扩容响应中断，正在通过只读回读核对实际阶段…", null);
             DiskExpansionFailureOutcome? outcome = null;
             try
             {
@@ -679,21 +698,27 @@ public sealed partial class SetupWindow
             catch { /* Keep original error if follow-up readback fails. */ }
             if (outcome is { Completed: true })
             {
-                SetDesktopConnectionStatus(outcome.StatusLine);
-                Notice(outcome.DetailMessage);
+                ReportDiskExpansionProgress(outcome.StatusLine, 100);
+                var reconnectNote = !data.LeaveOff ? "\n点击「确定」后将自动重新连接虚拟机桌面。" : "";
+                Notice(outcome.DetailMessage + reconnectNote);
             }
             else
             {
                 var status = outcome?.StatusLine ?? "未确认实际阶段；请重开「扩容系统盘」核对，不要手动再次叠加容量。";
                 SetDesktopConnectionStatus(status);
+                RecordTaskActivity(status);
                 Notice(status + "\n\n" + Redaction.SafeError(ex));
             }
         }
         finally
         {
             diskExpansionActive = false;
+            diskExpansionProgressText = "";
+            progress.IsIndeterminate = false;
+            progress.Value = 0;
             autoConnectDesktop = autoConnect && !data.LeaveOff && !closeAfterPause;
             busy = false;
+            RecordTaskActivity("");
             CompleteCloseAfterPause();
         }
     }

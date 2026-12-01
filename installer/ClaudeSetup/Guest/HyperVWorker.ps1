@@ -1139,12 +1139,41 @@ function Assert-DiskExpansionAutoBackupSpace($Target,$BackupInfo,[long]$From,[lo
         if($diskVol.free -lt (($To-$From)+512MB) -or $BackupInfo.volume.free -lt ($fileBytes+512MB)){throw 'EXPAND_HOST_SPACE'}
     }
 }
+function Send-DiskExpansionProgress([string]$Stage,[string]$Message,$Percent=$null) {
+    if($null -ne $Percent){$Percent=[math]::Max(0,[math]::Min(100,[int]$Percent))}
+    if($writer){$writer.WriteLine((@{event='disk-expansion-progress';stage=$Stage;message=$Message;percent=$Percent} | ConvertTo-Json -Compress))}
+}
 function New-DiskExpansionAutoBackup($Target,$BackupInfo,[long]$From,[long]$To) {
     Assert-DiskExpansionAutoBackupSpace $Target $BackupInfo $From $To
     $null=[IO.Directory]::CreateDirectory($BackupInfo.dir)
     $dest=Join-Path $BackupInfo.dir ('Windows11-pre-expand-'+[datetime]::Now.ToString('yyyyMMdd-HHmmss')+'.vhdx')
     try {
-        Copy-Item -LiteralPath $Target.disk -Destination $dest -ErrorAction Stop
+        $total=[long]([IO.FileInfo]::new($Target.disk)).Length
+        $totalGib=[math]::Round($total/1GB,2)
+        Send-DiskExpansionProgress 'backup' ("步骤 3/5：正在自动创建离线备份（0 / $totalGib GiB，0%）…") 25
+        $buf=New-Object byte[] (4*1024*1024)
+        $copied=0L
+        $lastReport=[Diagnostics.Stopwatch]::StartNew()
+        $srcStream=[IO.File]::Open($Target.disk,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+        try {
+            $dstStream=[IO.File]::Open($dest,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+            try {
+                while(($read=$srcStream.Read($buf,0,$buf.Length)) -gt 0) {
+                    $dstStream.Write($buf,0,$read)
+                    $copied+=$read
+                    if($total -gt 0 -and $lastReport.ElapsedMilliseconds -ge 900) {
+                        $ratio=[math]::Min(1.0,[double]$copied/[double]$total)
+                        $copyPct=[int][math]::Round($ratio*100)
+                        $overallPct=25+[int][math]::Round($ratio*43)
+                        $copiedGib=[math]::Round($copied/1GB,2)
+                        Send-DiskExpansionProgress 'backup' ("步骤 3/5：正在自动创建离线备份（$copiedGib / $totalGib GiB，$copyPct%）…") $overallPct
+                        $lastReport.Restart()
+                    }
+                }
+                $dstStream.Flush($true)
+            } finally { $dstStream.Dispose() }
+        } finally { $srcStream.Dispose() }
+        Send-DiskExpansionProgress 'verify-backup' '步骤 3/5：离线备份已复制，正在执行 Test-VHD 完整性校验…' 72
         Assert-DiskExpansionBackup $Target $dest $From $To
         return $dest
     } catch {
@@ -1331,6 +1360,7 @@ function Invoke-TaskDiskExpansion($Data) {
         $startedDuringOperation=$false
         try {
             if($initial.vhd.Size -eq $from){
+                Send-DiskExpansionProgress 'preflight' '步骤 1/5：正在核对虚拟机、宿主空间与备份前提…' 5
                 $backupInfo=$null
                 if($autoBackup){
                     $backupInfo=Resolve-DiskExpansionAutoBackupDir $initial $Data
@@ -1340,10 +1370,13 @@ function Invoke-TaskDiskExpansion($Data) {
                 }
                 Assert-ExpansionDiskNotShared $initial
                 if($initial.vm.State -eq 'Off'){
+                    Send-DiskExpansionProgress 'preflight-boot' '步骤 1/5：正在启动虚拟机以核验来宾 C 盘布局…' 10
                     Start-VM -VM $initial.vm | Out-Null
                     $startedDuringOperation=$true
                 }
+                Send-DiskExpansionProgress 'guest-preflight' '步骤 1/5：正在核验来宾 C 盘布局（如存在 Win11 默认未保护加密将自动无损解密）…' 14
                 $guest=Invoke-DiskExpansionGuest $Data $from $r $false $(if($startedDuringOperation){20}else{3}) $true
+                Send-DiskExpansionProgress 'shutdown' '步骤 2/5：来宾核验通过，正在正常关机准备扩盘…' 22
                 Stop-DiskExpansionVm (Target-VM $Data)
                 $target=Get-DiskExpansionTarget $Data
                 if($target.vm.State -ne 'Off' -or $target.disk -ne $initial.disk -or [string]$target.vhd.DiskIdentifier -ne $Data.diskId -or $target.vhd.Size -ne $from -or
@@ -1351,6 +1384,7 @@ function Invoke-TaskDiskExpansion($Data) {
                 if($autoBackup){
                     $effectiveBackupPath=New-DiskExpansionAutoBackup $target $backupInfo $from $to
                 } else {
+                    Send-DiskExpansionProgress 'verify-backup' '步骤 3/5：正在校验所选离线备份完整性（Test-VHD）…' 70
                     Assert-DiskExpansionBackup $target ([string]$Data.backupPath) $from $to
                     $effectiveBackupPath=[string]$Data.backupPath
                 }
@@ -1363,6 +1397,7 @@ function Invoke-TaskDiskExpansion($Data) {
                     Save-DiskExpansionCheckpoint $target
                 }
                 $script:hypervSubstage='resize-vhd'
+                Send-DiskExpansionProgress 'resize-vhd' ('步骤 4/5：正在原地扩大原 VHDX 至 '+[math]::Round($to/1GB,0)+' GiB…') 78
                 try { Resize-VHD -Path $target.disk -SizeBytes $to -Confirm:$false -ErrorAction Stop } catch { throw 'EXPAND_VHD' }
             }
             $target=Get-DiskExpansionTarget $Data
@@ -1370,18 +1405,27 @@ function Invoke-TaskDiskExpansion($Data) {
             $r=$target.pending
             $r.stage='disk-expanded'
             Save-DiskExpansionCheckpoint $target
-            if($target.vm.State -eq 'Off'){Start-VM -VM $target.vm | Out-Null; $startedDuringOperation=$true}
+            if($target.vm.State -eq 'Off'){
+                Send-DiskExpansionProgress 'boot' '步骤 5/5：原 VHDX 已扩大，正在重新启动虚拟机…' 84
+                Start-VM -VM $target.vm | Out-Null; $startedDuringOperation=$true
+            }
             $script:hypervSubstage='expand-system-volume'
+            Send-DiskExpansionProgress 'expand-guest' '步骤 5/5：正在扩展来宾 C 盘并回读核验容量…' 92
             $guest=Invoke-DiskExpansionGuest $Data $to $r $true 20
-            if($leaveOff){Stop-DiskExpansionVm (Target-VM $Data)}
+            if($leaveOff){
+                Send-DiskExpansionProgress 'restore-off' '步骤 5/5：正在按原状态正常关机…' 96
+                Stop-DiskExpansionVm (Target-VM $Data)
+            }
             $verified=Get-DiskExpansionTarget $Data
             if($verified.vhd.Size -ne $to -or $verified.disk -ne $initial.disk -or [string]$verified.vhd.DiskIdentifier -ne $Data.diskId -or
                 !$verified.pending -or [long]$verified.pending.to -ne $to -or [long]$verified.pending.from -ne $from){throw 'EXPAND_CHANGED'}
+            Send-DiskExpansionProgress 'commit' '步骤 5/5：正在写入完成记录…' 99
             $finalBackupPath=if($verified.pending.Contains('backupPath')){[string]$verified.pending.backupPath}else{$effectiveBackupPath}
             $verified.checkpoint['confirmedDiskBytes']=$to
             $verified.checkpoint['lastDiskExpansion']=@{schema=1;vmId=[string]$id;diskPath=$verified.disk;diskId=[string]$verified.vhd.DiskIdentifier;from=$from;to=$to;prePartitionBytes=[long]$verified.pending.partitionBytes;partitionBytes=[long]$guest.partitionBytes;volumeBytes=[long]$guest.volumeBytes;backupPath=$finalBackupPath;completedUtc=[datetime]::UtcNow.ToString('o')}
             $null=$verified.checkpoint.Remove('diskExpansion')
             Save-DiskExpansionCheckpoint $verified
+            Send-DiskExpansionProgress 'done' '已完成系统盘扩容。' 100
             return @{vhdBytes=$to;volumeBytes=[long]$guest.volumeBytes;diskPath=$verified.disk;state=[string]$verified.vm.State;backupPath=$finalBackupPath}
         } catch {
             if($startedDuringOperation -and $leaveOff){try{Stop-DiskExpansionVm (Target-VM $Data)}catch{}}

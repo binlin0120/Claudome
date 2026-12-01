@@ -62,6 +62,7 @@ public sealed class HyperV : IVmBackend
     private HyperV? recoveryChannel;
     private string? activeRecoveryPipeName;
     private readonly IProgress<InstallationProgress>? progress;
+    private Action<string, int?>? diskExpansionProgress;
     internal TimeSpan LaunchVerifierTimeout { get; set; } = TimeSpan.FromSeconds(8);
     internal TimeSpan SpawnerAttachTimeout { get; set; } = TimeSpan.FromSeconds(6);
     internal TimeSpan? OuterLaunchWaitOverride { get; set; }
@@ -824,7 +825,17 @@ public sealed class HyperV : IVmBackend
                 break;
             }
             using (result) {
-                if (kind.GetString() != "install-progress" || operation is not ("windows" or "cleanup-recovery")) throw new SetupException("安装进度与当前操作不符。");
+                var eventKind = kind.GetString();
+                if (eventKind == "disk-expansion-progress" && operation == "disk-expansion-apply")
+                {
+                    var message = result.RootElement.TryGetProperty("message", out var mp) && mp.ValueKind == JsonValueKind.String
+                        ? mp.GetString() ?? "" : "";
+                    int? percent = result.RootElement.TryGetProperty("percent", out var pp) && pp.ValueKind == JsonValueKind.Number
+                        ? pp.GetInt32() : null;
+                    diskExpansionProgress?.Invoke(message, percent);
+                    continue;
+                }
+                if (eventKind != "install-progress" || operation is not ("windows" or "cleanup-recovery")) throw new SetupException("安装进度与当前操作不符。");
                 progress?.Report(InstallationProgress.FromWorker(result.RootElement));
             }
         }
@@ -1013,13 +1024,21 @@ public sealed class HyperV : IVmBackend
         DiskExpansionCall<DiskExpansionPreview>(target, "disk-expansion-inspect",
             new { vmId = target.VmId, password = string.IsNullOrEmpty(guestPassword) ? null : guestPassword }, token);
 
-    internal Task<DiskExpansionResult> ExpandDisk(SessionState target, string password, DiskExpansionPreview preview,
-        long targetBytes, string backupPath, CancellationToken token, bool autoBackup = false, string backupDirectory = "") =>
-        DiskExpansionCall<DiskExpansionResult>(target, "disk-expansion-apply", new
+    internal async Task<DiskExpansionResult> ExpandDisk(SessionState target, string password, DiskExpansionPreview preview,
+        long targetBytes, string backupPath, CancellationToken token, bool autoBackup = false, string backupDirectory = "",
+        Action<string, int?>? onProgress = null)
+    {
+        diskExpansionProgress = onProgress;
+        try
         {
-            vmId = target.VmId, password, preview.FromBytes, targetBytes, preview.DiskId, preview.DiskPath,
-            preview.LeaveOff, initialState = preview.State, backupPath, autoBackup, backupDirectory
-        }, token);
+            return await DiskExpansionCall<DiskExpansionResult>(target, "disk-expansion-apply", new
+            {
+                vmId = target.VmId, password, preview.FromBytes, targetBytes, preview.DiskId, preview.DiskPath,
+                preview.LeaveOff, initialState = preview.State, backupPath, autoBackup, backupDirectory
+            }, token);
+        }
+        finally { diskExpansionProgress = null; }
+    }
 
     private async Task<T> DiskExpansionCall<T>(SessionState target, string operation, object data, CancellationToken token)
     {

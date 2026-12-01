@@ -6,7 +6,7 @@ $workerPath=Join-Path $PSScriptRoot '..\ClaudeSetup\Guest\HyperVWorker.ps1'
 $ast=[Management.Automation.Language.Parser]::ParseFile($workerPath,[ref]$tokens,[ref]$errors)
 if($errors.Count){throw 'WORKER_PARSE_FAILED'}
 foreach($name in @('Assert-LocalPath','Assert-InstallDiskPath','Assert-InstallDrives','Test-OwnedVmMarker','Test-WindowsDiskCapacity','Confirm-WindowsDisk',
-    'Get-DiskExpansionTarget','Test-DiskExpansionGuestReached','Get-DiskExpansionReport','Resolve-DiskExpansionAutoBackupDir','Assert-DiskExpansionAutoBackupSpace','New-DiskExpansionAutoBackup','Assert-DiskExpansionBackup','Assert-ExpansionDiskNotShared','Save-DiskExpansionCheckpoint','Invoke-TaskDiskExpansion','Get-WindowsInstallDiagnostics','Get-WindowsInstallProbe')) {
+    'Get-DiskExpansionTarget','Test-DiskExpansionGuestReached','Get-DiskExpansionReport','Resolve-DiskExpansionAutoBackupDir','Assert-DiskExpansionAutoBackupSpace','Send-DiskExpansionProgress','New-DiskExpansionAutoBackup','Assert-DiskExpansionBackup','Assert-ExpansionDiskNotShared','Save-DiskExpansionCheckpoint','Invoke-TaskDiskExpansion','Get-WindowsInstallDiagnostics','Get-WindowsInstallProbe')) {
     $definition=$ast.Find({param($a)$a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name},$true)
     if(-not $definition){throw ('MISSING_PRODUCTION_FUNCTION '+$name)}
     . ([scriptblock]::Create($definition.Extent.Text))
@@ -156,12 +156,18 @@ Check 'expand-auto-backup-creates-verifies-and-records-path' {
     # Auto backup directory inside VM folder must be rejected before stopping VM.
     $script:free=150GB; $d.backupDirectory=(Split-Path -Parent $vm.Path)
     Reject 'EXPAND_BACKUP' { Apply }; No-Vhd-Edit; Assert ($stops -eq 0) 'VM stopped despite invalid auto-backup directory'
-    # With default task-root disk-backups\<VmName> and sufficient space, auto backup creates, verifies, and records backup path.
+    # With default task-root disk-backups\<VmName> and sufficient space, auto backup creates, verifies, emits progress events, and records backup path.
     $d.backupDirectory=''
-    $result=Apply; $c=Read-C
+    $script:progressLines=[Collections.Generic.List[string]]::new()
+    $script:writer=[pscustomobject]@{}
+    $script:writer | Add-Member -MemberType ScriptMethod -Name WriteLine -Value { param([string]$line) $script:progressLines.Add($line) }
+    try { $result=Apply } finally { $script:writer=$null }
+    $c=Read-C
     Assert ($mutations -eq 1 -and $result.vhdBytes -eq 120GB -and $result.volumeBytes -gt 119GB) 'auto-backup expansion failed'
     Assert (-not [string]::IsNullOrWhiteSpace($result.backupPath) -and [IO.File]::Exists($result.backupPath) -and $result.backupPath -like '*\disk-backups\FixtureVM\Windows11-pre-expand-*.vhdx') 'auto-backup file missing or wrong path'
     Assert ($c.lastDiskExpansion.backupPath -eq $result.backupPath) 'auto-backup path not recorded in lastDiskExpansion'
+    $events=@($script:progressLines | ForEach-Object { $_ | ConvertFrom-Json })
+    Assert ($events.Count -ge 7 -and ($events | Where-Object { $_.event -eq 'disk-expansion-progress' -and $_.stage -eq 'backup' }).Count -ge 1 -and ($events[-1].percent -eq 100)) 'missing real-time disk-expansion-progress events'
 }
 Check 'expand-after-vhd-crash-reopens-and-never-adds-again' {
     $script:failure='after-vhd';Reject 'EXPAND_VHD' {Apply}
