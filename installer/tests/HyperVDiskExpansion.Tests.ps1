@@ -6,7 +6,7 @@ $workerPath=Join-Path $PSScriptRoot '..\ClaudeSetup\Guest\HyperVWorker.ps1'
 $ast=[Management.Automation.Language.Parser]::ParseFile($workerPath,[ref]$tokens,[ref]$errors)
 if($errors.Count){throw 'WORKER_PARSE_FAILED'}
 foreach($name in @('Assert-LocalPath','Assert-InstallDiskPath','Assert-InstallDrives','Test-OwnedVmMarker','Test-WindowsDiskCapacity','Confirm-WindowsDisk',
-    'Get-DiskExpansionTarget','Test-DiskExpansionGuestReached','Get-DiskExpansionReport','Resolve-DiskExpansionAutoBackupDir','Assert-DiskExpansionAutoBackupSpace','Send-DiskExpansionProgress','New-DiskExpansionBackupCandidatePath','New-DiskExpansionAutoBackup','Assert-DiskExpansionBackup','Assert-ExpansionDiskNotShared','Save-DiskExpansionCheckpoint','Invoke-TaskDiskExpansion','Get-WindowsInstallDiagnostics','Get-WindowsInstallProbe')) {
+    'Get-DiskExpansionTarget','Test-DiskExpansionGuestReached','Get-DiskExpansionReport','Resolve-DiskExpansionAutoBackupDir','Assert-DiskExpansionAutoBackupSpace','Send-DiskExpansionProgress','New-DiskExpansionBackupCandidatePath','New-DiskExpansionAutoBackup','Ensure-DiskExpansionNativeHelper','Get-DiskExpansionBackupIdentity','Test-DiskExpansionBackupPathBoundary','Test-DiskExpansionBackupReferenced','Test-DiskExpansionBackupCleanupEligible','Assert-DiskExpansionBackup','Assert-ExpansionDiskNotShared','Save-DiskExpansionCheckpoint','Invoke-TaskDiskExpansion','Invoke-TaskDiskExpansionDeleteBackup','Get-WindowsInstallDiagnostics','Get-WindowsInstallProbe')) {
     $definition=$ast.Find({param($a)$a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name},$true)
     if(-not $definition){throw ('MISSING_PRODUCTION_FUNCTION '+$name)}
     . ([scriptblock]::Create($definition.Extent.Text))
@@ -33,22 +33,25 @@ function Fixture {
     $script:journal=Join-Path $path '.windows-install.json'
     @{schema=1;vmId=[string]$vm.Id;workspaceId=$o.WorkspaceId;isoSha256=$o.IsoSha256;imageIndex=6;userName=$o.UserName;diskGb=80;diskPath=$disk;diskId=[string]$vhd.DiskIdentifier;phase='ready';preservedDisks=@()} | ConvertTo-Json | Set-Content -LiteralPath $journal
     $script:d=@{vmId=[string]$vm.Id;diskId=[string]$vhd.DiskIdentifier;diskPath=$disk;initialState='Running';fromBytes=80GB;targetBytes=120GB;leaveOff=$false;backupPath=$backup;password='not-a-real-credential'}
-    $script:snap=$false;$script:encrypted=$false;$script:nic=$false;$script:free=100GB;$script:badBackup=$false;$script:sameVolumeBackup=$false;$script:failure='';$script:mutations=0;$script:starts=0;$script:stops=0;$script:guestEdits=0;$script:shared=$false;$script:guestAlreadyExpanded=$false;$script:guestUnreadable=$false;$script:lostCommitResponse=$false;$script:defaultEncrypted=$false;$script:decryptCalls=0;$script:orderLog=[Collections.Generic.List[string]]::new()
+    $script:snap=$false;$script:encrypted=$false;$script:nic=$false;$script:free=100GB;$script:badBackup=$false;$script:sameVolumeBackup=$false;$script:failure='';$script:mutations=0;$script:starts=0;$script:stops=0;$script:guestEdits=0;$script:shared=$false;$script:guestAlreadyExpanded=$false;$script:guestUnreadable=$false;$script:lostCommitResponse=$false;$script:defaultEncrypted=$false;$script:decryptCalls=0;$script:orderLog=[Collections.Generic.List[string]]::new();$script:backupRefPath='';$script:backupAttached=$false
 }
 function Assert($ok,[string]$message='ASSERT_FAILED'){if(-not $ok){throw $message}}
 function Reject([string]$Expected,[scriptblock]$Action){try{& $Action | Out-Null}catch{Assert ($_.Exception.Message -eq $Expected) ('expected '+$Expected+', got '+$_.Exception.Message);return};throw ('expected '+$Expected)}
 function Check([string]$Name,[scriptblock]$Action){try{Fixture;& $Action;$rows.Add(@{name=$Name;passed=$true})}catch{$rows.Add(@{name=$Name;passed=$false;detail=$_.Exception.Message;line=$_.ScriptStackTrace})}}
 function Target-VM($Data){if([string]$Data.vmId -ne [string]$vm.Id){throw 'VM_SCOPE'};$vm}
-function Get-VM {$vm;if($shared){[pscustomobject]@{Id=[guid]::NewGuid()}}}
+function Get-VM {$vm;if($shared -or -not [string]::IsNullOrEmpty($backupRefPath)){[pscustomobject]@{Id=[guid]::NewGuid();Name='OtherVM'}}}
 function Get-VMSnapshot($VM) {if($snap){[pscustomobject]@{Name='Snapshot'}}}
 function Get-VMSecurity($VM) {[pscustomobject]@{Shielded=$encrypted;EncryptStateAndVmMigrationTraffic=$false}}
 function Get-VMNetworkAdapter($VM) {if($nic){'Ordinary NIC'}}
-function Get-VMHardDiskDrive($VM,$VMSnapshot) {[pscustomobject]@{Path=$vhd.Path}}
+function Get-VMHardDiskDrive($VM,$VMSnapshot) {
+    if($VM.Id -ne $script:vm.Id -and -not [string]::IsNullOrEmpty($script:backupRefPath)){ return @([pscustomobject]@{Path=$script:backupRefPath}) }
+    return @([pscustomobject]@{Path=$script:vhd.Path})
+}
 function Get-VHD([string]$Path) {
     if($Path -eq $vhd.Path){return $vhd}
-    if($Path -eq $backupVhd.Path){return $backupVhd}
+    if($Path -eq $backupVhd.Path){$copy=$backupVhd.PSObject.Copy(); $copy.Attached=$backupAttached; return $copy}
     if([IO.File]::Exists($Path) -and $Path -like '*Windows11-pre-expand-*.vhdx'){
-        $copy=$vhd.PSObject.Copy(); $copy.Path=$Path; $copy.Size=80GB; $copy.Attached=$false; return $copy
+        $copy=$vhd.PSObject.Copy(); $copy.Path=$Path; $copy.Size=80GB; $copy.Attached=$backupAttached; return $copy
     }
     throw 'MISSING_VHD'
 }
@@ -200,7 +203,7 @@ Check 'expand-auto-backup-preserves-existing-file-on-name-collision' {
             return (Join-Path $Dir 'Windows11-pre-expand-20261202-000000-unique01.vhdx')
         }
         $created=New-DiskExpansionAutoBackup $target $info 80GB 120GB
-        Assert ($created -ne $existingPath -and [IO.File]::Exists($created)) 'collision did not switch to a unique filename'
+        Assert ($created.path -ne $existingPath -and [IO.File]::Exists($created.path)) 'collision did not switch to a unique filename'
         Assert ([IO.File]::Exists($existingPath) -and (Get-FileHash -LiteralPath $existingPath -Algorithm SHA256).Hash -eq $existingHash) 'existing backup was modified or deleted on collision retry'
         # Case 2: All attempts collide -> rejects with EXPAND_BACKUP and STILL preserves existing file bit-for-bit.
         function script:New-DiskExpansionBackupCandidatePath([string]$Dir,[int]$Attempt) { return $existingPath }
@@ -354,6 +357,105 @@ Check 'expand-guest-scriptblock-decrypts-unprotected-win11-default-and-blocks-re
     $script:convStatus=1; $script:protStatus=0; $script:keyProtectors=@('{11111111-2222-3333-4444-555555555555}'); $script:decryptCalls=0
     Reject 'EXPAND_ENCRYPTED' { & $guestScriptBlock 85899345920 $null $false $true }
     Assert ($script:decryptCalls -eq 0) 'Decrypt was called when key protectors exist'
+}
+Check 'expand-guest-scriptblock-rejects-identity-mismatch-before-decrypt' {
+    $guestDiskGuid='153c85a9-31c6-4d24-94ac-d2eb23a4eef8'
+    $msr1=[pscustomobject]@{DiskNumber=0;PartitionNumber=1;Offset=17408;Size=16759808;IsBoot=$false;IsReadOnly=$false;GptType='{e3c9e316-0b5c-4db8-817d-f92df00215ae}'}
+    $efi =[pscustomobject]@{DiskNumber=0;PartitionNumber=2;Offset=16777216;Size=272629760;IsBoot=$false;IsReadOnly=$false;GptType='{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'}
+    $msr2=[pscustomobject]@{DiskNumber=0;PartitionNumber=3;Offset=289406976;Size=16777216;IsBoot=$false;IsReadOnly=$false;GptType='{e3c9e316-0b5c-4db8-817d-f92df00215ae}'}
+    $cPart=[pscustomobject]@{DiskNumber=0;PartitionNumber=4;Offset=306184192;Size=85592113152;IsBoot=$true;IsReadOnly=$false;GptType='{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'}
+    function Get-Partition($DriveLetter,$DiskNumber){ if($DriveLetter -eq 'C'){return $cPart}; return @($msr1,$efi,$msr2,$cPart) }
+    function Get-Disk($Number){ [pscustomobject]@{Number=0;Size=85899345920;PartitionStyle='GPT';IsBoot=$true;IsSystem=$true;IsOffline=$false;IsReadOnly=$false;Guid="{$guestDiskGuid}"} }
+    function Get-Volume($DriveLetter){ [pscustomobject]@{FileSystem='NTFS';HealthStatus='Healthy';Size=85592109056} }
+    function Get-CimInstance($Namespace,$ClassName,$Filter){ [pscustomobject]@{DriveLetter='C:'} }
+    function Get-PartitionSupportedSize($DiskNumber,$PartitionNumber){ [pscustomobject]@{SizeMin=40GB;SizeMax=85592113152} }
+    function Start-Sleep([int]$Seconds){}
+    $script:convStatus=1; $script:decryptCalls=0; $script:resizePartCalls=0
+    function Resize-Partition($DiskNumber,$PartitionNumber,$Size,[switch]$Confirm){ $script:resizePartCalls++ }
+    function Invoke-CimMethod($InputObject,$MethodName,$Arguments){
+        switch($MethodName){
+            'GetConversionStatus' { return [pscustomobject]@{ReturnValue=0;ConversionStatus=$script:convStatus} }
+            'GetProtectionStatus' { return [pscustomobject]@{ReturnValue=0;ProtectionStatus=0} }
+            'GetLockStatus'       { return [pscustomobject]@{ReturnValue=0;LockStatus=0} }
+            'GetKeyProtectors'    { return [pscustomobject]@{ReturnValue=0;VolumeKeyProtectorID=$null} }
+            'Decrypt'             { $script:decryptCalls++; $script:convStatus=0; return [pscustomobject]@{ReturnValue=0} }
+        }
+    }
+    $goodPlan=@{from=85899345920L;to=128849018880L;guestDiskId="{$guestDiskGuid}";partitionNumber=4L;partitionOffset=306184192L;partitionBytes=85592113152L}
+    # Four identity counterexamples: GUID, partitionNumber, partitionOffset, partitionBytes mismatch -> EXPAND_LAYOUT with Decrypt=0, Resize-VHD=0, Resize-Partition=0.
+    $badPlans=@(
+        ($goodPlan.Clone() | ForEach-Object { $_.guestDiskId='{99999999-31c6-4d24-94ac-d2eb23a4eef8}'; $_ }),
+        ($goodPlan.Clone() | ForEach-Object { $_.partitionNumber=3L; $_ }),
+        ($goodPlan.Clone() | ForEach-Object { $_.partitionOffset=307232768L; $_ }),
+        ($goodPlan.Clone() | ForEach-Object { $_.partitionBytes=85591064576L; $_ })
+    )
+    foreach($bp in $badPlans) {
+        $script:convStatus=1; $script:decryptCalls=0; $script:resizePartCalls=0
+        Reject 'EXPAND_LAYOUT' { & $guestScriptBlock 85899345920 $bp $false $true }
+        Assert ($script:decryptCalls -eq 0 -and $mutations -eq 0 -and $script:resizePartCalls -eq 0 -and $script:convStatus -eq 1) 'Decrypt or write executed despite guest identity mismatch'
+    }
+    # Positive: matching identity proceeds to decrypt cleanly.
+    $script:convStatus=1; $script:decryptCalls=0
+    $ok=& $guestScriptBlock 85899345920 $goodPlan $false $true
+    Assert ($script:decryptCalls -eq 1 -and -not $ok.unprotectedDefaultEncryption -and $script:convStatus -eq 0) 'matching guest identity did not decrypt'
+}
+Check 'expand-backup-cleanup-deletes-verified-registered-auto-and-manual-backups' {
+    # 1. Auto-backup flow registers identity -> eligible -> mutex + handle-bound delete removes file and clears backupIdentity.
+    $d.backupPath=''; $d.autoBackup=$true; $d.backupDirectory=''; $script:free=150GB
+    $res=Apply
+    $rep=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert ($rep.lastExpansion.backupCleanupEligible -and $rep.lastExpansion.backupPath -eq $res.backupPath -and [IO.File]::Exists($res.backupPath)) 'registered auto backup not marked eligible'
+    $del=Invoke-TaskDiskExpansionDeleteBackup @{vmId=$d.vmId;backupPath=$res.backupPath}
+    Assert ($del.deletedPath -eq $res.backupPath -and -not [IO.File]::Exists($res.backupPath)) 'verified auto backup was not deleted'
+    $cAfter=Read-C
+    Assert (-not $cAfter.lastDiskExpansion.Contains('backupIdentity') -and -not [string]::IsNullOrWhiteSpace([string]$cAfter.lastDiskExpansion.backupCleanedUtc)) 'backupIdentity not cleared after cleanup'
+    # 2. Manual backup flow ALSO registers sufficient identity and supports verified one-click cleanup.
+    Fixture; $script:free=150GB
+    $manualPath=$d.backupPath
+    $null=Apply
+    $repM=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert ($repM.lastExpansion.backupCleanupEligible -and $repM.lastExpansion.backupPath -eq $manualPath) 'registered manual backup not marked eligible'
+    $delM=Invoke-TaskDiskExpansionDeleteBackup @{vmId=$d.vmId;backupPath=$manualPath}
+    Assert ($delM.deletedPath -eq $manualPath -and -not [IO.File]::Exists($manualPath)) 'verified manual backup was not deleted'
+}
+Check 'expand-backup-cleanup-rejects-replaced-or-modified-file-at-same-path' {
+    $d.backupPath=''; $d.autoBackup=$true; $d.backupDirectory=''; $script:free=150GB
+    $res=Apply
+    $bakPath=$res.backupPath
+    # Replace the file at the exact same path with a different VHDX (simulating swap during confirmation window).
+    [IO.File]::Delete($bakPath)
+    [IO.File]::WriteAllText($bakPath,'DIFFERENT_REPLACEMENT_VHDX_CONTENT_MUST_NOT_BE_DELETED')
+    $replacementHash=(Get-FileHash -LiteralPath $bakPath -Algorithm SHA256).Hash
+    $rep=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert (-not $rep.lastExpansion.backupCleanupEligible) 'replaced file falsely marked eligible'
+    Reject 'EXPAND_BACKUP_CLEANUP_MISMATCH' { Invoke-TaskDiskExpansionDeleteBackup @{vmId=$d.vmId;backupPath=$bakPath} }
+    Assert ([IO.File]::Exists($bakPath) -and (Get-FileHash -LiteralPath $bakPath -Algorithm SHA256).Hash -eq $replacementHash) 'replacement file was deleted or altered'
+}
+Check 'expand-backup-cleanup-blocks-legacy-missing-identity-and-referenced-or-attached-backup' {
+    $d.backupPath=''; $d.autoBackup=$true; $d.backupDirectory=''; $script:free=150GB
+    $res=Apply
+    $bakPath=$res.backupPath
+    $bakHash=(Get-FileHash -LiteralPath $bakPath -Algorithm SHA256).Hash
+    # 1. Referenced by a VM or snapshot -> blocked & preserved.
+    $script:backupRefPath=$bakPath
+    $repRef=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert (-not $repRef.lastExpansion.backupCleanupEligible) 'referenced backup falsely marked eligible'
+    Reject 'EXPAND_BACKUP_CLEANUP_REFERENCED' { Invoke-TaskDiskExpansionDeleteBackup @{vmId=$d.vmId;backupPath=$bakPath} }
+    Assert ([IO.File]::Exists($bakPath) -and (Get-FileHash -LiteralPath $bakPath -Algorithm SHA256).Hash -eq $bakHash) 'referenced backup was deleted'
+    $script:backupRefPath=''
+    # 2. Attached VHDX -> blocked & preserved.
+    $script:backupAttached=$true
+    $repAtt=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert (-not $repAtt.lastExpansion.backupCleanupEligible) 'attached backup falsely marked eligible'
+    Reject 'EXPAND_BACKUP_CLEANUP_REFERENCED' { Invoke-TaskDiskExpansionDeleteBackup @{vmId=$d.vmId;backupPath=$bakPath} }
+    Assert ([IO.File]::Exists($bakPath) -and (Get-FileHash -LiteralPath $bakPath -Algorithm SHA256).Hash -eq $bakHash) 'attached backup was deleted'
+    $script:backupAttached=$false
+    # 3. Legacy record without backupIdentity (path-only) -> not eligible, blocked & preserved.
+    $c=Read-C; $null=$c.lastDiskExpansion.Remove('backupIdentity'); $c | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $journal
+    $repLeg=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert (-not $repLeg.lastExpansion.backupCleanupEligible -and $repLeg.lastExpansion.backupPath -eq $bakPath) 'legacy path-only record must keep path display but disable cleanup'
+    Reject 'EXPAND_BACKUP_CLEANUP_BLOCKED' { Invoke-TaskDiskExpansionDeleteBackup @{vmId=$d.vmId;backupPath=$bakPath} }
+    Assert ([IO.File]::Exists($bakPath) -and (Get-FileHash -LiteralPath $bakPath -Algorithm SHA256).Hash -eq $bakHash) 'legacy path-only backup was deleted'
 }
 Check 'expand-guest-scriptblock-skips-resize-partition-when-already-reached' {
     # Run the real production guest scriptblock with mocked storage cmdlets to prove Resize-Partition is not invoked when C: already reached target.

@@ -15,7 +15,9 @@ internal record DiskExpansionCompletedRecord(
     string CompletedUtc = "",
     long PrePartitionBytes = 0,
     long PartitionBytes = 0,
-    string BackupPath = "");
+    string BackupPath = "",
+    bool BackupCleanupEligible = false,
+    long BackupSizeBytes = 0);
 
 internal record DiskExpansionPreview(
     string State,
@@ -41,6 +43,8 @@ internal record DiskExpansionPreview(
     bool GuestDefaultEncryption = false);
 
 internal record DiskExpansionResult(long VhdBytes, long VolumeBytes, string DiskPath, string State, string BackupPath = "");
+
+internal record DiskExpansionDeleteBackupResult(string DeletedPath, long FreedBytes);
 
 internal record DiskExpansionFailureOutcome(bool Completed, string StatusLine, string DetailMessage);
 
@@ -259,6 +263,8 @@ internal static class DiskExpansionLimits
         fullBackupPath = "";
         if (data.Pending || data.VolumePending || data.LastExpansion is not { } last)
             return false;
+        if (!last.BackupCleanupEligible)
+            return false;
         if (last.From <= 0 || last.To <= last.From || last.VolumeBytes <= 0 ||
             !string.Equals(last.DiskId, data.DiskId, StringComparison.OrdinalIgnoreCase) ||
             last.To != data.VhdBytes ||
@@ -355,7 +361,8 @@ public sealed partial class SetupWindow
         out Func<string> getBackupPath,
         out Func<string> getEnteredPassword,
         string? taskRoot = null,
-        Action<bool, string>? onBackupModeSelected = null)
+        Action<bool, string>? onBackupModeSelected = null,
+        Func<string, Task<DiskExpansionDeleteBackupResult>>? onDeleteCompletedBackup = null)
     {
         var needBackup = !data.VolumePending;
         var hardGuestBlocker = data.GuestBlocker is "EXPAND_LAYOUT" or "EXPAND_ENCRYPTED";
@@ -401,52 +408,52 @@ public sealed partial class SetupWindow
 
         if (DiskExpansionLimits.CanDeleteCompletedBackup(data, taskRoot, vmName, out var completedBackupPath))
         {
-            var backupSizeBytes = new FileInfo(completedBackupPath).Length;
+            var backupSizeBytes = data.LastExpansion!.BackupSizeBytes > 0
+                ? data.LastExpansion.BackupSizeBytes
+                : new FileInfo(completedBackupPath).Length;
             var cleanupStatus = Text(
-                $"检测到上次扩容前的离线备份：{completedBackupPath}（约 {DiskExpansionLimits.Capacity(backupSizeBytes)}）",
+                $"检测到上次扩容前已登记的离线备份：{completedBackupPath}（约 {DiskExpansionLimits.Capacity(backupSizeBytes)}）",
                 12);
             Button? cleanupButton = null;
-            cleanupButton = Action("清理上次扩容离线备份…", (_, _) =>
+            cleanupButton = Action("清理上次扩容离线备份…", async (_, _) =>
             {
-                if (!DiskExpansionLimits.CanDeleteCompletedBackup(data, taskRoot, vmName, out var verifiedPath))
-                {
-                    cleanupStatus.Text = "未找到可清理的上次扩容离线备份（可能已被移动或删除）。";
-                    if (cleanupButton is not null) cleanupButton.IsEnabled = false;
-                    return;
-                }
-                var sizeNow = new FileInfo(verifiedPath).Length;
+                if (onDeleteCompletedBackup is null) return;
                 var answer = MessageBox.Show(
                     dialog,
                     $"请先确认扩容后的虚拟机已正常启动且文件和软件均可用。删除后无法通过该备份回退。\n\n" +
-                    $"备份文件：{verifiedPath}\n" +
-                    $"文件大小：约 {DiskExpansionLimits.Capacity(sizeNow)}\n\n" +
-                    "是否永久删除这份扩容前离线备份？",
+                    $"已登记备份：{completedBackupPath}\n" +
+                    $"文件大小：约 {DiskExpansionLimits.Capacity(backupSizeBytes)}\n\n" +
+                    "确认后将按任务互斥流程重新核对备份身份与未引用状态，仅删除该登记文件。是否继续？",
                     dialog.Title,
                     MessageBoxButton.YesNo,
                     MessageBoxImage.Warning,
                     MessageBoxResult.No);
                 if (answer != MessageBoxResult.Yes) return;
+                if (cleanupButton is not null) cleanupButton.IsEnabled = false;
+                cleanupStatus.Text = "正在按任务互斥流程重新核对备份身份并清理…";
                 try
                 {
-                    File.Delete(verifiedPath);
-                    try
-                    {
-                        var parentDir = Path.GetDirectoryName(verifiedPath);
-                        if (!string.IsNullOrWhiteSpace(parentDir) && Directory.Exists(parentDir) &&
-                            !Directory.EnumerateFileSystemEntries(parentDir).Any())
-                            Directory.Delete(parentDir, recursive: false);
-                    }
-                    catch { /* Best-effort removal of empty backup directory only. */ }
-                    cleanupStatus.Text = $"已清理上次扩容离线备份，释放约 {DiskExpansionLimits.Capacity(sizeNow)} 空间。";
-                    if (cleanupButton is not null) cleanupButton.IsEnabled = false;
+                    var deleted = await onDeleteCompletedBackup(completedBackupPath);
+                    cleanupStatus.Text = $"已核验身份并清理上次扩容离线备份，释放约 {DiskExpansionLimits.Capacity(deleted.FreedBytes)} 空间。";
                 }
                 catch (Exception ex)
                 {
-                    MessageBox.Show(dialog, "清理离线备份失败（可能被其他程序占用）：\n" + Redaction.SafeError(ex), dialog.Title);
+                    var safe = Redaction.SafeError(ex);
+                    cleanupStatus.Text = "未删除备份：" + safe;
+                    MessageBox.Show(dialog, safe, dialog.Title);
                 }
             });
             panel.Children.Add(cleanupStatus);
             panel.Children.Add(cleanupButton);
+        }
+        else if (!data.Pending && data.LastExpansion is { } prevWithPath &&
+            !string.IsNullOrWhiteSpace(prevWithPath.BackupPath) &&
+            string.Equals(prevWithPath.DiskId, data.DiskId, StringComparison.OrdinalIgnoreCase) &&
+            prevWithPath.To == data.VhdBytes)
+        {
+            panel.Children.Add(Text(
+                $"上次扩容记录的备份路径：{prevWithPath.BackupPath}（当前无法核验已登记备份身份、已被移动/引用或已清理，未开放一键删除）",
+                12));
         }
 
         if (commitReady)
@@ -727,7 +734,14 @@ public sealed partial class SetupWindow
             out var getBackupPath,
             out var getEnteredPassword,
             original.Options.Root,
-            (auto, dir) => { useAutoBackup = auto; backupDirectory = dir; });
+            (auto, dir) => { useAutoBackup = auto; backupDirectory = dir; },
+            async pathToDelete =>
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+                using var workspaceLock = WorkspaceLock.Acquire(original);
+                await using var cleaner = new HyperV();
+                return await cleaner.DeleteDiskExpansionBackup(original, pathToDelete, timeout.Token);
+            });
 
         if (ShowDecisionDialog(dialog) != true || state != original || closeAfterPause)
         {

@@ -267,7 +267,7 @@ internal static class DiskExpansionTests
                 const long expandedC = to - (300 * DiskExpansionLimits.MiB);
 
                 var rec = new DiskExpansionCompletedRecord(vmId, activeDisk, diskId, from, to, expandedC,
-                    "2026-12-02T00:00:00Z", prePart, expandedC, validBak);
+                    "2026-12-02T00:00:00Z", prePart, expandedC, validBak, BackupCleanupEligible: true, BackupSizeBytes: 6);
                 var committed = new DiskExpansionPreview(
                     "Running", activeDisk, diskId, to, 100 * DiskExpansionLimits.GiB, to, 0,
                     Pending: false, VolumePending: false, LeaveOff: false,
@@ -277,6 +277,8 @@ internal static class DiskExpansionTests
                 Assert(DiskExpansionLimits.CanDeleteCompletedBackup(committed, root, "VM1", out var resolved) &&
                     string.Equals(resolved, Path.GetFullPath(validBak), StringComparison.OrdinalIgnoreCase),
                     "valid completed backup was rejected");
+                Assert(!DiskExpansionLimits.CanDeleteCompletedBackup(committed with { LastExpansion = rec with { BackupCleanupEligible = false } }, root, "VM1", out _),
+                    "legacy record without verified backup identity allowed one-click deletion");
                 Assert(!DiskExpansionLimits.CanDeleteCompletedBackup(committed with { Pending = true }, root, "VM1", out _),
                     "pending expansion allowed backup deletion");
                 Assert(!DiskExpansionLimits.CanDeleteCompletedBackup(committed with { LastExpansion = rec with { BackupPath = activeDisk } }, root, "VM1", out _),

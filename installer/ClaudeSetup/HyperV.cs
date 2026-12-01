@@ -167,6 +167,7 @@ public sealed class HyperV : IVmBackend
         "launch-verifier" => LaunchVerifierTimeout,
         "disk-expansion-inspect" => TimeSpan.FromSeconds(45),
         "disk-expansion-apply" => TimeSpan.FromMinutes(25),
+        "disk-expansion-delete-backup" => TimeSpan.FromSeconds(30),
         "gpu-enable" => TimeSpan.FromMinutes(15),
         "gpu-disable" or "gpu-repair" => TimeSpan.FromMinutes(3),
         "gpu-login-display" => TimeSpan.FromSeconds(80),
@@ -882,6 +883,9 @@ public sealed class HyperV : IVmBackend
                     "EXPAND_POWER" => "未能确认正常关机或当前电源状态不支持，未执行强制断电。",
                     "EXPAND_BUSY" => "同一虚拟机的扩容操作正在进行，请稍后重新核对。",
                     "EXPAND_CHANGED" => "确认后虚拟机状态、目标盘或容量已发生变化，已停止操作。请重新查看实际状态。",
+                    "EXPAND_BACKUP_CLEANUP_BLOCKED" => "当前历史记录缺少可核验的备份身份或任务状态不支持一键清理，已保留原文件。",
+                    "EXPAND_BACKUP_CLEANUP_REFERENCED" => "该备份文件当前已挂载或正被虚拟机/检查点引用，已停止清理并保留文件。",
+                    "EXPAND_BACKUP_CLEANUP_MISMATCH" => "目标路径上的文件已被替换、移动或与登记的备份身份不符，已停止清理并保留现有文件。",
                     "DISK_SCOPE" => "虚拟磁盘身份校验失败，未执行分区或格式化。",
                     "HYPERV_NOT_READY" => "Hyper-V 尚未就绪。请在宿主机排查：1) 进入主板 BIOS 确认开启 VT-x / AMD-V 与 SLAT 虚拟化；2) 在「启用或关闭 Windows 功能」勾选全部 Hyper-V 项并重启电脑；3) 以管理员身份重新运行 Claudome。",
                     "HYPERV_MODULE_UNAVAILABLE" => "已启用 Hyper-V，但未能加载 PowerShell Hyper-V 模块。请在宿主机打开「控制面板 → 程序 → 启用或关闭 Windows 功能」，勾选「Hyper-V 管理工具（Hyper-V Module for Windows PowerShell）」并重启后继续。",
@@ -1039,6 +1043,10 @@ public sealed class HyperV : IVmBackend
         }
         finally { diskExpansionProgress = null; }
     }
+
+    internal Task<DiskExpansionDeleteBackupResult> DeleteDiskExpansionBackup(SessionState target, string backupPath, CancellationToken token) =>
+        DiskExpansionCall<DiskExpansionDeleteBackupResult>(target, "disk-expansion-delete-backup",
+            new { vmId = target.VmId, backupPath }, token);
 
     private async Task<T> DiskExpansionCall<T>(SessionState target, string operation, object data, CancellationToken token)
     {

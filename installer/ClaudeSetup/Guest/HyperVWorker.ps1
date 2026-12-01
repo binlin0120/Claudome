@@ -1079,6 +1079,14 @@ function Get-DiskExpansionReport($Target,$Data=$null) {
     if($Target.checkpoint.Contains('lastDiskExpansion') -and $Target.checkpoint.lastDiskExpansion -is [System.Collections.IDictionary]) {
         $le=$Target.checkpoint.lastDiskExpansion
         if((& $isInt $le.from) -and (& $isInt $le.to) -and (& $isInt $le.volumeBytes) -and $le.diskId) {
+            $cleanupEligible=$false
+            $backupSize=0L
+            if(-not $r -and [long]$le.to -eq $size -and $confirmed -eq $size -and
+                $le.Contains('backupIdentity') -and $le.backupIdentity -is [System.Collections.IDictionary]) {
+                $check=Test-DiskExpansionBackupCleanupEligible $Target $le
+                $cleanupEligible=[bool]$check.eligible
+                $backupSize=[long]$check.fileLength
+            }
             $last=@{
                 vmId=if($le.Contains('vmId')){[string]$le.vmId}else{''}
                 diskPath=if($le.Contains('diskPath')){[string]$le.diskPath}else{''}
@@ -1089,6 +1097,8 @@ function Get-DiskExpansionReport($Target,$Data=$null) {
                 partitionBytes=if($le.Contains('partitionBytes') -and (& $isInt $le.partitionBytes)){[long]$le.partitionBytes}else{0L}
                 volumeBytes=[long]$le.volumeBytes
                 backupPath=if($le.Contains('backupPath')){[string]$le.backupPath}else{''}
+                backupCleanupEligible=$cleanupEligible
+                backupSizeBytes=$backupSize
                 completedUtc=if($le.Contains('completedUtc')){[string]$le.completedUtc}else{''}
             }
         }
@@ -1194,29 +1204,236 @@ function New-DiskExpansionAutoBackup($Target,$BackupInfo,[long]$From,[long]$To) 
             } finally { $dstStream.Dispose() }
         } finally { $srcStream.Dispose() }
         Send-DiskExpansionProgress 'verify-backup' '步骤 3/5：离线备份已复制，正在执行 Test-VHD 完整性校验…' 70
-        Assert-DiskExpansionBackup $Target $dest $From $To
-        return $dest
+        $identity=Assert-DiskExpansionBackup $Target $dest $From $To
+        return $identity
     } catch {
         if($createdDest -and -not [string]::IsNullOrEmpty($dest) -and [IO.File]::Exists($dest)){try{[IO.File]::Delete($dest)}catch{}}
         if($_.Exception.Message -eq 'EXPAND_HOST_SPACE'){throw 'EXPAND_HOST_SPACE'}
         throw 'EXPAND_BACKUP'
     }
 }
-function Assert-DiskExpansionBackup($Target,[string]$Path,[long]$From,[long]$To) {
-    $volume=Get-ExpansionVolume $Target.disk
-    if($volume.free -lt (($To-$From)+512MB)){throw 'EXPAND_HOST_SPACE'}
+function Ensure-DiskExpansionNativeHelper {
+    if('ClaudomeDiskExpandNative' -as [type]){ return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
+
+public sealed class ClaudomeBackupHandleInfo
+{
+    public long FileLength { get; set; }
+    public long CreationUtcTicks { get; set; }
+    public long LastWriteUtcTicks { get; set; }
+    public string HeaderSha256 { get; set; } = "";
+}
+
+public static class ClaudomeDiskExpandNative
+{
+    private const uint GENERIC_READ = 0x80000000;
+    private const uint DELETE = 0x00010000;
+    private const uint FILE_SHARE_NONE = 0;
+    private const uint FILE_SHARE_READ = 1;
+    private const uint OPEN_EXISTING = 3;
+    private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+    private const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
+    private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+    private const int FileDispositionInfo = 4;
+    private const int EdgeBytes = 2 * 1024 * 1024;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILETIME { public uint Low; public uint High; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BY_HANDLE_FILE_INFORMATION
+    {
+        public uint FileAttributes;
+        public FILETIME CreationTime;
+        public FILETIME LastAccessTime;
+        public FILETIME LastWriteTime;
+        public uint VolumeSerialNumber;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint NumberOfLinks;
+        public uint FileIndexHigh;
+        public uint FileIndexLow;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILE_DISPOSITION_INFO { [MarshalAs(UnmanagedType.U1)] public bool DeleteFile; }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFilePointerEx(SafeFileHandle hFile, long liDistanceToMove, out long lpNewFilePointer, uint dwMoveMethod);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ReadFile(SafeFileHandle hFile, byte[] lpBuffer, uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileInformationByHandle(SafeFileHandle hFile, int FileInformationClass, ref FILE_DISPOSITION_INFO lpFileInformation, uint dwBufferSize);
+
+    private static long ToTicks(FILETIME ft) => DateTime.FromFileTimeUtc(((long)ft.High << 32) | ft.Low).Ticks;
+
+    private static void HashRegion(SafeFileHandle handle, IncrementalHash hash, long offset, long length)
+    {
+        if (!SetFilePointerEx(handle, offset, out _, 0)) throw new IOException("seek failed");
+        var buf = new byte[65536];
+        long remaining = length;
+        while (remaining > 0)
+        {
+            uint chunk = (uint)Math.Min(buf.Length, remaining);
+            if (!ReadFile(handle, buf, chunk, out uint read, IntPtr.Zero)) throw new IOException("read failed");
+            if (read == 0) break;
+            hash.AppendData(buf, 0, (int)read);
+            remaining -= read;
+        }
+    }
+
+    private static ClaudomeBackupHandleInfo ReadInfo(SafeFileHandle handle)
+    {
+        if (!GetFileInformationByHandle(handle, out var info)) throw new IOException("stat failed");
+        if ((info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+            throw new IOException("reparse or directory rejected");
+        long len = ((long)info.FileSizeHigh << 32) | info.FileSizeLow;
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        if (len <= (long)EdgeBytes * 2)
+        {
+            if (len > 0) HashRegion(handle, hash, 0, len);
+        }
+        else
+        {
+            HashRegion(handle, hash, 0, EdgeBytes);
+            HashRegion(handle, hash, len - EdgeBytes, EdgeBytes);
+        }
+        return new ClaudomeBackupHandleInfo
+        {
+            FileLength = len,
+            CreationUtcTicks = ToTicks(info.CreationTime),
+            LastWriteUtcTicks = ToTicks(info.LastWriteTime),
+            HeaderSha256 = Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant()
+        };
+    }
+
+    public static ClaudomeBackupHandleInfo InspectHandle(string path)
+    {
+        using var handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+        if (handle.IsInvalid) throw new IOException("open failed: " + Marshal.GetLastWin32Error());
+        return ReadInfo(handle);
+    }
+
+    public static bool DeleteVerifiedHandle(string path, long expectedLen, long expectedCreationTicks, long expectedWriteTicks, string expectedHeaderSha256)
+    {
+        using var handle = CreateFileW(path, GENERIC_READ | DELETE, FILE_SHARE_NONE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+        if (handle.IsInvalid) return false;
+        var live = ReadInfo(handle);
+        if (live.FileLength != expectedLen ||
+            live.CreationUtcTicks != expectedCreationTicks ||
+            live.LastWriteUtcTicks != expectedWriteTicks ||
+            !string.Equals(live.HeaderSha256, expectedHeaderSha256, StringComparison.OrdinalIgnoreCase))
+            return false;
+        var disp = new FILE_DISPOSITION_INFO { DeleteFile = true };
+        return SetFileInformationByHandle(handle, FileDispositionInfo, ref disp, (uint)Marshal.SizeOf<FILE_DISPOSITION_INFO>());
+    }
+}
+'@
+}
+function Get-DiskExpansionBackupIdentity($Target,[string]$FullPath,$BackupVhd,$BackupVolume) {
+    Ensure-DiskExpansionNativeHelper
+    $h=[ClaudomeDiskExpandNative]::InspectHandle($FullPath)
+    return @{
+        schema=1
+        vmId=[string]$Target.vm.Id
+        diskId=[string]$Target.vhd.DiskIdentifier
+        path=$FullPath
+        volumeId=[string]$BackupVolume.id
+        fileLength=[long]$h.FileLength
+        creationUtcTicks=[long]$h.CreationUtcTicks
+        lastWriteUtcTicks=[long]$h.LastWriteUtcTicks
+        headerSha256=[string]$h.HeaderSha256
+        vhdBytes=[long]$BackupVhd.Size
+    }
+}
+function Test-DiskExpansionBackupPathBoundary($Target,[string]$Path) {
+    if([string]::IsNullOrWhiteSpace($Path) -or [IO.Path]::GetExtension($Path) -ne '.vhdx'){return $null}
     try {
-        if([string]::IsNullOrWhiteSpace($Path) -or [IO.Path]::GetExtension($Path) -ne '.vhdx'){throw 'EXPAND_BACKUP'}
         $full=Assert-LocalPath $Path ([IO.Path]::GetPathRoot($Path))
-        $null=Get-ExpansionVolume $full
+        $vol=Get-ExpansionVolume $full
         $vmDir=[IO.Path]::GetFullPath((Join-Path $o.Root ('machines\'+$o.VmName))).TrimEnd('\')+'\'
         $diskDir=[IO.Path]::GetFullPath((Split-Path -Parent $Target.disk)).TrimEnd('\')+'\'
         if($full.Equals($Target.disk,[StringComparison]::OrdinalIgnoreCase) -or
             $full.StartsWith($vmDir,[StringComparison]::OrdinalIgnoreCase) -or
-            $full.StartsWith($diskDir,[StringComparison]::OrdinalIgnoreCase)){throw 'EXPAND_BACKUP'}
+            $full.StartsWith($diskDir,[StringComparison]::OrdinalIgnoreCase)){return $null}
+        return @{ path=$full; volume=$vol }
+    } catch { return $null }
+}
+function Test-DiskExpansionBackupReferenced([string]$FullPath) {
+    foreach($candidateVm in @(Get-VM)) {
+        $references=@(Get-VMHardDiskDrive -VM $candidateVm)
+        foreach($snapshot in @(Get-VMSnapshot -VM $candidateVm)) { $references+=@(Get-VMHardDiskDrive -VMSnapshot $snapshot) }
+        foreach($drive in $references) {
+            if(-not $drive.Path){continue}
+            $candidate=[IO.Path]::GetFullPath([string]$drive.Path)
+            for($depth=0; $depth -lt 32; $depth++) {
+                if($candidate.Equals($FullPath,[StringComparison]::OrdinalIgnoreCase)){return $true}
+                if([IO.Path]::GetExtension($candidate) -notin @('.avhdx','.avhd','.vhdx','.vhd')){break}
+                try { $meta=Get-VHD -Path $candidate } catch { break }
+                if(-not $meta.ParentPath){break}
+                $candidate=[IO.Path]::GetFullPath([string]$meta.ParentPath,[IO.Path]::GetDirectoryName($candidate))
+            }
+        }
+    }
+    return $false
+}
+function Test-DiskExpansionBackupCleanupEligible($Target,$LastEntry) {
+    $isInt={param($v) $v -is [long] -or $v -is [int]}
+    $no=@{eligible=$false;fileLength=0L;reason='EXPAND_BACKUP_CLEANUP_BLOCKED';path=''}
+    if(-not $LastEntry -or -not $LastEntry.Contains('backupIdentity') -or -not ($LastEntry.backupIdentity -is [System.Collections.IDictionary])){return $no}
+    $bi=$LastEntry.backupIdentity
+    if($bi.schema -ne 1 -or [string]$bi.vmId -ne [string]$Target.vm.Id -or [string]$bi.diskId -ne [string]$Target.vhd.DiskIdentifier -or
+        [string]$LastEntry.vmId -ne [string]$Target.vm.Id -or [string]$LastEntry.diskId -ne [string]$Target.vhd.DiskIdentifier -or
+        -not (& $isInt $bi.fileLength) -or -not (& $isInt $bi.creationUtcTicks) -or -not (& $isInt $bi.lastWriteUtcTicks) -or -not (& $isInt $bi.vhdBytes) -or
+        [string]::IsNullOrWhiteSpace([string]$bi.path) -or [string]::IsNullOrWhiteSpace([string]$bi.volumeId) -or [string]::IsNullOrWhiteSpace([string]$bi.headerSha256)){return $no}
+    $bound=Test-DiskExpansionBackupPathBoundary $Target ([string]$bi.path)
+    if(-not $bound -or $bound.path -ne [string]$bi.path -or [string]$bound.volume.id -ne [string]$bi.volumeId){return @{eligible=$false;fileLength=0L;reason='EXPAND_BACKUP_CLEANUP_MISMATCH';path=[string]$bi.path}}
+    if(-not [IO.File]::Exists($bound.path)){return @{eligible=$false;fileLength=0L;reason='EXPAND_BACKUP_CLEANUP_MISMATCH';path=$bound.path}}
+    if(Test-DiskExpansionBackupReferenced $bound.path){return @{eligible=$false;fileLength=0L;reason='EXPAND_BACKUP_CLEANUP_REFERENCED';path=$bound.path}}
+    try {
+        $vhdMeta=Get-VHD -Path $bound.path
+        if($vhdMeta.Attached -or $vhdMeta.ParentPath -or $vhdMeta.VhdFormat -ne 'VHDX' -or $vhdMeta.VhdType -ne 'Dynamic' -or
+            [string]$vhdMeta.DiskIdentifier -ne [string]$bi.diskId -or [long]$vhdMeta.Size -ne [long]$bi.vhdBytes){
+            return @{eligible=$false;fileLength=0L;reason=if($vhdMeta.Attached){'EXPAND_BACKUP_CLEANUP_REFERENCED'}else{'EXPAND_BACKUP_CLEANUP_MISMATCH'};path=$bound.path}
+        }
+        Ensure-DiskExpansionNativeHelper
+        $live=[ClaudomeDiskExpandNative]::InspectHandle($bound.path)
+        if($live.FileLength -ne [long]$bi.fileLength -or $live.CreationUtcTicks -ne [long]$bi.creationUtcTicks -or
+            $live.LastWriteUtcTicks -ne [long]$bi.lastWriteUtcTicks -or
+            -not [string]::Equals($live.HeaderSha256,[string]$bi.headerSha256,[StringComparison]::OrdinalIgnoreCase)){
+            return @{eligible=$false;fileLength=0L;reason='EXPAND_BACKUP_CLEANUP_MISMATCH';path=$bound.path}
+        }
+        return @{eligible=$true;fileLength=[long]$live.FileLength;reason='';path=$bound.path;identity=$bi}
+    } catch {
+        return @{eligible=$false;fileLength=0L;reason='EXPAND_BACKUP_CLEANUP_MISMATCH';path=$bound.path}
+    }
+}
+function Assert-DiskExpansionBackup($Target,[string]$Path,[long]$From,[long]$To) {
+    $volume=Get-ExpansionVolume $Target.disk
+    if($volume.free -lt (($To-$From)+512MB)){throw 'EXPAND_HOST_SPACE'}
+    try {
+        $bound=Test-DiskExpansionBackupPathBoundary $Target $Path
+        if(-not $bound){throw 'EXPAND_BACKUP'}
+        $full=$bound.path
         $backup=Get-VHD -Path $full
         if($backup.Attached -or $backup.ParentPath -or $backup.VhdFormat -ne 'VHDX' -or $backup.VhdType -ne 'Dynamic' -or
             [string]$backup.DiskIdentifier -ne [string]$Target.vhd.DiskIdentifier -or $backup.Size -ne $From -or -not (Test-VHD -Path $full -ErrorAction Stop)){throw 'EXPAND_BACKUP'}
+        return (Get-DiskExpansionBackupIdentity $Target $full $backup $bound.volume)
     }catch{throw 'EXPAND_BACKUP'}
 }
 function Assert-ExpansionDiskNotShared($Target) {
@@ -1298,6 +1515,13 @@ function Invoke-DiskExpansionGuest($Data,[long]$DiskSize,$Plan,[bool]$Apply,[int
             $efiCount=@($beforeC | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' }).Count
             $msrCount=@($beforeC | Where-Object { $_.GptType -eq '{e3c9e316-0b5c-4db8-817d-f92df00215ae}' }).Count
             if($efiCount -ne 1 -or ($efiCount+$msrCount) -ne $beforeC.Count){throw 'EXPAND_LAYOUT'}
+            $supported=Get-PartitionSupportedSize -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber
+            if($supported.SizeMax -lt $part.Size -or ($DiskSize-($part.Offset+$supported.SizeMax)) -gt 16MB){throw 'EXPAND_LAYOUT'}
+            if($Plan) {
+                if([string]$disk.Guid -ne $Plan.guestDiskId -or $part.PartitionNumber -ne [long]$Plan.partitionNumber -or $part.Offset -ne [long]$Plan.partitionOffset -or
+                    $part.Size -lt [long]$Plan.partitionBytes){throw 'EXPAND_LAYOUT'}
+                if(-not $Apply -and $DiskSize -eq [long]$Plan.from -and $part.Size -ne [long]$Plan.partitionBytes){throw 'EXPAND_LAYOUT'}
+            } elseif($supported.SizeMax-$part.Size -gt 16MB) {throw 'EXPAND_LAYOUT'}
             $unprotectedDefaultEncryption=$false
             try {
                 $bit=Get-CimInstance -Namespace 'root\CIMV2\Security\MicrosoftVolumeEncryption' -ClassName Win32_EncryptableVolume -Filter "DriveLetter='C:'"
@@ -1333,13 +1557,6 @@ function Invoke-DiskExpansionGuest($Data,[long]$DiskSize,$Plan,[bool]$Apply,[int
                     }
                 }
             } catch {throw 'EXPAND_ENCRYPTED'}
-            $supported=Get-PartitionSupportedSize -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber
-            if($supported.SizeMax -lt $part.Size -or ($DiskSize-($part.Offset+$supported.SizeMax)) -gt 16MB){throw 'EXPAND_LAYOUT'}
-            if($Plan) {
-                if([string]$disk.Guid -ne $Plan.guestDiskId -or $part.PartitionNumber -ne [long]$Plan.partitionNumber -or $part.Offset -ne [long]$Plan.partitionOffset -or
-                    $part.Size -lt [long]$Plan.partitionBytes){throw 'EXPAND_LAYOUT'}
-                if(-not $Apply -and $DiskSize -eq [long]$Plan.from -and $part.Size -ne [long]$Plan.partitionBytes){throw 'EXPAND_LAYOUT'}
-            } elseif($supported.SizeMax-$part.Size -gt 16MB) {throw 'EXPAND_LAYOUT'}
             if($Apply) {
                 $min=[long]$Plan.partitionBytes+([long]$Plan.to-[long]$Plan.from)-16MB
                 if($supported.SizeMax -lt $min){throw 'EXPAND_LAYOUT'}
@@ -1377,6 +1594,7 @@ function Invoke-TaskDiskExpansion($Data) {
         $leaveOff=[bool]$Data.leaveOff
         $autoBackup=[bool]$Data.autoBackup -and [string]::IsNullOrWhiteSpace([string]$Data.backupPath)
         $effectiveBackupPath=if($r -and $r.Contains('backupPath')){[string]$r.backupPath}else{[string]$Data.backupPath}
+        $effectiveBackupIdentity=if($r -and $r.Contains('backupIdentity')){$r.backupIdentity}else{$null}
         $startedDuringOperation=$false
         try {
             if($initial.vhd.Size -eq $from){
@@ -1386,7 +1604,7 @@ function Invoke-TaskDiskExpansion($Data) {
                     $backupInfo=Resolve-DiskExpansionAutoBackupDir $initial $Data
                     Assert-DiskExpansionAutoBackupSpace $initial $backupInfo $from $to
                 } else {
-                    Assert-DiskExpansionBackup $initial ([string]$Data.backupPath) $from $to
+                    $null=Assert-DiskExpansionBackup $initial ([string]$Data.backupPath) $from $to
                 }
                 Assert-ExpansionDiskNotShared $initial
                 if($initial.vm.State -eq 'Off'){
@@ -1402,11 +1620,12 @@ function Invoke-TaskDiskExpansion($Data) {
                 if($target.vm.State -ne 'Off' -or $target.disk -ne $initial.disk -or [string]$target.vhd.DiskIdentifier -ne $Data.diskId -or $target.vhd.Size -ne $from -or
                     $target.vhd.Attached -or [bool]$target.pending -ne [bool]$r){throw 'EXPAND_CHANGED'}
                 if($autoBackup){
-                    $effectiveBackupPath=New-DiskExpansionAutoBackup $target $backupInfo $from $to
+                    $effectiveBackupIdentity=New-DiskExpansionAutoBackup $target $backupInfo $from $to
+                    $effectiveBackupPath=[string]$effectiveBackupIdentity.path
                 } else {
                     Send-DiskExpansionProgress 'verify-backup' '步骤 3/5：正在校验所选离线备份完整性（Test-VHD）…' 68
-                    Assert-DiskExpansionBackup $target ([string]$Data.backupPath) $from $to
-                    $effectiveBackupPath=[string]$Data.backupPath
+                    $effectiveBackupIdentity=Assert-DiskExpansionBackup $target ([string]$Data.backupPath) $from $to
+                    $effectiveBackupPath=[string]$effectiveBackupIdentity.path
                 }
                 Assert-ExpansionDiskNotShared $target
                 if([bool]$guest.unprotectedDefaultEncryption){
@@ -1426,7 +1645,7 @@ function Invoke-TaskDiskExpansion($Data) {
                 }
                 if(-not $r){
                     $r=@{schema=1; stage='prepared'; vmId=[string]$id; diskPath=$target.disk; diskId=[string]$target.vhd.DiskIdentifier; from=$from; to=$to;
-                        leaveOff=$leaveOff; backupPath=$effectiveBackupPath; guestDiskId=[string]$guest.guestDiskId; partitionNumber=[long]$guest.partitionNumber;
+                        leaveOff=$leaveOff; backupPath=$effectiveBackupPath; backupIdentity=$effectiveBackupIdentity; guestDiskId=[string]$guest.guestDiskId; partitionNumber=[long]$guest.partitionNumber;
                         partitionBytes=[long]$guest.partitionBytes; partitionOffset=[long]$guest.partitionOffset}
                     $target.checkpoint['diskExpansion']=$r
                     Save-DiskExpansionCheckpoint $target
@@ -1456,8 +1675,11 @@ function Invoke-TaskDiskExpansion($Data) {
                 !$verified.pending -or [long]$verified.pending.to -ne $to -or [long]$verified.pending.from -ne $from){throw 'EXPAND_CHANGED'}
             Send-DiskExpansionProgress 'commit' '步骤 5/5：正在写入完成记录…' 99
             $finalBackupPath=if($verified.pending.Contains('backupPath')){[string]$verified.pending.backupPath}else{$effectiveBackupPath}
+            $finalBackupIdentity=if($verified.pending.Contains('backupIdentity')){$verified.pending.backupIdentity}else{$effectiveBackupIdentity}
             $verified.checkpoint['confirmedDiskBytes']=$to
-            $verified.checkpoint['lastDiskExpansion']=@{schema=1;vmId=[string]$id;diskPath=$verified.disk;diskId=[string]$verified.vhd.DiskIdentifier;from=$from;to=$to;prePartitionBytes=[long]$verified.pending.partitionBytes;partitionBytes=[long]$guest.partitionBytes;volumeBytes=[long]$guest.volumeBytes;backupPath=$finalBackupPath;completedUtc=[datetime]::UtcNow.ToString('o')}
+            $lastRecord=@{schema=1;vmId=[string]$id;diskPath=$verified.disk;diskId=[string]$verified.vhd.DiskIdentifier;from=$from;to=$to;prePartitionBytes=[long]$verified.pending.partitionBytes;partitionBytes=[long]$guest.partitionBytes;volumeBytes=[long]$guest.volumeBytes;backupPath=$finalBackupPath;completedUtc=[datetime]::UtcNow.ToString('o')}
+            if($null -ne $finalBackupIdentity){$lastRecord['backupIdentity']=$finalBackupIdentity}
+            $verified.checkpoint['lastDiskExpansion']=$lastRecord
             $null=$verified.checkpoint.Remove('diskExpansion')
             Save-DiskExpansionCheckpoint $verified
             Send-DiskExpansionProgress 'done' '已完成系统盘扩容。' 100
@@ -1466,6 +1688,42 @@ function Invoke-TaskDiskExpansion($Data) {
             if($startedDuringOperation -and $leaveOff){try{Stop-DiskExpansionVm (Target-VM $Data)}catch{}}
             throw
         }
+    } finally { if($locked){$lock.ReleaseMutex()};$lock.Dispose() }
+}
+function Invoke-TaskDiskExpansionDeleteBackup($Data) {
+    $id=[guid]$Data.vmId
+    $lock=[Threading.Mutex]::new($false,('Global\Claudome.DiskExpand.'+$id.ToString('N')))
+    $locked=$false
+    try {
+        try { $locked=$lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
+        if(-not $locked){throw 'EXPAND_BUSY'}
+        $target=Get-DiskExpansionTarget $Data
+        if($target.pending){throw 'EXPAND_BACKUP_CLEANUP_BLOCKED'}
+        $isInt={param($v) $v -is [long] -or $v -is [int]}
+        $confirmed=if($target.checkpoint.Contains('confirmedDiskBytes') -and (& $isInt $target.checkpoint.confirmedDiskBytes)){[long]$target.checkpoint.confirmedDiskBytes}else{[long]$o.DiskGb*1GB}
+        if(-not $target.checkpoint.Contains('lastDiskExpansion') -or -not ($target.checkpoint.lastDiskExpansion -is [System.Collections.IDictionary])){throw 'EXPAND_BACKUP_CLEANUP_BLOCKED'}
+        $le=$target.checkpoint.lastDiskExpansion
+        if(-not (& $isInt $le.to) -or [long]$le.to -ne [long]$target.vhd.Size -or $confirmed -ne [long]$target.vhd.Size){throw 'EXPAND_BACKUP_CLEANUP_BLOCKED'}
+        $check=Test-DiskExpansionBackupCleanupEligible $target $le
+        if(-not $check.eligible){throw $check.reason}
+        $bi=$check.identity
+        if(-not [string]::IsNullOrWhiteSpace([string]$Data.backupPath)){
+            $reqPath=[IO.Path]::GetFullPath([string]$Data.backupPath)
+            if(-not $reqPath.Equals([string]$bi.path,[StringComparison]::OrdinalIgnoreCase)){throw 'EXPAND_BACKUP_CLEANUP_MISMATCH'}
+        }
+        Ensure-DiskExpansionNativeHelper
+        $deleted=[ClaudomeDiskExpandNative]::DeleteVerifiedHandle([string]$bi.path,[long]$bi.fileLength,[long]$bi.creationUtcTicks,[long]$bi.lastWriteUtcTicks,[string]$bi.headerSha256)
+        if(-not $deleted){throw 'EXPAND_BACKUP_CLEANUP_MISMATCH'}
+        try {
+            $parentDir=Split-Path -Parent ([string]$bi.path)
+            if(-not [string]::IsNullOrWhiteSpace($parentDir) -and [IO.Directory]::Exists($parentDir) -and @([IO.Directory]::EnumerateFileSystemEntries($parentDir)).Count -eq 0){
+                [IO.Directory]::Delete($parentDir,$false)
+            }
+        } catch {}
+        $null=$le.Remove('backupIdentity')
+        $le['backupCleanedUtc']=[datetime]::UtcNow.ToString('o')
+        Save-DiskExpansionCheckpoint $target
+        return @{deletedPath=[string]$bi.path;freedBytes=[long]$bi.fileLength}
     } finally { if($locked){$lock.ReleaseMutex()};$lock.Dispose() }
 }
 function Reset-HyperVRequestDiagnostics {
@@ -1889,6 +2147,7 @@ try {
                         }
                         'disk-expansion-inspect' { $value=(Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d) | ConvertTo-Json -Compress }
                         'disk-expansion-apply' { $value=(Invoke-TaskDiskExpansion $d) | ConvertTo-Json -Compress }
+                        'disk-expansion-delete-backup' { $value=(Invoke-TaskDiskExpansionDeleteBackup $d) | ConvertTo-Json -Compress }
                         'ensure-checkpoint-policy' {
                             $vm=Target-VM $d
                             $value=Disable-TaskVmAutomaticCheckpoints $vm

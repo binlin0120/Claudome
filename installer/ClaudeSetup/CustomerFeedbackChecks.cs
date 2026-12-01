@@ -1393,11 +1393,20 @@ public sealed partial class SetupWindow
                 ConfirmedDiskBytes = 120 * gib,
                 GuestVolumeBytes = expandedC,
                 GuestPartitionBytes = expandedC,
-                LastExpansion = new DiskExpansionCompletedRecord(vmId, diskPath, diskId, 80 * gib, 120 * gib, expandedC, "2026-12-01T12:00:00Z", preC, expandedC, fakeBackupFile)
+                LastExpansion = new DiskExpansionCompletedRecord(vmId, diskPath, diskId, 80 * gib, 120 * gib, expandedC, "2026-12-01T12:00:00Z", preC, expandedC, fakeBackupFile, BackupCleanupEligible: true, BackupSizeBytes: 14)
             };
             var committedDialog = BuildDiskExpansionDialog("Claude-VM", committedPreview, "fixture-secret", out _, out _, out _, directory);
             var committedTexts = string.Join(" ", LogicalDescendants<TextBlock>((DependencyObject)committedDialog.Content).Select(t => t.Text));
             var committedCleanupBtn = LogicalDescendants<Button>((DependencyObject)committedDialog.Content).FirstOrDefault(b => (string?)b.Content == "清理上次扩容离线备份…");
+
+            // Legacy path-only record (BackupCleanupEligible=false) must show path info but NOT offer one-click deletion.
+            var legacyBackupPreview = committedPreview with
+            {
+                LastExpansion = committedPreview.LastExpansion! with { BackupCleanupEligible = false }
+            };
+            var legacyBackupDialog = BuildDiskExpansionDialog("Claude-VM", legacyBackupPreview, "fixture-secret", out _, out _, out _, directory);
+            var legacyBackupTexts = string.Join(" ", LogicalDescendants<TextBlock>((DependencyObject)legacyBackupDialog.Content).Select(t => t.Text));
+            var legacyCleanupBtn = LogicalDescendants<Button>((DependencyObject)legacyBackupDialog.Content).FirstOrDefault(b => (string?)b.Content == "清理上次扩容离线备份…");
 
             // Reopen after committed expansion when current probe reports EXPAND_LAYOUT: preserves history and blocks further expansion.
             var committedLayoutBlocked = committedPreview with
@@ -1433,6 +1442,7 @@ public sealed partial class SetupWindow
                 resume3Texts.Contains("待核验") && resume3Texts.Contains("80 GiB → 120 GiB") && !resume3Texts.Contains("119.71") && !resume3Texts.Contains("159.71") &&
                 committedTexts.Contains("上次已完成扩容：80 GiB → 120 GiB") && committedTexts.Contains("119.71 GiB") &&
                 committedCleanupBtn is { IsEnabled: true } &&
+                legacyCleanupBtn is null && legacyBackupTexts.Contains("未开放一键删除") &&
                 committedBlockedConfirm is { IsEnabled: false } &&
                 committedBlockedTexts.Contains("上次已完成扩容：80 GiB → 120 GiB") && committedBlockedTexts.Contains("恢复分区") &&
                 blockedConfirm is { IsEnabled: false } && blockedTexts.Contains("恢复分区");
