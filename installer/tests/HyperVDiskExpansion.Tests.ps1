@@ -177,8 +177,14 @@ Check 'expand-lost-response-after-commit-surfaces-committed-record-on-readback' 
     $report=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
     Assert (-not $report.pending -and -not $report.volumePending -and $report.vhdBytes -eq 120GB -and $report.confirmedDiskBytes -eq 120GB)
     Assert ($null -ne $report.lastExpansion -and $report.lastExpansion.vmId -eq [string]$vm.Id -and $report.lastExpansion.diskPath -eq $d.diskPath -and
-        $report.lastExpansion.diskId -eq $d.diskId -and $report.lastExpansion.from -eq 80GB -and $report.lastExpansion.to -eq 120GB -and $report.lastExpansion.volumeBytes -gt 119GB)
+        $report.lastExpansion.diskId -eq $d.diskId -and $report.lastExpansion.from -eq 80GB -and $report.lastExpansion.to -eq 120GB -and
+        $report.lastExpansion.prePartitionBytes -eq (80GB-300MB) -and $report.lastExpansion.partitionBytes -gt 119GB -and $report.lastExpansion.volumeBytes -gt 119GB)
     Assert ($report.guestVolumeKnown -and $report.guestVolumeBytes -gt 119GB) 'live readback should also measure expanded C:'
+    # If read-only probe later reports EXPAND_LAYOUT, committed record must stay intact while surfacing EXPAND_LAYOUT blocker.
+    $script:failure='layout'
+    $layoutReport=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert ($null -ne $layoutReport.lastExpansion -and -not $layoutReport.guestVolumeKnown -and $layoutReport.guestBlocker -eq 'EXPAND_LAYOUT') 'layout failure must keep lastExpansion and surface EXPAND_LAYOUT'
+    $script:failure=''
     # Legacy checkpoint without lastDiskExpansion must still load cleanly.
     $c=Read-C; $null=$c.Remove('lastDiskExpansion'); $c | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $journal
     $legacy=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
@@ -192,6 +198,11 @@ Check 'expand-journal-before-vhd-retries-same-target' {
 Check 'expand-off-vm-restores-power-state-after-success' {
     $vm.State='Off';$d.initialState='Off';$d.leaveOff=$true
     $r=Apply;Assert ($r.state -eq 'Off' -and $starts -eq 2 -and $stops -eq 2 -and $mutations -eq 1)
+    # Read-only readback while VM stays Off must expose persisted prePartitionBytes/partitionBytes/volumeBytes with no guest blocker.
+    $offReport=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert ($offReport.state -eq 'Off' -and -not $offReport.guestVolumeKnown -and $offReport.guestBlocker -eq '' -and
+        $null -ne $offReport.lastExpansion -and $offReport.lastExpansion.prePartitionBytes -eq (80GB-300MB) -and
+        $offReport.lastExpansion.partitionBytes -gt 119GB -and $offReport.lastExpansion.volumeBytes -gt 119GB)
 }
 Check 'expand-off-vm-preflight-layout-rejected-without-writing' {
     $vm.State='Off';$d.initialState='Off';$d.leaveOff=$true;$script:failure='layout'

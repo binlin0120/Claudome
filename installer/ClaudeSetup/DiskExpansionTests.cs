@@ -59,78 +59,180 @@ internal static class DiskExpansionTests
             const string otherDiskId = "99999999-2222-3333-4444-555555555555";
             const long from = 80 * DiskExpansionLimits.GiB;
             const long to = 120 * DiskExpansionLimits.GiB;
+            const long prePart = from - (300 * DiskExpansionLimits.MiB);
             const long expandedC = to - (300 * DiskExpansionLimits.MiB);
+            const long minPart = prePart + (to - from) - (16 * DiskExpansionLimits.MiB);
+            const long minVol = minPart - (16 * DiskExpansionLimits.MiB);
 
-            var before = new DiskExpansionPreview(
+            var beforeRunning = new DiskExpansionPreview(
                 "Running", diskPath, diskId, from, 100 * DiskExpansionLimits.GiB, from, 0,
                 Pending: false, VolumePending: false, LeaveOff: false,
+                GuestVolumeKnown: true, GuestVolumeBytes: prePart, GuestPartitionBytes: prePart,
                 VmId: vmId, ConfirmedDiskBytes: from);
 
-            var committedRecord = new DiskExpansionCompletedRecord(vmId, diskPath, diskId, from, to, expandedC, "2026-12-01T12:00:00Z");
+            var beforeOff = new DiskExpansionPreview(
+                "Off", diskPath, diskId, from, 100 * DiskExpansionLimits.GiB, from, 0,
+                Pending: false, VolumePending: false, LeaveOff: true,
+                GuestVolumeKnown: false, GuestVolumeBytes: 0, GuestPartitionBytes: 0,
+                VmId: vmId, ConfirmedDiskBytes: from);
+
+            var committedRecord = new DiskExpansionCompletedRecord(
+                vmId, diskPath, diskId, from, to, expandedC, "2026-12-01T12:00:00Z",
+                PrePartitionBytes: prePart, PartitionBytes: expandedC);
             var actualCommittedLive = new DiskExpansionPreview(
                 "Running", diskPath, diskId, to, 100 * DiskExpansionLimits.GiB, to, 0,
                 Pending: false, VolumePending: false, LeaveOff: false,
                 GuestVolumeKnown: true, GuestVolumeBytes: expandedC, GuestPartitionBytes: expandedC,
                 VmId: vmId, ConfirmedDiskBytes: to, LastExpansion: committedRecord);
 
-            // Positive 1: lost response after commit, VM running with live C: probe.
-            var okLive = DiskExpansionLimits.ResolveFailureReadback(vmId, before, to, actualCommittedLive);
+            // Positive 1: lost response after commit, VM running with live C: probe reaching target.
+            var okLive = DiskExpansionLimits.ResolveFailureReadback(vmId, beforeRunning, to, actualCommittedLive);
             Assert(okLive.Completed && okLive.DetailMessage.Contains("120 GiB") && okLive.DetailMessage.Contains("当前实测来宾 C 盘"),
                 "lost response with live readback was not recognized as committed");
 
-            // Positive 2: lost response after commit, VM already turned off (leaveOff=true), no live C: probe.
-            var okOff = DiskExpansionLimits.ResolveFailureReadback(vmId, before, to,
-                actualCommittedLive with { State = "Off", GuestVolumeKnown = false, GuestVolumeBytes = 0 });
+            // Positive 2: exact execution-side threshold boundary (minPart, minVol) must pass.
+            var exactBoundary = actualCommittedLive with { GuestPartitionBytes = minPart, GuestVolumeBytes = minVol };
+            Assert(DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to, exactBoundary, out _),
+                "exact threshold boundary was falsely rejected");
+            Assert(DiskExpansionLimits.ResolveFailureReadback(vmId, beforeRunning, to, exactBoundary).Completed,
+                "exact threshold boundary did not resolve as completed");
+
+            // Positive 3: lost response after commit on powered-off VM (before was also Off, relying on persisted PrePartitionBytes).
+            var okOff = DiskExpansionLimits.ResolveFailureReadback(vmId, beforeOff, to,
+                actualCommittedLive with { State = "Off", GuestVolumeKnown = false, GuestVolumeBytes = 0, GuestPartitionBytes = 0 });
             Assert(okOff.Completed && okOff.DetailMessage.Contains("提交时验证的来宾 C 盘") && !okOff.DetailMessage.Contains("当前实测来宾 C 盘"),
-                "lost response on powered-off VM was not recognized from committed record");
+                "lost response on powered-off VM was not recognized from persisted baseline and committed record");
+
+            // Positive 4: VM running but guest channel temporarily unavailable (EXPAND_GUEST_CHANNEL) must still recognize verified commit.
+            var okChannel = DiskExpansionLimits.ResolveFailureReadback(vmId, beforeRunning, to,
+                actualCommittedLive with { GuestVolumeKnown = false, GuestVolumeBytes = 0, GuestPartitionBytes = 0, GuestBlocker = "EXPAND_GUEST_CHANNEL" });
+            Assert(okChannel.Completed && okChannel.DetailMessage.Contains("来宾管理通道暂不可用"),
+                "EXPAND_GUEST_CHANNEL was not distinguished from layout failure");
+
+            // Remediation 1 Case A: live volume 48 MiB short of full expanded target must fail both execution threshold and completion readback.
+            var short48M = actualCommittedLive with { GuestVolumeBytes = expandedC - (48 * DiskExpansionLimits.MiB) };
+            Assert(!DiskExpansionLimits.IsGuestVolumeReached(prePart, from, to, short48M.GuestPartitionBytes, short48M.GuestVolumeBytes),
+                "execution threshold unexpectedly accepted volume 48 MiB short");
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to, short48M, out _),
+                "TryMatchCommittedExpansion accepted volume 48 MiB short");
+            var resShort48M = DiskExpansionLimits.ResolveFailureReadback(vmId, beforeRunning, to, short48M);
+            Assert(!resShort48M.Completed && resShort48M.StatusLine.Contains("来宾回读未达标") && resShort48M.DetailMessage.Contains("未达标"),
+                "ResolveFailureReadback did not report live readback under-threshold for 48 MiB short volume");
+
+            // Threshold boundary -1 byte on live partition and live volume must both fail.
+            var partShort1B = actualCommittedLive with { GuestPartitionBytes = minPart - 1, GuestVolumeBytes = minVol };
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to, partShort1B, out _),
+                "live partition 1 byte below threshold was accepted");
+            Assert(!DiskExpansionLimits.ResolveFailureReadback(vmId, beforeRunning, to, partShort1B).Completed,
+                "live partition 1 byte below threshold resolved as completed");
+
+            var volShort1B = actualCommittedLive with { GuestPartitionBytes = minPart, GuestVolumeBytes = minVol - 1 };
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to, volShort1B, out _),
+                "live volume 1 byte below threshold was accepted");
+            Assert(!DiskExpansionLimits.ResolveFailureReadback(vmId, beforeRunning, to, volShort1B).Completed,
+                "live volume 1 byte below threshold resolved as completed");
+
+            // Remediation 1 Case B: committed record still holding pre-expansion volume must be rejected.
+            var preVolRecord = committedRecord with { VolumeBytes = prePart };
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to,
+                actualCommittedLive with { LastExpansion = preVolRecord }, out _),
+                "committed record with pre-expansion volume was accepted");
+            var resPreVol = DiskExpansionLimits.ResolveFailureReadback(vmId, beforeRunning, to,
+                actualCommittedLive with { LastExpansion = preVolRecord });
+            Assert(!resPreVol.Completed && resPreVol.StatusLine.Contains("未确认实际阶段"),
+                "pre-expansion committed record was not rejected cleanly");
+
+            // Committed record with unexpanded partition or missing baseline/partition must be rejected.
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to,
+                actualCommittedLive with { LastExpansion = committedRecord with { PartitionBytes = prePart } }, out _),
+                "committed record with pre-expansion partition was accepted");
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeOff, to,
+                actualCommittedLive with { State = "Off", GuestVolumeKnown = false, LastExpansion = committedRecord with { PrePartitionBytes = 0 } }, out _),
+                "powered-off readback without any pre-expansion baseline was accepted");
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to,
+                actualCommittedLive with { LastExpansion = committedRecord with { PartitionBytes = 0 } }, out _),
+                "committed record without PartitionBytes was accepted");
+
+            // Remediation 1 Case C: read-only probe reporting EXPAND_LAYOUT must NOT declare completed,
+            // and must preserve committed history while explicitly stating layout verification failed.
+            var layoutFailed = actualCommittedLive with
+            {
+                GuestVolumeKnown = false,
+                GuestVolumeBytes = 0,
+                GuestPartitionBytes = 0,
+                GuestBlocker = "EXPAND_LAYOUT"
+            };
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to, layoutFailed, out _),
+                "EXPAND_LAYOUT probe failure was accepted as completed");
+            var resLayout = DiskExpansionLimits.ResolveFailureReadback(vmId, beforeRunning, to, layoutFailed);
+            Assert(!resLayout.Completed &&
+                resLayout.StatusLine.Contains("来宾布局核验失败") &&
+                resLayout.DetailMessage.Contains("EXPAND_LAYOUT") &&
+                resLayout.DetailMessage.Contains("提交时验证的来宾 C 盘") &&
+                resLayout.DetailMessage.Contains("120 GiB"),
+                "EXPAND_LAYOUT readback did not preserve committed history and report layout failure");
+
+            // EXPAND_ENCRYPTED probe failure must also reject completion while preserving history.
+            var encryptedFailed = layoutFailed with { GuestBlocker = "EXPAND_ENCRYPTED" };
+            var resEnc = DiskExpansionLimits.ResolveFailureReadback(vmId, beforeRunning, to, encryptedFailed);
+            Assert(!resEnc.Completed && resEnc.StatusLine.Contains("加密状态核验失败") && resEnc.DetailMessage.Contains("提交时验证的来宾 C 盘"),
+                "EXPAND_ENCRYPTED readback did not report encryption verification failure");
+
+            // Legacy task without lastDiskExpansion must not throw and must not claim completed.
+            var legacyNoRecord = actualCommittedLive with { LastExpansion = null };
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to, legacyNoRecord, out _),
+                "missing lastDiskExpansion falsely matched");
+            var resLegacy = DiskExpansionLimits.ResolveFailureReadback(vmId, beforeRunning, to, legacyNoRecord);
+            Assert(!resLegacy.Completed && resLegacy.StatusLine.Contains("未确认实际阶段"),
+                "legacy task without lastDiskExpansion did not degrade safely");
 
             // Counterexample 1: stale prior expansion record (60 -> 80 GiB) must NOT match 80 -> 120 GiB.
             var staleRecord = committedRecord with { From = 60 * DiskExpansionLimits.GiB, To = from };
-            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, before, to,
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to,
                 actualCommittedLive with { LastExpansion = staleRecord }, out _),
                 "stale prior expansion record falsely matched current operation");
 
             // Counterexample 2: disk ID mismatch (either in actual VHD or in lastExpansion).
-            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, before, to,
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to,
                 actualCommittedLive with { DiskId = otherDiskId }, out _),
                 "actual diskId mismatch was accepted");
-            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, before, to,
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to,
                 actualCommittedLive with { LastExpansion = committedRecord with { DiskId = otherDiskId } }, out _),
                 "record diskId mismatch was accepted");
 
             // Counterexample 3: VM ID mismatch or disk path mismatch.
-            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, before, to,
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to,
                 actualCommittedLive with { VmId = otherVmId }, out _),
                 "VM ID mismatch was accepted");
-            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, before, to,
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to,
                 actualCommittedLive with { LastExpansion = committedRecord with { DiskPath = otherPath } }, out _),
                 "diskPath mismatch was accepted");
 
             // Counterexample 4: actual VHDX size or confirmedDiskBytes anomaly.
-            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, before, to,
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to,
                 actualCommittedLive with { VhdBytes = 121 * DiskExpansionLimits.GiB }, out _),
                 "actual VHDX size mismatch was accepted");
-            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, before, to,
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to,
                 actualCommittedLive with { ConfirmedDiskBytes = from }, out _),
                 "uncommitted confirmedDiskBytes was accepted");
 
             // Counterexample 5: legacy record missing vmId or diskPath must NOT match as lost-response completion.
-            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, before, to,
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to,
                 actualCommittedLive with { LastExpansion = committedRecord with { VmId = "" } }, out _),
                 "legacy record without vmId falsely matched");
 
             // Counterexample 6: still pending must NOT be treated as committed.
-            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, before, to,
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to,
                 actualCommittedLive with { Pending = true }, out _),
                 "pending record was falsely marked completed");
 
-            // Counterexample 7: live guest C: unexpectedly smaller than committed volume must reject.
-            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, before, to,
-                actualCommittedLive with { GuestVolumeBytes = from - (300 * DiskExpansionLimits.MiB) }, out _),
+            // Counterexample 7: live guest C: unexpectedly unexpanded must reject.
+            Assert(!DiskExpansionLimits.TryMatchCommittedExpansion(vmId, beforeRunning, to,
+                actualCommittedLive with { GuestVolumeBytes = prePart, GuestPartitionBytes = prePart }, out _),
                 "live unexpanded guest volume was falsely marked completed");
 
             // Verify ResolveFailureReadback returns Completed=false on mismatch and preserves recovery guidance.
-            var rejected = DiskExpansionLimits.ResolveFailureReadback(vmId, before, to,
+            var rejected = DiskExpansionLimits.ResolveFailureReadback(vmId, beforeRunning, to,
                 actualCommittedLive with { LastExpansion = staleRecord });
             Assert(!rejected.Completed && rejected.StatusLine.Contains("未确认实际阶段"),
                 "mismatched recovery did not preserve warning state");

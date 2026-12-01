@@ -1085,6 +1085,8 @@ function Get-DiskExpansionReport($Target,$Data=$null) {
                 diskId=[string]$le.diskId
                 from=[long]$le.from
                 to=[long]$le.to
+                prePartitionBytes=if($le.Contains('prePartitionBytes') -and (& $isInt $le.prePartitionBytes)){[long]$le.prePartitionBytes}else{0L}
+                partitionBytes=if($le.Contains('partitionBytes') -and (& $isInt $le.partitionBytes)){[long]$le.partitionBytes}else{0L}
                 volumeBytes=[long]$le.volumeBytes
                 completedUtc=if($le.Contains('completedUtc')){[string]$le.completedUtc}else{''}
             }
@@ -1287,7 +1289,7 @@ function Invoke-TaskDiskExpansion($Data) {
             if($verified.vhd.Size -ne $to -or $verified.disk -ne $initial.disk -or [string]$verified.vhd.DiskIdentifier -ne $Data.diskId -or
                 !$verified.pending -or [long]$verified.pending.to -ne $to -or [long]$verified.pending.from -ne $from){throw 'EXPAND_CHANGED'}
             $verified.checkpoint['confirmedDiskBytes']=$to
-            $verified.checkpoint['lastDiskExpansion']=@{schema=1;vmId=[string]$id;diskPath=$verified.disk;diskId=[string]$verified.vhd.DiskIdentifier;from=$from;to=$to;volumeBytes=[long]$guest.volumeBytes;completedUtc=[datetime]::UtcNow.ToString('o')}
+            $verified.checkpoint['lastDiskExpansion']=@{schema=1;vmId=[string]$id;diskPath=$verified.disk;diskId=[string]$verified.vhd.DiskIdentifier;from=$from;to=$to;prePartitionBytes=[long]$verified.pending.partitionBytes;partitionBytes=[long]$guest.partitionBytes;volumeBytes=[long]$guest.volumeBytes;completedUtc=[datetime]::UtcNow.ToString('o')}
             $null=$verified.checkpoint.Remove('diskExpansion')
             Save-DiskExpansionCheckpoint $verified
             return @{vhdBytes=$to;volumeBytes=[long]$guest.volumeBytes;diskPath=$verified.disk;state=[string]$verified.vm.State}

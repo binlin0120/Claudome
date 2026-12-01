@@ -12,7 +12,9 @@ internal record DiskExpansionCompletedRecord(
     long From,
     long To,
     long VolumeBytes,
-    string CompletedUtc = "");
+    string CompletedUtc = "",
+    long PrePartitionBytes = 0,
+    long PartitionBytes = 0);
 
 internal record DiskExpansionPreview(
     string State,
@@ -75,19 +77,44 @@ internal static class DiskExpansionLimits
         return actualPartitionBytes >= minPartition && actualVolumeBytes >= minPartition - (16 * MiB);
     }
 
+    internal static bool IsDefinitiveGuestProbeBlocker(string? blocker) =>
+        !string.IsNullOrWhiteSpace(blocker) &&
+        !string.Equals(blocker, "EXPAND_GUEST_CHANNEL", StringComparison.OrdinalIgnoreCase);
+
     internal static bool IsResumeCommitReady(DiskExpansionPreview data) =>
         data.Pending && data.VolumePending && data.GuestVolumeKnown &&
+        !IsDefinitiveGuestProbeBlocker(data.GuestBlocker) &&
         (data.GuestVolumeReached ||
          IsGuestVolumeReached(data.PendingPartitionBytes, data.FromBytes, data.TargetBytes, data.GuestPartitionBytes, data.GuestVolumeBytes));
 
-    internal static bool TryMatchCommittedExpansion(
+    private static long ResolvePreExpansionPartitionBaseline(DiskExpansionPreview before, DiskExpansionCompletedRecord last)
+    {
+        var beforeBaseline = before.Pending
+            ? before.PendingPartitionBytes
+            : (before.GuestVolumeKnown ? before.GuestPartitionBytes : 0);
+        var recordedBaseline = last.PrePartitionBytes;
+        if (beforeBaseline > 0)
+        {
+            if (beforeBaseline > before.FromBytes) return 0;
+            if (recordedBaseline > 0 && (recordedBaseline > before.FromBytes || recordedBaseline != beforeBaseline))
+                return 0;
+            return beforeBaseline;
+        }
+        if (recordedBaseline > 0 && recordedBaseline <= before.FromBytes)
+            return recordedBaseline;
+        return 0;
+    }
+
+    private static bool TryMatchCommittedRecordBase(
         string expectedVmId,
         DiskExpansionPreview before,
         long expectedTargetBytes,
         DiskExpansionPreview actual,
-        out DiskExpansionCompletedRecord? matched)
+        out DiskExpansionCompletedRecord? matched,
+        out long prePartitionBytes)
     {
         matched = null;
+        prePartitionBytes = 0;
         if (actual.Pending || actual.VolumePending || actual.LastExpansion is not { } last)
             return false;
         if (!Guid.TryParse(expectedVmId, out var expVm) || expVm == Guid.Empty ||
@@ -110,11 +137,39 @@ internal static class DiskExpansionLimits
             return false;
         if (actual.VhdBytes != expectedTargetBytes || actual.ConfirmedDiskBytes != expectedTargetBytes)
             return false;
+        var baseline = ResolvePreExpansionPartitionBaseline(before, last);
+        if (baseline <= 0)
+            return false;
         if (last.VolumeBytes <= 0 || last.VolumeBytes > expectedTargetBytes)
             return false;
-        if (actual.GuestVolumeKnown &&
-            (actual.GuestVolumeBytes < last.VolumeBytes - (64 * MiB) || actual.GuestVolumeBytes > expectedTargetBytes))
+        if (last.PartitionBytes <= 0 || last.PartitionBytes > expectedTargetBytes)
             return false;
+        if (!IsGuestVolumeReached(baseline, before.FromBytes, expectedTargetBytes, last.PartitionBytes, last.VolumeBytes))
+            return false;
+        matched = last;
+        prePartitionBytes = baseline;
+        return true;
+    }
+
+    internal static bool TryMatchCommittedExpansion(
+        string expectedVmId,
+        DiskExpansionPreview before,
+        long expectedTargetBytes,
+        DiskExpansionPreview actual,
+        out DiskExpansionCompletedRecord? matched)
+    {
+        matched = null;
+        if (!TryMatchCommittedRecordBase(expectedVmId, before, expectedTargetBytes, actual, out var last, out var baseline) || last is null)
+            return false;
+        if (IsDefinitiveGuestProbeBlocker(actual.GuestBlocker))
+            return false;
+        if (actual.GuestVolumeKnown)
+        {
+            if (actual.GuestPartitionBytes <= 0 || actual.GuestPartitionBytes > expectedTargetBytes ||
+                actual.GuestVolumeBytes <= 0 || actual.GuestVolumeBytes > expectedTargetBytes ||
+                !IsGuestVolumeReached(baseline, before.FromBytes, expectedTargetBytes, actual.GuestPartitionBytes, actual.GuestVolumeBytes))
+                return false;
+        }
         matched = last;
         return true;
     }
@@ -125,17 +180,50 @@ internal static class DiskExpansionLimits
         long expectedTargetBytes,
         DiskExpansionPreview actual)
     {
-        if (TryMatchCommittedExpansion(expectedVmId, before, expectedTargetBytes, actual, out var committed) && committed is not null)
+        if (TryMatchCommittedRecordBase(expectedVmId, before, expectedTargetBytes, actual, out var committed, out var baseline) && committed is not null)
         {
+            if (IsDefinitiveGuestProbeBlocker(actual.GuestBlocker))
+            {
+                var failureTitle = string.Equals(actual.GuestBlocker, "EXPAND_LAYOUT", StringComparison.OrdinalIgnoreCase)
+                    ? "当前来宾布局核验失败（EXPAND_LAYOUT）"
+                    : string.Equals(actual.GuestBlocker, "EXPAND_ENCRYPTED", StringComparison.OrdinalIgnoreCase)
+                        ? "当前来宾加密状态核验失败（EXPAND_ENCRYPTED）"
+                        : $"当前来宾核验失败（{actual.GuestBlocker}）";
+                var reason = DescribeGuestBlocker(actual.GuestBlocker) ?? actual.GuestBlocker;
+                var detail =
+                    $"已读到本次扩容的已提交历史记录，但当前只读探测报告{failureTitle}，未确认为最终完成。\n" +
+                    $"原 VHDX 容量：{Capacity(actual.VhdBytes)}\n" +
+                    $"提交时验证的来宾 C 盘：{Capacity(committed.VolumeBytes)}\n" +
+                    $"原盘路径：{actual.DiskPath}\n" +
+                    $"原因：{reason}\n" +
+                    "请重开「扩容系统盘」或核对来宾分区状态，不要手动再次叠加容量。";
+                return new(false, $"已读到本次提交记录，但{failureTitle}，未确认最终完成。", detail);
+            }
+            if (actual.GuestVolumeKnown &&
+                (actual.GuestPartitionBytes <= 0 || actual.GuestPartitionBytes > expectedTargetBytes ||
+                 actual.GuestVolumeBytes <= 0 || actual.GuestVolumeBytes > expectedTargetBytes ||
+                 !IsGuestVolumeReached(baseline, before.FromBytes, expectedTargetBytes, actual.GuestPartitionBytes, actual.GuestVolumeBytes)))
+            {
+                var detail =
+                    "已读到本次扩容的已提交历史记录，但当前来宾回读未达标（与执行端分区/卷达标阈值不一致），未确认为最终完成。\n" +
+                    $"原 VHDX 容量：{Capacity(actual.VhdBytes)}\n" +
+                    $"提交时验证的来宾 C 盘：{Capacity(committed.VolumeBytes)}\n" +
+                    $"当前实测来宾 C 盘：分区 {Capacity(actual.GuestPartitionBytes)} / 卷 {Capacity(actual.GuestVolumeBytes)}\n" +
+                    $"原盘路径：{actual.DiskPath}\n" +
+                    "请重开「扩容系统盘」核对实际状态，不要手动再次叠加容量。";
+                return new(false, "已读到本次提交记录，但当前来宾回读未达标，未确认最终完成。", detail);
+            }
             var liveLine = actual.GuestVolumeKnown
                 ? $"\n当前实测来宾 C 盘：{Capacity(actual.GuestVolumeBytes)}"
-                : "";
-            var detail =
+                : (string.Equals(actual.GuestBlocker, "EXPAND_GUEST_CHANNEL", StringComparison.OrdinalIgnoreCase)
+                    ? "\n说明：当前来宾管理通道暂不可用，以上为提交时验证通过的来宾 C 盘容量。"
+                    : "");
+            var okDetail =
                 $"已通过只读回读确认本次系统盘扩容已完成并提交（原操作响应在回传时丢失）。\n" +
                 $"原 VHDX 容量：{Capacity(actual.VhdBytes)}\n" +
                 $"提交时验证的来宾 C 盘：{Capacity(committed.VolumeBytes)}{liveLine}\n" +
                 $"原盘路径：{actual.DiskPath}";
-            return new(true, "已通过只读回读确认本次系统盘扩容已完成。", detail);
+            return new(true, "已通过只读回读确认本次系统盘扩容已完成。", okDetail);
         }
         if (IsResumeCommitReady(actual))
         {
