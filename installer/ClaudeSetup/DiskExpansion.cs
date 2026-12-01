@@ -1,0 +1,518 @@
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using Microsoft.Win32;
+
+namespace ClaudeSetup;
+
+internal record DiskExpansionCompletedRecord(
+    string VmId,
+    string DiskPath,
+    string DiskId,
+    long From,
+    long To,
+    long VolumeBytes,
+    string CompletedUtc = "");
+
+internal record DiskExpansionPreview(
+    string State,
+    string DiskPath,
+    string DiskId,
+    long VhdBytes,
+    long FreeBytes,
+    long FromBytes,
+    long TargetBytes,
+    bool Pending,
+    bool VolumePending,
+    bool LeaveOff,
+    bool GuestVolumeKnown = false,
+    long GuestVolumeBytes = 0,
+    long GuestPartitionBytes = 0,
+    string GuestBlocker = "",
+    string VmId = "",
+    long PendingPartitionBytes = 0,
+    bool GuestVolumeReached = false,
+    long ConfirmedDiskBytes = 0,
+    DiskExpansionCompletedRecord? LastExpansion = null);
+
+internal record DiskExpansionResult(long VhdBytes, long VolumeBytes, string DiskPath, string State);
+
+internal record DiskExpansionFailureOutcome(bool Completed, string StatusLine, string DetailMessage);
+
+internal static class DiskExpansionLimits
+{
+    internal const long GiB = 1L << 30;
+    internal const long MiB = 1L << 20;
+    internal const long Maximum = 64L << 40;
+
+    internal static bool TryTarget(long current, string added, out long target)
+    {
+        target = 0;
+        if (!long.TryParse(added, out var increase) || increase <= 0 || current <= 0 || current % GiB != 0 ||
+            current > Maximum || increase > (Maximum - current) / GiB) return false;
+        target = current + increase * GiB;
+        return true;
+    }
+
+    internal static bool TryEstimateVolume(long baseVolumeOrPartitionBytes, long fromVhdBytes, long targetVhdBytes, out long estimatedVolumeBytes)
+    {
+        estimatedVolumeBytes = 0;
+        if (baseVolumeOrPartitionBytes <= 0 || fromVhdBytes <= 0 || targetVhdBytes <= fromVhdBytes || targetVhdBytes > Maximum)
+            return false;
+        var delta = targetVhdBytes - fromVhdBytes;
+        if (baseVolumeOrPartitionBytes > Maximum - delta) return false;
+        estimatedVolumeBytes = baseVolumeOrPartitionBytes + delta;
+        return true;
+    }
+
+    // Matches HyperVWorker.ps1 Test-DiskExpansionGuestReached byte-for-byte.
+    internal static bool IsGuestVolumeReached(long prePartitionBytes, long fromVhdBytes, long targetVhdBytes,
+        long actualPartitionBytes, long actualVolumeBytes)
+    {
+        if (prePartitionBytes <= 0 || fromVhdBytes <= 0 || targetVhdBytes <= fromVhdBytes || targetVhdBytes > Maximum)
+            return false;
+        var minPartition = prePartitionBytes + (targetVhdBytes - fromVhdBytes) - (16 * MiB);
+        return actualPartitionBytes >= minPartition && actualVolumeBytes >= minPartition - (16 * MiB);
+    }
+
+    internal static bool IsResumeCommitReady(DiskExpansionPreview data) =>
+        data.Pending && data.VolumePending && data.GuestVolumeKnown &&
+        (data.GuestVolumeReached ||
+         IsGuestVolumeReached(data.PendingPartitionBytes, data.FromBytes, data.TargetBytes, data.GuestPartitionBytes, data.GuestVolumeBytes));
+
+    internal static bool TryMatchCommittedExpansion(
+        string expectedVmId,
+        DiskExpansionPreview before,
+        long expectedTargetBytes,
+        DiskExpansionPreview actual,
+        out DiskExpansionCompletedRecord? matched)
+    {
+        matched = null;
+        if (actual.Pending || actual.VolumePending || actual.LastExpansion is not { } last)
+            return false;
+        if (!Guid.TryParse(expectedVmId, out var expVm) || expVm == Guid.Empty ||
+            !Guid.TryParse(actual.VmId, out var actVm) || actVm != expVm ||
+            !Guid.TryParse(last.VmId, out var recVm) || recVm != expVm)
+            return false;
+        if (string.IsNullOrWhiteSpace(before.DiskPath) || string.IsNullOrWhiteSpace(actual.DiskPath) || string.IsNullOrWhiteSpace(last.DiskPath))
+            return false;
+        string Norm(string path) => Path.GetFullPath(path);
+        if (!string.Equals(Norm(before.DiskPath), Norm(actual.DiskPath), StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(Norm(before.DiskPath), Norm(last.DiskPath), StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (string.IsNullOrWhiteSpace(before.DiskId) ||
+            !string.Equals(before.DiskId, actual.DiskId, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(before.DiskId, last.DiskId, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (before.FromBytes <= 0 || expectedTargetBytes <= before.FromBytes || expectedTargetBytes > Maximum)
+            return false;
+        if (last.From != before.FromBytes || last.To != expectedTargetBytes)
+            return false;
+        if (actual.VhdBytes != expectedTargetBytes || actual.ConfirmedDiskBytes != expectedTargetBytes)
+            return false;
+        if (last.VolumeBytes <= 0 || last.VolumeBytes > expectedTargetBytes)
+            return false;
+        if (actual.GuestVolumeKnown &&
+            (actual.GuestVolumeBytes < last.VolumeBytes - (64 * MiB) || actual.GuestVolumeBytes > expectedTargetBytes))
+            return false;
+        matched = last;
+        return true;
+    }
+
+    internal static DiskExpansionFailureOutcome ResolveFailureReadback(
+        string expectedVmId,
+        DiskExpansionPreview before,
+        long expectedTargetBytes,
+        DiskExpansionPreview actual)
+    {
+        if (TryMatchCommittedExpansion(expectedVmId, before, expectedTargetBytes, actual, out var committed) && committed is not null)
+        {
+            var liveLine = actual.GuestVolumeKnown
+                ? $"\n当前实测来宾 C 盘：{Capacity(actual.GuestVolumeBytes)}"
+                : "";
+            var detail =
+                $"已通过只读回读确认本次系统盘扩容已完成并提交（原操作响应在回传时丢失）。\n" +
+                $"原 VHDX 容量：{Capacity(actual.VhdBytes)}\n" +
+                $"提交时验证的来宾 C 盘：{Capacity(committed.VolumeBytes)}{liveLine}\n" +
+                $"原盘路径：{actual.DiskPath}";
+            return new(true, "已通过只读回读确认本次系统盘扩容已完成。", detail);
+        }
+        if (IsResumeCommitReady(actual))
+        {
+            const string msg = "原 VHDX 与来宾 C 盘均已达到本次目标，尚待完成提交。请重开「扩容系统盘」确认回读并完成提交，不会再次扩大 VHDX 或调整分区。";
+            return new(false, msg, msg);
+        }
+        if (actual.VolumePending)
+        {
+            const string msg = "虚拟硬盘已扩容，C 盘尚未完成。请重开「扩容系统盘」继续补完 C 盘，不要重新填写增加量。";
+            return new(false, msg, msg);
+        }
+        if (actual.Pending)
+        {
+            const string msg = "扩容绝对目标已记录，尚未确认原 VHDX 扩大。重开入口可按原目标继续。";
+            return new(false, msg, msg);
+        }
+        if (actual.VhdBytes == before.FromBytes)
+        {
+            const string msg = "回读显示原虚拟硬盘容量未改变。";
+            return new(false, msg, msg);
+        }
+        const string fallback = "未确认实际阶段；请重开「扩容系统盘」核对，不要手动再次叠加容量。";
+        return new(false, fallback, fallback);
+    }
+
+    internal static string Capacity(long size) => $"{(double)size / GiB:0.##} GiB";
+
+    internal static string? DescribeGuestBlocker(string? blocker) => blocker switch
+    {
+        "EXPAND_LAYOUT" => "预检发现来宾 C 盘布局不符合首版扩容要求（例如 C 盘后存在恢复分区或其他阻挡分区、多块磁盘或非 GPT/NTFS）。本程序不会自动移动或删除分区。",
+        "EXPAND_ENCRYPTED" => "预检发现来宾 C 盘已启用加密/BitLocker 或无法确认未加密状态。本程序不会自动关闭加密。",
+        "EXPAND_GUEST_CHANNEL" => "当前尚未建立只读来宾核验通道（可能仍在开机或需确认来宾密码）；点击确认扩容时将先完成来宾校验，校验不通过不会写盘。",
+        _ => null
+    };
+}
+
+public sealed partial class SetupWindow
+{
+    private bool diskExpansionActive;
+
+    private string? ResolveExpansionPreviewPassword(SessionState target)
+    {
+        var current = CurrentGuestPassword();
+        if (target.Options.HasUsableGuestPassword(current)) return current;
+        if (target.Options.Remember && SecretStore.Load(target) is { } saved &&
+            target.Options.HasUsableGuestPassword(saved.VmPassword))
+            return saved.VmPassword;
+        return null;
+    }
+
+    private void ShowHyperVResources()
+    {
+        if (busy || connectingConsole || SharingOperationActive || !state.SetupFinished || state.Options.PlatformId != "hyperv")
+        {
+            Notice("请先结束当前操作，并载入已完成的 Claudome Hyper-V 专线任务。");
+            return;
+        }
+        var panel = new StackPanel { Margin = new Thickness(24) };
+        var menu = new Window
+        {
+            Title = "资源调整",
+            Owner = this,
+            Width = 450,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            Background = Surface,
+            Foreground = Ink,
+            Content = panel
+        };
+        panel.Children.Add(Text("原地扩大当前 Claudome Hyper-V 虚拟机内的 C 盘，继续使用原宿主目录下的原 VHDX，不搬盘、不重装、不改网络与软件。", 13));
+        panel.Children.Add(Action("扩容系统盘…", async (_, _) => { menu.Close(); await ShowDiskExpansion(); }, true));
+        ShowDecisionDialog(menu);
+    }
+
+    internal Window BuildDiskExpansionDialog(
+        string vmName,
+        DiskExpansionPreview data,
+        string? savedPassword,
+        out Func<long> getSelectedTarget,
+        out Func<string> getBackupPath,
+        out Func<string> getEnteredPassword)
+    {
+        var needBackup = !data.VolumePending;
+        var hardGuestBlocker = data.GuestBlocker is "EXPAND_LAYOUT" or "EXPAND_ENCRYPTED";
+        var commitReady = DiskExpansionLimits.IsResumeCommitReady(data);
+        var panel = new StackPanel { Margin = new Thickness(24, 16, 24, 12) };
+        var dialog = new Window
+        {
+            Title = "扩容系统盘 · " + vmName,
+            Owner = this,
+            Width = 610,
+            SizeToContent = SizeToContent.Height,
+            MaxHeight = Math.Max(380, SystemParameters.WorkArea.Height - 44),
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize,
+            Background = Surface,
+            Foreground = Ink,
+            Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }
+        };
+
+        var currentC = data.GuestVolumeKnown
+            ? DiskExpansionLimits.Capacity(data.GuestVolumeBytes)
+            : (data.State == "Off"
+                ? "关机状态（只读预览未私自开机，待核验）"
+                : "来宾暂无法回读（待核验）");
+
+        var lastSummary = "";
+        if (!data.Pending && data.LastExpansion is { } prev &&
+            prev.From > 0 && prev.To > prev.From && prev.VolumeBytes > 0 &&
+            string.Equals(prev.DiskId, data.DiskId, StringComparison.OrdinalIgnoreCase) &&
+            prev.To == data.VhdBytes &&
+            (data.ConfirmedDiskBytes == 0 || prev.To == data.ConfirmedDiskBytes))
+        {
+            lastSummary = $"\n上次已完成扩容：{DiskExpansionLimits.Capacity(prev.From)} → {DiskExpansionLimits.Capacity(prev.To)}（提交时验证的 C 盘：{DiskExpansionLimits.Capacity(prev.VolumeBytes)}）";
+        }
+
+        panel.Children.Add(Text(
+            $"目标：虚拟机内的 C 盘（原地扩容，不换虚拟机、不搬目录）\n" +
+            $"宿主原 VHDX：{data.DiskPath}\n" +
+            $"当前 VHDX 容量：{DiskExpansionLimits.Capacity(data.VhdBytes)} · 宿主卷剩余：{DiskExpansionLimits.Capacity(data.FreeBytes)}\n" +
+            $"当前来宾 C 盘：{currentC}{lastSummary}",
+            13, false));
+
+        if (commitReady)
+        {
+            panel.Children.Add(Text(
+                $"原 VHDX 与来宾 C 盘均已达到本次目标（实测 C 盘：{DiskExpansionLimits.Capacity(data.GuestVolumeBytes)}），尚待完成提交。确认后只回读核验并提交记录，不会再次扩大 VHDX 或调整分区。",
+                12));
+        }
+        else if (data.VolumePending && data.GuestVolumeKnown)
+        {
+            panel.Children.Add(Text(
+                $"虚拟硬盘已扩容，C 盘尚未完成（当前实测 C 盘：{DiskExpansionLimits.Capacity(data.GuestVolumeBytes)}）。继续只核对既定绝对目标并补完来宾 C 盘扩展，不会再次增加容量，也不自动缩回。",
+                12));
+        }
+        else if (data.VolumePending)
+        {
+            panel.Children.Add(Text(
+                "虚拟硬盘已扩容，来宾 C 盘状态待核验（当前未能回读来宾 C 盘）。继续将核对既定绝对目标并按实际状态补完 C 盘或完成提交，不会再次增加容量，也不自动缩回。",
+                12));
+        }
+        else
+        {
+            panel.Children.Add(Text(
+                "只提高原动态 VHDX 的容量上限，再把新增相邻空间扩给来宾 C 盘。VHDX 总容量与来宾 C 盘容量受分区及文件系统开销影响并不完全相等；宿主实际占用随来宾写入增长。",
+                12));
+        }
+
+        if (DiskExpansionLimits.DescribeGuestBlocker(data.GuestBlocker) is { } blockerText)
+            panel.Children.Add(Text(blockerText, 12, false));
+
+        if (data.Pending)
+        {
+            string pendingDetail;
+            if (commitReady)
+            {
+                pendingDetail = $"（C 盘已达到目标，实测 {DiskExpansionLimits.Capacity(data.GuestVolumeBytes)}，待完成提交）";
+            }
+            else if (data.GuestVolumeKnown && data.PendingPartitionBytes > 0 &&
+                DiskExpansionLimits.TryEstimateVolume(data.PendingPartitionBytes, data.FromBytes, data.TargetBytes, out var estFromBaseline))
+            {
+                pendingDetail = $"（当前实测 C 盘：{DiskExpansionLimits.Capacity(data.GuestVolumeBytes)}；基于扩容前基准预计可用 C 盘：约 {DiskExpansionLimits.Capacity(estFromBaseline)}）";
+            }
+            else if (data.GuestVolumeKnown)
+            {
+                pendingDetail = $"（当前实测 C 盘：{DiskExpansionLimits.Capacity(data.GuestVolumeBytes)}；缺少扩容前基准，预计容量待核验）";
+            }
+            else
+            {
+                pendingDetail = "（来宾暂无法回读，实际与预计容量待核验）";
+            }
+            panel.Children.Add(Text(
+                $"已记录绝对目标：{DiskExpansionLimits.Capacity(data.FromBytes)} → {DiskExpansionLimits.Capacity(data.TargetBytes)}（锁定原目标，不重复累加）{pendingDetail}",
+                12, false));
+        }
+
+        var increase = Input("40");
+        var targetLabel = Text("", 12, false);
+        if (!data.Pending)
+        {
+            panel.Children.Add(Field("增加量（整数 GiB）", increase));
+            panel.Children.Add(targetLabel);
+            void UpdateTarget()
+            {
+                if (!DiskExpansionLimits.TryTarget(data.FromBytes, increase.Text, out var bytes))
+                {
+                    targetLabel.Text = "请填写有效的正整数 GiB 增加量（总容量不超过 64 TiB）。";
+                    return;
+                }
+                var estimateText = data.GuestVolumeKnown &&
+                    DiskExpansionLimits.TryEstimateVolume(data.GuestVolumeBytes, data.FromBytes, bytes, out var estC)
+                    ? $"\n扩容后预计可用 C 盘：约 {DiskExpansionLimits.Capacity(estC)}（略小于 VHDX 总容量）"
+                    : "\n扩容后预计可用 C 盘：待回读来宾后核验（略小于目标 VHDX 总容量）";
+                targetLabel.Text = $"目标 VHDX 容量：{DiskExpansionLimits.Capacity(bytes)}{estimateText}";
+            }
+            increase.TextChanged += (_, _) => UpdateTarget();
+            UpdateTarget();
+        }
+
+        var backup = Input("");
+        backup.IsReadOnly = true;
+        var backupConfirmed = new CheckBox
+        {
+            Content = "这是扩容前创建、位于另一宿主卷且经核验可恢复的离线备份",
+            Foreground = Ink,
+            Margin = new Thickness(0, 5, 0, 12)
+        };
+        if (needBackup)
+        {
+            panel.Children.Add(Text("写盘前需核对另一宿主卷上的未挂载 VHDX 离线备份（核对同盘标识、扩容前容量与 VHDX 完整性，不代替人工恢复演练）。", 12));
+            panel.Children.Add(Field("系统盘离线备份", backup));
+            panel.Children.Add(Action("选择备份文件…", (_, _) =>
+            {
+                var picker = new OpenFileDialog
+                {
+                    CheckFileExists = true,
+                    Multiselect = false,
+                    Filter = "Hyper-V 虚拟硬盘 (*.vhdx)|*.vhdx"
+                };
+                if (picker.ShowDialog(dialog) == true) backup.Text = picker.FileName;
+            }));
+            panel.Children.Add(backupConfirmed);
+        }
+
+        panel.Children.Add(Text(
+            (commitReady
+                ? "确认后只执行来宾与宿主只读回读核验并提交完成记录。"
+                : data.State == "Running" && !data.VolumePending
+                    ? "请先保存虚拟机内正在编辑的工作。核验通过后将正常关机扩盘并重新启动扩展 C 盘；无法正常关机将立即停止，不强制断电。"
+                    : data.State == "Off"
+                        ? "当前虚拟机已关机：确认后将先正常开机核验来宾 C 盘布局，关机扩盘后再启动完成 C 盘扩展。"
+                        : "继续将核对运行中的来宾并完成 C 盘扩展。") +
+            (data.LeaveOff ? " 完成后将尝试恢复正常关机；不会强制断电。" : " 完成后保持运行。"),
+            12));
+
+        var credentials = new PasswordBox { Margin = new Thickness(0, 0, 0, 12) };
+        if (string.IsNullOrEmpty(savedPassword))
+        {
+            panel.Children.Add(Text("来宾 Windows 管理员密码（仅用于本次受控 PowerShell Direct 通道，不落盘）", 12));
+            panel.Children.Add(credentials);
+        }
+
+        long selected = data.Pending ? data.TargetBytes : 0;
+        var confirmLabel = commitReady ? "确认回读并完成提交" : data.Pending ? "确认并继续本次扩容" : "确认并扩容";
+        var confirmButton = Action(confirmLabel, (_, _) =>
+        {
+            if (hardGuestBlocker)
+            {
+                MessageBox.Show(dialog, DiskExpansionLimits.DescribeGuestBlocker(data.GuestBlocker) ?? "当前来宾磁盘状态不符合首版扩容要求。", dialog.Title);
+                return;
+            }
+            if (data.Pending) selected = data.TargetBytes;
+            else if (!DiskExpansionLimits.TryTarget(data.FromBytes, increase.Text, out selected))
+            {
+                MessageBox.Show(dialog, "请填写有效的正整数 GiB 增加量。", dialog.Title);
+                return;
+            }
+            if (needBackup && (backupConfirmed.IsChecked != true || !File.Exists(backup.Text)))
+            {
+                MessageBox.Show(dialog, "请先选择并确认另一宿主卷上的可恢复离线备份。", dialog.Title);
+                return;
+            }
+            if (needBackup && data.FreeBytes < (selected - data.FromBytes) + (512L << 20))
+            {
+                MessageBox.Show(dialog, "原盘所在宿主卷剩余空间不足（至少需要增加量再加 512 MiB 余量），未开始扩容。", dialog.Title);
+                return;
+            }
+            if (string.IsNullOrEmpty(savedPassword) && string.IsNullOrEmpty(credentials.Password))
+            {
+                MessageBox.Show(dialog, "请输入来宾 Windows 管理员密码。", dialog.Title);
+                return;
+            }
+            dialog.DialogResult = true;
+        }, true);
+        confirmButton.IsEnabled = !hardGuestBlocker;
+
+        panel.Children.Add(Row(confirmButton, Action("取消", (_, _) => dialog.DialogResult = false)));
+
+        getSelectedTarget = () => selected;
+        getBackupPath = () => backup.Text;
+        getEnteredPassword = () =>
+        {
+            var value = string.IsNullOrEmpty(savedPassword) ? credentials.Password : savedPassword;
+            credentials.Clear();
+            return value;
+        };
+        return dialog;
+    }
+
+    private async Task ShowDiskExpansion()
+    {
+        if (busy || !state.SetupFinished || closeAfterPause) return;
+        var original = state;
+        var savedPassword = ResolveExpansionPreviewPassword(original);
+        DiskExpansionPreview? preview = null;
+        busy = true;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            await using var backend = new HyperV();
+            preview = await backend.InspectDiskExpansion(original, savedPassword, timeout.Token);
+        }
+        catch (Exception ex) { Notice(Redaction.SafeError(ex)); }
+        finally { busy = false; CompleteCloseAfterPause(); }
+        if (preview is null || state != original || closeAfterPause) return;
+        if (preview.State is not ("Off" or "Running"))
+        {
+            Notice("虚拟机当前未处于正常运行或关机状态，请先处理当前状态后再试。");
+            return;
+        }
+
+        var data = preview;
+        var dialog = BuildDiskExpansionDialog(
+            original.Options.VmName,
+            data,
+            savedPassword,
+            out var getSelectedTarget,
+            out var getBackupPath,
+            out var getEnteredPassword);
+
+        if (ShowDecisionDialog(dialog) != true || state != original || closeAfterPause)
+        {
+            _ = getEnteredPassword();
+            return;
+        }
+
+        var selected = getSelectedTarget();
+        var backupPath = getBackupPath();
+        var password = getEnteredPassword();
+        var autoConnect = autoConnectDesktop;
+        busy = true;
+        diskExpansionActive = true;
+        autoConnectDesktop = false;
+        SetDesktopConnectionStatus("正在核对并扩容系统盘，请勿同时操作这台虚拟机…");
+        try
+        {
+            using var workspaceLock = WorkspaceLock.Acquire(original);
+            await using var backend = new HyperV();
+            var result = await backend.ExpandDisk(original, password, data, selected, backupPath, CancellationToken.None);
+            SetDesktopConnectionStatus("已完成系统盘扩容，并回读确认原 VHDX 与来宾 C 盘容量。");
+            Notice(
+                $"系统盘扩容已完成。\n" +
+                $"原 VHDX 容量：{DiskExpansionLimits.Capacity(result.VhdBytes)}\n" +
+                $"来宾 C 盘容量：{DiskExpansionLimits.Capacity(result.VolumeBytes)}\n" +
+                $"原盘路径：{result.DiskPath}");
+        }
+        catch (Exception ex)
+        {
+            SetDesktopConnectionStatus("系统盘扩容响应中断，正在通过只读回读核对实际阶段…");
+            DiskExpansionFailureOutcome? outcome = null;
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+                await using var reader = new HyperV();
+                var actual = await reader.InspectDiskExpansion(original, password, timeout.Token);
+                outcome = DiskExpansionLimits.ResolveFailureReadback(original.VmId, data, selected, actual);
+            }
+            catch { /* Keep original error if follow-up readback fails. */ }
+            if (outcome is { Completed: true })
+            {
+                SetDesktopConnectionStatus(outcome.StatusLine);
+                Notice(outcome.DetailMessage);
+            }
+            else
+            {
+                var status = outcome?.StatusLine ?? "未确认实际阶段；请重开「扩容系统盘」核对，不要手动再次叠加容量。";
+                SetDesktopConnectionStatus(status);
+                Notice(status + "\n\n" + Redaction.SafeError(ex));
+            }
+        }
+        finally
+        {
+            diskExpansionActive = false;
+            autoConnectDesktop = autoConnect && !data.LeaveOff && !closeAfterPause;
+            busy = false;
+            CompleteCloseAfterPause();
+        }
+    }
+}

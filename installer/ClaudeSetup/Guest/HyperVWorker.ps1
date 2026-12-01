@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 param([string]$PipeName='',[switch]$ProbeGuestStatus,[string]$SpawnerPipeName='',[string]$RecoveryPipeName='',[switch]$SpawnerOnly)
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
 $script:supervisedChildren=[Collections.Concurrent.ConcurrentDictionary[int,Diagnostics.Process]]::new()
@@ -967,7 +967,8 @@ function Assert-InstallDrives($Vm,[string]$Path) {
 function Get-WindowsCheckpoint($Vm,[switch]$AllowAttached) {
     $path=Assert-LocalPath (Join-Path $Vm.Path '.windows-install.json') $Vm.Path
     $disk=Assert-InstallDiskPath (Join-Path $Vm.Path 'Windows11.vhdx') $Vm
-    if(Test-Path -LiteralPath $path) {
+    $hadCheckpoint=Test-Path -LiteralPath $path
+    if($hadCheckpoint) {
         if((Get-Item -LiteralPath $path).Length -gt 65536){throw 'DISK_SCOPE'}
         $c=Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable
         if($c.schema -ne 1 -or $c.vmId -ne [string]$Vm.Id -or $c.workspaceId -ne $o.WorkspaceId -or $c.isoSha256 -ne $o.IsoSha256 -or $c.imageIndex -ne $o.WindowsImageIndex -or $c.userName -ne $o.UserName -or $c.diskGb -ne $o.DiskGb -or $c.phase -notin @('planned','applying','image-ready','ready') -or @($c.preservedDisks).Count -gt 128){throw 'DISK_SCOPE'}
@@ -994,15 +995,307 @@ function Get-WindowsCheckpoint($Vm,[switch]$AllowAttached) {
         $c.diskPath=Assert-InstallDiskPath (Join-Path $Vm.Path ('Windows11-retry-'+[guid]::NewGuid().ToString('N')+'.vhdx')) $Vm
         $c.diskId='';$c.phase='planned'
     } elseif($c.phase -ne 'planned') {throw 'HYPERV_DISK_RECOVERY'}
-    Save-WindowsCheckpoint $path $c
+    if(-not $hadCheckpoint -or $c.phase -ne 'ready'){Save-WindowsCheckpoint $path $c}
     return $c
+}
+# diskGb stays the original installation size. Only the disk bound to the ready
+# checkpoint can have an independently confirmed or pending absolute capacity.
+function Test-WindowsDiskCapacity($Checkpoint,[long]$Actual) {
+    $isInt={param($v) $v -is [long] -or $v -is [int]}
+    $initial=[long]$o.DiskGb*1GB
+    $confirmed=$initial
+    if($Checkpoint.Contains('confirmedDiskBytes')) {
+        $cb=$Checkpoint.confirmedDiskBytes
+        if($Checkpoint.phase -ne 'ready' -or -not (& $isInt $cb) -or [long]$cb -lt $initial -or [long]$cb -gt 64TB -or ([long]$cb % 1GB) -ne 0){return $false}
+        $confirmed=[long]$cb
+    }
+    if(-not $Checkpoint.Contains('diskExpansion')){return $Actual -eq $confirmed}
+    $r=$Checkpoint.diskExpansion
+    if($Checkpoint.phase -ne 'ready' -or $r -isnot [System.Collections.IDictionary] -or $r.schema -ne 1 -or
+        -not (& $isInt $r.from) -or -not (& $isInt $r.to) -or -not (& $isInt $r.partitionBytes) -or
+        -not (& $isInt $r.partitionOffset) -or -not (& $isInt $r.partitionNumber)){return $false}
+    $from=[long]$r.from;$to=[long]$r.to;$pb=[long]$r.partitionBytes;$po=[long]$r.partitionOffset;$pn=[long]$r.partitionNumber
+    if($from -ne $confirmed -or $to -le $from -or $to -gt 64TB -or ($to % 1GB) -ne 0 -or
+        $r.vmId -ne $Checkpoint.vmId -or $r.diskId -ne $Checkpoint.diskId -or $r.diskPath -ne $Checkpoint.diskPath -or
+        $r.stage -notin @('prepared','disk-expanded') -or $r.leaveOff -isnot [bool] -or
+        $pb -le 0 -or $pb -ge $from -or $po -le 0 -or $po -gt ($from-$pb) -or
+        $pn -le 0 -or $pn -gt 128 -or $r.guestDiskId -notmatch '^\{?[a-fA-F0-9-]{36}\}?$'){return $false}
+    return ($Actual -eq $to -or ($r.stage -eq 'prepared' -and $Actual -eq $from))
 }
 function Confirm-WindowsDisk($Checkpoint,$Vm,[switch]$AllowAttached) {
     $path=Assert-InstallDiskPath ([string]$Checkpoint.diskPath) $Vm
     $vhd=Get-VHD -Path $path
-    if([IO.Path]::GetFullPath($vhd.Path) -ne $path -or [string]$vhd.DiskIdentifier -ne $Checkpoint.diskId -or -not $Checkpoint.diskId -or $vhd.Size -ne ([long]$o.DiskGb*1GB) -or $vhd.VhdFormat -ne 'VHDX' -or $vhd.VhdType -ne 'Dynamic' -or $vhd.ParentPath){throw 'DISK_SCOPE'}
+    if([IO.Path]::GetFullPath($vhd.Path) -ne $path -or [string]$vhd.DiskIdentifier -ne $Checkpoint.diskId -or -not $Checkpoint.diskId -or -not (Test-WindowsDiskCapacity $Checkpoint $vhd.Size) -or $vhd.VhdFormat -ne 'VHDX' -or $vhd.VhdType -ne 'Dynamic' -or $vhd.ParentPath){throw 'DISK_SCOPE'}
     if($vhd.Attached -and -not $AllowAttached){throw 'HYPERV_DISK_MOUNTED'}
     return $vhd
+}
+function Get-DiskExpansionTarget($Data) {
+    $vm=Target-VM $Data
+    $owner=Assert-LocalPath (Join-Path (Join-Path $o.Root ('machines\'+$o.VmName)) '.claude-hyperv-owner.json') $o.Root
+    if(-not (Test-OwnedVmMarker $owner ([string]$o.WorkspaceId) ([string]$o.VmName))){throw 'EXPAND_OWNERSHIP'}
+    $marker=[IO.File]::ReadAllText($owner) | ConvertFrom-Json -AsHashtable
+    if([string]$marker.vmId -ne [string]$vm.Id -or $vm.Generation -ne 2){throw 'EXPAND_OWNERSHIP'}
+    if(@(Get-VMSnapshot -VM $vm).Count -or $vm.AutomaticCheckpointsEnabled){throw 'EXPAND_CHECKPOINT'}
+    $sec=Get-VMSecurity -VM $vm
+    if(-not $sec -or $sec.Shielded -or $sec.EncryptStateAndVmMigrationTraffic){throw 'EXPAND_ENCRYPTED'}
+    if(@(Get-VMNetworkAdapter -VM $vm).Count){throw 'EXPAND_OWNERSHIP'}
+    $path=Assert-LocalPath (Join-Path $vm.Path '.windows-install.json') $vm.Path
+    if(-not [IO.File]::Exists($path) -or ([IO.FileInfo]::new($path)).Length -gt 65536){throw 'EXPAND_OWNERSHIP'}
+    $c=[IO.File]::ReadAllText($path) | ConvertFrom-Json -AsHashtable
+    if($c.schema -ne 1 -or $c.vmId -ne [string]$vm.Id -or $c.workspaceId -ne $o.WorkspaceId -or $c.isoSha256 -ne $o.IsoSha256 -or
+        $c.imageIndex -ne $o.WindowsImageIndex -or $c.userName -ne $o.UserName -or $c.diskGb -ne $o.DiskGb -or $c.phase -ne 'ready' -or @($c.preservedDisks).Count -gt 128){throw 'EXPAND_OWNERSHIP'}
+    $disk=Assert-InstallDiskPath ([string]$c.diskPath) $vm
+    if(@(Assert-InstallDrives $vm $disk).Count -ne 1){throw 'EXPAND_OWNERSHIP'}
+    $vhd=Confirm-WindowsDisk $c $vm -AllowAttached
+    if(([IO.File]::GetAttributes($disk) -band [IO.FileAttributes]::Encrypted)){throw 'EXPAND_ENCRYPTED'}
+    return @{vm=$vm; checkpoint=$c; checkpointPath=$path; disk=$disk; vhd=$vhd; pending=$c.diskExpansion}
+}
+function Get-ExpansionVolume([string]$Path) {
+    if(-not [IO.Path]::IsPathFullyQualified($Path) -or $Path.StartsWith('\\')){throw 'EXPAND_HOST_SPACE'}
+    try {
+        # Resolve the volume from the actual file rather than assume the drive letter is the volume.
+        $vol=@(Get-Volume -FilePath $Path -ErrorAction Stop)
+        if($vol.Count -ne 1 -or $vol[0].DriveType -notin @('Fixed','Removable') -or $vol[0].FileSystem -notin @('NTFS','ReFS') -or
+            -not $vol[0].UniqueId -or $null -eq $vol[0].SizeRemaining){throw 'EXPAND_HOST_SPACE'}
+        return @{ free=[long]$vol[0].SizeRemaining; id=[string]$vol[0].UniqueId }
+    }catch{throw 'EXPAND_HOST_SPACE'}
+}
+function Test-DiskExpansionGuestReached($Plan,[long]$PartitionBytes,[long]$VolumeBytes) {
+    if(-not $Plan){return $false}
+    $isInt={param($v) $v -is [long] -or $v -is [int]}
+    if(-not (& $isInt $Plan.partitionBytes) -or -not (& $isInt $Plan.from) -or -not (& $isInt $Plan.to)){return $false}
+    $min=[long]$Plan.partitionBytes+([long]$Plan.to-[long]$Plan.from)-16MB
+    return ($PartitionBytes -ge $min -and $VolumeBytes -ge ($min-16MB))
+}
+function Get-DiskExpansionReport($Target,$Data=$null) {
+    $r=$Target.pending
+    $size=[long]$Target.vhd.Size
+    $isInt={param($v) $v -is [long] -or $v -is [int]}
+    $confirmed=[long]$o.DiskGb*1GB
+    if($Target.checkpoint.Contains('confirmedDiskBytes') -and (& $isInt $Target.checkpoint.confirmedDiskBytes)) {
+        $confirmed=[long]$Target.checkpoint.confirmedDiskBytes
+    }
+    $last=$null
+    if($Target.checkpoint.Contains('lastDiskExpansion') -and $Target.checkpoint.lastDiskExpansion -is [System.Collections.IDictionary]) {
+        $le=$Target.checkpoint.lastDiskExpansion
+        if((& $isInt $le.from) -and (& $isInt $le.to) -and (& $isInt $le.volumeBytes) -and $le.diskId) {
+            $last=@{
+                vmId=if($le.Contains('vmId')){[string]$le.vmId}else{''}
+                diskPath=if($le.Contains('diskPath')){[string]$le.diskPath}else{''}
+                diskId=[string]$le.diskId
+                from=[long]$le.from
+                to=[long]$le.to
+                volumeBytes=[long]$le.volumeBytes
+                completedUtc=if($le.Contains('completedUtc')){[string]$le.completedUtc}else{''}
+            }
+        }
+    }
+    $guestKnown=$false;$guestVol=0L;$guestPart=0L;$guestBlocker=''
+    # Only probe guest C: read-only if VM is already running and caller passed credentials; never power on a stopped VM.
+    if($Target.vm.State -eq 'Running' -and $null -ne $Data -and -not [string]::IsNullOrEmpty([string]$Data.password)) {
+        try {
+            $g=Invoke-DiskExpansionGuest $Data $size $r $false 1
+            $guestKnown=$true;$guestVol=[long]$g.volumeBytes;$guestPart=[long]$g.partitionBytes
+        } catch {
+            $code=$_.Exception.Message
+            if($code -match '^EXPAND_(LAYOUT|ENCRYPTED|GUEST_CHANNEL)$'){$guestBlocker=$code}
+        }
+    }
+    $volumePending=[bool]($r -and $size -eq [long]$r.to)
+    $guestReached=[bool]($volumePending -and $guestKnown -and (Test-DiskExpansionGuestReached $r $guestPart $guestVol))
+    return @{vmId=[string]$Target.vm.Id; state=[string]$Target.vm.State; diskPath=$Target.disk; diskId=[string]$Target.vhd.DiskIdentifier; vhdBytes=$size;
+        freeBytes=(Get-ExpansionVolume $Target.disk).free; fromBytes=if($r){[long]$r.from}else{$size}; targetBytes=if($r){[long]$r.to}else{0L};
+        pending=[bool]$r; volumePending=$volumePending; leaveOff=if($r){[bool]$r.leaveOff}else{$Target.vm.State -eq 'Off'};
+        pendingPartitionBytes=if($r -and (& $isInt $r.partitionBytes)){[long]$r.partitionBytes}else{0L};
+        guestVolumeKnown=$guestKnown; guestVolumeBytes=$guestVol; guestPartitionBytes=$guestPart; guestVolumeReached=$guestReached; guestBlocker=$guestBlocker;
+        confirmedDiskBytes=$confirmed; lastExpansion=$last}
+}
+function Assert-DiskExpansionBackup($Target,[string]$Path,[long]$From,[long]$To) {
+    $volume=Get-ExpansionVolume $Target.disk
+    if($volume.free -lt (($To-$From)+512MB)){throw 'EXPAND_HOST_SPACE'}
+    try {
+        if([string]::IsNullOrWhiteSpace($Path) -or [IO.Path]::GetExtension($Path) -ne '.vhdx'){throw 'EXPAND_BACKUP'}
+        $full=Assert-LocalPath $Path ([IO.Path]::GetPathRoot($Path))
+        if((Get-ExpansionVolume $full).id -eq $volume.id){throw 'EXPAND_BACKUP'}
+        $backup=Get-VHD -Path $full
+        if($backup.Attached -or $backup.ParentPath -or $backup.VhdFormat -ne 'VHDX' -or $backup.VhdType -ne 'Dynamic' -or
+            [string]$backup.DiskIdentifier -ne [string]$Target.vhd.DiskIdentifier -or $backup.Size -ne $From -or -not (Test-VHD -Path $full -ErrorAction Stop)){throw 'EXPAND_BACKUP'}
+    }catch{throw 'EXPAND_BACKUP'}
+}
+function Assert-ExpansionDiskNotShared($Target) {
+    foreach($other in @(Get-VM | Where-Object { $_.Id -ne $Target.vm.Id })) {
+        $references=@(Get-VMHardDiskDrive -VM $other)
+        foreach($snapshot in @(Get-VMSnapshot -VM $other)) { $references+=@(Get-VMHardDiskDrive -VMSnapshot $snapshot) }
+        foreach($drive in $references) {
+            if(-not $drive.Path){continue}
+            $candidate=[IO.Path]::GetFullPath([string]$drive.Path)
+            for($depth=0; $depth -lt 32; $depth++) {
+                if($candidate -eq $Target.disk){throw 'EXPAND_SHARED_DISK'}
+                if([IO.Path]::GetExtension($candidate) -notin @('.avhdx','.avhd','.vhdx','.vhd')){throw 'EXPAND_SHARED_DISK'}
+                try { $meta=Get-VHD -Path $candidate } catch { throw 'EXPAND_SHARED_DISK' }
+                if([string]$meta.DiskIdentifier -eq [string]$Target.vhd.DiskIdentifier){throw 'EXPAND_SHARED_DISK'}
+                if(-not $meta.ParentPath){break}
+                if($depth -eq 31){throw 'EXPAND_SHARED_DISK'}
+                $candidate=[IO.Path]::GetFullPath([string]$meta.ParentPath,[IO.Path]::GetDirectoryName($candidate))
+            }
+        }
+    }
+}
+function Save-DiskExpansionCheckpoint($Target) {
+    $path=$Target.checkpointPath
+    $temp=Assert-LocalPath ($path+'.'+[guid]::NewGuid().ToString('N')+'.tmp') $o.Root
+    try {
+        $bytes=[Text.Encoding]::UTF8.GetBytes(($Target.checkpoint | ConvertTo-Json -Depth 8))
+        $stream=[IO.File]::Open($temp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        [IO.File]::Move($temp,$path,$true)
+    } finally { [IO.File]::Delete($temp) }
+}
+function Stop-DiskExpansionVm($Vm) {
+    if($Vm.State -eq 'Off'){return}
+    if($Vm.State -ne 'Running'){throw 'EXPAND_POWER'}
+    # Request guest shutdown with Force=false; never force power-off.
+    try {
+        $namespace='root/virtualization/v2'
+        $id=([guid]$Vm.Id).ToString('D').ToUpperInvariant()
+        $computer=Get-CimInstance -Namespace $namespace -ClassName Msvm_ComputerSystem -Filter "Name='$id'"
+        if(-not $computer -or $computer.ElementName -ne $Vm.Name -or $computer.EnabledState -ne 2){throw 'EXPAND_POWER'}
+        $component=@(Get-CimAssociatedInstance -InputObject $computer -Association Msvm_SystemDevice -ResultClassName Msvm_ShutdownComponent)
+        if($component.Count -ne 1){throw 'EXPAND_POWER'}
+        $result=Invoke-CimMethod -InputObject $component[0] -MethodName InitiateShutdown -Arguments @{Force=$false;Reason='Claudome: system disk expansion'}
+        if($result.ReturnValue -notin @(0,4096)){throw 'EXPAND_POWER'}
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        do {
+            if((Get-VM -Id $Vm.Id -ErrorAction Stop).State -eq 'Off'){return}
+            Start-Sleep -Seconds 1
+        } while($clock.Elapsed.TotalSeconds -lt 75)
+        throw 'EXPAND_POWER'
+    } catch {throw 'EXPAND_POWER'}
+}
+function Invoke-DiskExpansionGuest($Data,[long]$DiskSize,$Plan,[bool]$Apply,[int]$Attempts=1) {
+    $session=$null
+    for($i=0;$i -lt $Attempts;$i++) {
+        try {
+            $vm=Target-VM $Data
+            $cred=[pscredential]::new([string]$o.UserName,(ConvertTo-SecureString -String ([string]$Data.password) -AsPlainText -Force))
+            $session=New-PSSession -VMId $vm.Id -Credential $cred -SessionOption (New-PSSessionOption -OpenTimeout 5000 -OperationTimeout 30000) -ErrorAction Stop
+            break
+        }
+        catch { if($i+1 -lt $Attempts){Start-Sleep -Seconds 3} }
+    }
+    if(-not $session){throw 'EXPAND_GUEST_CHANNEL'}
+    try {
+        Invoke-Command -Session $session -ArgumentList $DiskSize,$Plan,$Apply -ErrorAction Stop -ScriptBlock {
+            param([long]$DiskSize,$Plan,[bool]$Apply)
+            $ErrorActionPreference='Stop'
+            if($env:SystemDrive -ne 'C:'){throw 'EXPAND_LAYOUT'}
+            $part=Get-Partition -DriveLetter C
+            $disk=Get-Disk -Number $part.DiskNumber
+            $disks=@(Get-Disk)
+            $vol=Get-Volume -DriveLetter C
+            if($disks.Count -ne 1 -or $disk.Size -ne $DiskSize -or $disk.PartitionStyle -ne 'GPT' -or -not $disk.IsBoot -or -not $disk.IsSystem -or
+                $disk.IsOffline -or $disk.IsReadOnly -or -not $part.IsBoot -or $part.IsReadOnly -or $vol.FileSystem -ne 'NTFS' -or $vol.HealthStatus -ne 'Healthy' -or
+                [string]$disk.Guid -notmatch '^\{?[a-fA-F0-9-]{36}\}?$'){throw 'EXPAND_LAYOUT'}
+            $parts=@(Get-Partition -DiskNumber $disk.Number | Sort-Object Offset)
+            if($parts.Count -ne 3 -or $parts[-1].PartitionNumber -ne $part.PartitionNumber -or
+                $parts[0].GptType -ne '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' -or $parts[1].GptType -ne '{e3c9e316-0b5c-4db8-817d-f92df00215ae}' -or
+                $part.GptType -ne '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'){throw 'EXPAND_LAYOUT'}
+            try {
+                $bit=Get-CimInstance -Namespace 'root\CIMV2\Security\MicrosoftVolumeEncryption' -ClassName Win32_EncryptableVolume -Filter "DriveLetter='C:'"
+                if(-not $bit){throw 'EXPAND_ENCRYPTED'}
+                $encryption=Invoke-CimMethod -InputObject $bit -MethodName GetConversionStatus -Arguments @{PrecisionFactor=[uint32]0}
+                if($encryption.ReturnValue -ne 0 -or $encryption.ConversionStatus -ne 0){throw 'EXPAND_ENCRYPTED'}
+            } catch {throw 'EXPAND_ENCRYPTED'}
+            $supported=Get-PartitionSupportedSize -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber
+            if($supported.SizeMax -lt $part.Size -or ($DiskSize-($part.Offset+$supported.SizeMax)) -gt 16MB){throw 'EXPAND_LAYOUT'}
+            if($Plan) {
+                if([string]$disk.Guid -ne $Plan.guestDiskId -or $part.PartitionNumber -ne [long]$Plan.partitionNumber -or $part.Offset -ne [long]$Plan.partitionOffset -or
+                    $part.Size -lt [long]$Plan.partitionBytes){throw 'EXPAND_LAYOUT'}
+                if(-not $Apply -and $DiskSize -eq [long]$Plan.from -and $part.Size -ne [long]$Plan.partitionBytes){throw 'EXPAND_LAYOUT'}
+            } elseif($supported.SizeMax-$part.Size -gt 16MB) {throw 'EXPAND_LAYOUT'}
+            if($Apply) {
+                $min=[long]$Plan.partitionBytes+([long]$Plan.to-[long]$Plan.from)-16MB
+                if($supported.SizeMax -lt $min){throw 'EXPAND_LAYOUT'}
+                $alreadyReached=($part.Size -ge $min -and $vol.Size -ge ($min-16MB))
+                if(-not $alreadyReached -and $part.Size -lt $supported.SizeMax){Resize-Partition -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber -Size $supported.SizeMax -Confirm:$false}
+                $part=Get-Partition -DriveLetter C
+                $vol=Get-Volume -DriveLetter C
+                if($part.DiskNumber -ne $disk.Number -or $part.PartitionNumber -ne [long]$Plan.partitionNumber -or $part.Offset -ne [long]$Plan.partitionOffset -or
+                    $part.Size -lt $min -or $vol.Size -lt ($min-16MB) -or $vol.HealthStatus -ne 'Healthy'){throw 'EXPAND_GUEST_READBACK'}
+            }
+            @{guestDiskId=[string]$disk.Guid;partitionNumber=[int]$part.PartitionNumber;partitionBytes=[long]$part.Size;partitionOffset=[long]$part.Offset;volumeBytes=[long]$vol.Size}
+        }
+    } catch {
+        $msg=$_.Exception.Message
+        if($msg -match '^EXPAND_(LAYOUT|ENCRYPTED|GUEST_READBACK)$'){throw $msg}
+        if($Apply){throw 'EXPAND_GUEST_READBACK'}
+        throw 'EXPAND_GUEST_CHANNEL'
+    } finally { Remove-PSSession -Session $session -ErrorAction SilentlyContinue }
+}
+function Invoke-TaskDiskExpansion($Data) {
+    $id=[guid]$Data.vmId
+    $lock=[Threading.Mutex]::new($false,('Global\Claudome.DiskExpand.'+$id.ToString('N')))
+    $locked=$false
+    try {
+        try { $locked=$lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
+        if(-not $locked){throw 'EXPAND_BUSY'}
+        $initial=Get-DiskExpansionTarget $Data
+        $r=$initial.pending
+        $from=if($r){[long]$r.from}else{[long]$initial.vhd.Size}
+        $to=[long]$Data.targetBytes
+        if($from -ne [long]$Data.fromBytes -or [string]$initial.vhd.DiskIdentifier -ne $Data.diskId -or $initial.disk -ne $Data.diskPath -or
+            $to -le $from -or $to -gt 64TB -or ($to % 1GB) -ne 0 -or ($r -and $to -ne [long]$r.to) -or ($r -and [bool]$r.leaveOff -ne [bool]$Data.leaveOff) -or
+            (!$r -and $initial.vm.State -ne $Data.initialState) -or $initial.vm.State -notin @('Off','Running')){throw 'EXPAND_CHANGED'}
+        if(-not $Data.password){throw 'EXPAND_GUEST_CHANNEL'}
+        $leaveOff=[bool]$Data.leaveOff
+        $startedDuringOperation=$false
+        try {
+            if($initial.vhd.Size -eq $from){
+                Assert-DiskExpansionBackup $initial ([string]$Data.backupPath) $from $to
+                Assert-ExpansionDiskNotShared $initial
+                if($initial.vm.State -eq 'Off'){
+                    Start-VM -VM $initial.vm | Out-Null
+                    $startedDuringOperation=$true
+                }
+                $guest=Invoke-DiskExpansionGuest $Data $from $r $false $(if($startedDuringOperation){20}else{1})
+                Stop-DiskExpansionVm (Target-VM $Data)
+                $target=Get-DiskExpansionTarget $Data
+                if($target.vm.State -ne 'Off' -or $target.disk -ne $initial.disk -or [string]$target.vhd.DiskIdentifier -ne $Data.diskId -or $target.vhd.Size -ne $from -or
+                    $target.vhd.Attached -or [bool]$target.pending -ne [bool]$r){throw 'EXPAND_CHANGED'}
+                Assert-DiskExpansionBackup $target ([string]$Data.backupPath) $from $to
+                Assert-ExpansionDiskNotShared $target
+                if(-not $r){
+                    $r=@{schema=1; stage='prepared'; vmId=[string]$id; diskPath=$target.disk; diskId=[string]$target.vhd.DiskIdentifier; from=$from; to=$to;
+                        leaveOff=$leaveOff; guestDiskId=[string]$guest.guestDiskId; partitionNumber=[long]$guest.partitionNumber;
+                        partitionBytes=[long]$guest.partitionBytes; partitionOffset=[long]$guest.partitionOffset}
+                    $target.checkpoint['diskExpansion']=$r
+                    Save-DiskExpansionCheckpoint $target
+                }
+                $script:hypervSubstage='resize-vhd'
+                try { Resize-VHD -Path $target.disk -SizeBytes $to -Confirm:$false -ErrorAction Stop } catch { throw 'EXPAND_VHD' }
+            }
+            $target=Get-DiskExpansionTarget $Data
+            if(-not $target.pending -or $target.vhd.Size -ne $to){throw 'EXPAND_VHD'}
+            $r=$target.pending
+            $r.stage='disk-expanded'
+            Save-DiskExpansionCheckpoint $target
+            if($target.vm.State -eq 'Off'){Start-VM -VM $target.vm | Out-Null; $startedDuringOperation=$true}
+            $script:hypervSubstage='expand-system-volume'
+            $guest=Invoke-DiskExpansionGuest $Data $to $r $true 20
+            if($leaveOff){Stop-DiskExpansionVm (Target-VM $Data)}
+            $verified=Get-DiskExpansionTarget $Data
+            if($verified.vhd.Size -ne $to -or $verified.disk -ne $initial.disk -or [string]$verified.vhd.DiskIdentifier -ne $Data.diskId -or
+                !$verified.pending -or [long]$verified.pending.to -ne $to -or [long]$verified.pending.from -ne $from){throw 'EXPAND_CHANGED'}
+            $verified.checkpoint['confirmedDiskBytes']=$to
+            $verified.checkpoint['lastDiskExpansion']=@{schema=1;vmId=[string]$id;diskPath=$verified.disk;diskId=[string]$verified.vhd.DiskIdentifier;from=$from;to=$to;volumeBytes=[long]$guest.volumeBytes;completedUtc=[datetime]::UtcNow.ToString('o')}
+            $null=$verified.checkpoint.Remove('diskExpansion')
+            Save-DiskExpansionCheckpoint $verified
+            return @{vhdBytes=$to;volumeBytes=[long]$guest.volumeBytes;diskPath=$verified.disk;state=[string]$verified.vm.State}
+        } catch {
+            if($startedDuringOperation -and $leaveOff){try{Stop-DiskExpansionVm (Target-VM $Data)}catch{}}
+            throw
+        }
+    } finally { if($locked){$lock.ReleaseMutex()};$lock.Dispose() }
 }
 function Reset-HyperVRequestDiagnostics {
     $script:windowsInstallStage = ''
@@ -1031,7 +1324,7 @@ function Save-HyperVErrorContext($ErrorRecord) {
 }
 function Format-HyperVErrorResponse($Request, $ErrorRecord) {
     $code = $ErrorRecord.Exception.Message
-    if ($code -notmatch '^(GUEST_BRIDGE_(2[0-9]|3[01])|GUEST_COPY_(INVALID|DIRECTORY|DISK_FULL|HASH|SOURCE)|GPU_(REPAIR_NOT_REQUIRED|REPAIR_FLAGS|CHANGE_IN_PROGRESS|MARKER_MISMATCH|VM_STATE|VM_SCOPE|VM_SHUTDOWN|UNSUPPORTED|NOT_MANAGED|GUEST_DRIVER_CONFLICT|GUEST_DISK_FULL|DRIVER_VERIFY_FAILED|DRIVER_PATH)|HYPERV_(MODULE_UNAVAILABLE|VMMS_MISSING|VMMS_DISABLED|VMMS_STOPPED|FEATURE_NOT_FOUND|FEATURE_QUERY_FAILED))$' -and $code -notin @('HYPERV_RESTART','HYPERV_EDITION','HYPERV_SWITCH','HYPERV_NOT_READY','VM_SCOPE','VM_COLLISION','DISK_SCOPE','HYPERV_DISK_RECOVERY','HYPERV_DISK_MOUNTED','WINDOWS_MEDIA_UNSUPPORTED','WINDOWS_IMAGE_APPLY_FAILED','WINDOWS_BOOT_FILES_FAILED','GUEST_COMMAND_FAILED','GUEST_SHUTDOWN_PENDING','BOUNDARY_NICS','BOUNDARY_SERVICE','BOUNDARY_METADATA','HYPERV_CONSOLE_CONSENT','HYPERV_CONSOLE_SHUTDOWN','HYPERV_CONSOLE_POLICY','GUEST_LOGIN_REQUIRED','VM_SECURITY','VM_KEY_PROTECTOR_READ_FAILED','VM_KEY_PROTECTOR_SETUP_FAILED','VM_TPM_ENABLE_FAILED','UNSUPPORTED_OPERATION')) { $code = 'HYPERV_STEP_FAILED' }
+    if ($code -notmatch '^(EXPAND_(OWNERSHIP|CHECKPOINT|ENCRYPTED|HOST_SPACE|BACKUP|SHARED_DISK|LAYOUT|GUEST_CHANNEL|GUEST_READBACK|VHD|POWER|BUSY|CHANGED)|GUEST_BRIDGE_(2[0-9]|3[01])|GUEST_COPY_(INVALID|DIRECTORY|DISK_FULL|HASH|SOURCE)|GPU_(REPAIR_NOT_REQUIRED|REPAIR_FLAGS|CHANGE_IN_PROGRESS|MARKER_MISMATCH|VM_STATE|VM_SCOPE|VM_SHUTDOWN|UNSUPPORTED|NOT_MANAGED|GUEST_DRIVER_CONFLICT|GUEST_DISK_FULL|DRIVER_VERIFY_FAILED|DRIVER_PATH)|HYPERV_(MODULE_UNAVAILABLE|VMMS_MISSING|VMMS_DISABLED|VMMS_STOPPED|FEATURE_NOT_FOUND|FEATURE_QUERY_FAILED))$' -and $code -notin @('HYPERV_RESTART','HYPERV_EDITION','HYPERV_SWITCH','HYPERV_NOT_READY','VM_SCOPE','VM_COLLISION','DISK_SCOPE','HYPERV_DISK_RECOVERY','HYPERV_DISK_MOUNTED','WINDOWS_MEDIA_UNSUPPORTED','WINDOWS_IMAGE_APPLY_FAILED','WINDOWS_BOOT_FILES_FAILED','GUEST_COMMAND_FAILED','GUEST_SHUTDOWN_PENDING','BOUNDARY_NICS','BOUNDARY_SERVICE','BOUNDARY_METADATA','HYPERV_CONSOLE_CONSENT','HYPERV_CONSOLE_SHUTDOWN','HYPERV_CONSOLE_POLICY','GUEST_LOGIN_REQUIRED','VM_SECURITY','VM_KEY_PROTECTOR_READ_FAILED','VM_KEY_PROTECTOR_SETUP_FAILED','VM_TPM_ENABLE_FAILED','UNSUPPORTED_OPERATION')) { $code = 'HYPERV_STEP_FAILED' }
     $resp = @{ ok = $false; value = ''; code = $code }
     $cause = $ErrorRecord.Exception.GetBaseException()
     $resp.errorOperation = [string]$Request.operation
@@ -1114,7 +1407,7 @@ function Get-WindowsInstallDiagnostics($Vm) {
                         $chain = Resolve-AttachedVhdChain $Vm $attachedFull
                         $matchesBase = $chain.chainValid -and ($chain.basePath -eq $disk) -and $chain.baseVhd -and
                             ([string]$chain.baseVhd.DiskIdentifier -eq $c.diskId) -and $c.diskId -and
-                            ($chain.baseVhd.Size -eq ([long]$o.DiskGb*1GB)) -and ($chain.baseVhd.VhdFormat -eq 'VHDX') -and ($chain.baseVhd.VhdType -eq 'Dynamic')
+                            (Test-WindowsDiskCapacity $c $chain.baseVhd.Size) -and ($chain.baseVhd.VhdFormat -eq 'VHDX') -and ($chain.baseVhd.VhdType -eq 'Dynamic')
                         $rs = if ($matchesBase) { 'checkpoint-chain-matched' } else { 'checkpoint-chain-invalid' }
                         return @{ state = 'needs-recovery'; reason = $rs; snapshotCount = $snaps.Count; chainMatchesBase = [bool]$matchesBase; baseDiskPath = $disk }
                     } catch {
@@ -1423,6 +1716,8 @@ try {
                             $vm=Target-VM $d
                             $value=(Get-WindowsInstallDiagnostics $vm) | ConvertTo-Json -Compress
                         }
+                        'disk-expansion-inspect' { $value=(Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d) | ConvertTo-Json -Compress }
+                        'disk-expansion-apply' { $value=(Invoke-TaskDiskExpansion $d) | ConvertTo-Json -Compress }
                         'ensure-checkpoint-policy' {
                             $vm=Target-VM $d
                             $value=Disable-TaskVmAutomaticCheckpoints $vm

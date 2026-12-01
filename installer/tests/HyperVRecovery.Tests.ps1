@@ -4,7 +4,7 @@ $ErrorActionPreference='Stop'
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '..\ClaudeSetup\Guest\HyperVWorker.ps1'),[ref]$tokens,[ref]$errors)
 if($errors.Count){throw 'WORKER_PARSE_FAILED'}
-foreach($name in @('Assert-LocalPath','Save-WindowsCheckpoint','Assert-InstallDiskPath','Assert-InstallDrives','Get-WindowsCheckpoint','Confirm-WindowsDisk','Complete-WindowsDisk','Install-WindowsDisk','Send-InstallProgress','Resolve-WindowsInstallDisk','Clear-FailedWindowsDisks','Convert-DismPercent')) {
+foreach($name in @('Assert-LocalPath','Save-WindowsCheckpoint','Assert-InstallDiskPath','Assert-InstallDrives','Get-WindowsCheckpoint','Test-WindowsDiskCapacity','Confirm-WindowsDisk','Complete-WindowsDisk','Install-WindowsDisk','Send-InstallProgress','Resolve-WindowsInstallDisk','Clear-FailedWindowsDisks','Convert-DismPercent')) {
     $definition=$ast.Find({param($a)$a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name},$true)
     if(-not $definition){throw ('MISSING_PRODUCTION_FUNCTION '+$name)}
     . ([scriptblock]::Create($definition.Extent.Text))

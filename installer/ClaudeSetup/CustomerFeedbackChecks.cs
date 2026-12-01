@@ -1305,6 +1305,114 @@ public sealed partial class SetupWindow
         if (!legacyMigrationUiOk) failed++;
         rows.Add(new { name = "hyperv-exposes-legacy-migration-entry-and-blocks-home-edition", passed = legacyMigrationUiOk });
 
+        if (ProductProfile.IsHyperVStandalone)
+        {
+            const long gib = DiskExpansionLimits.GiB;
+            const long mib = DiskExpansionLimits.MiB;
+            const long preC = (80 * gib) - (300 * mib);
+            const long expandedC = (120 * gib) - (300 * mib);
+            const string vmId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+            const string diskPath = @"D:\ClaudomeTasks\Demo\machines\Claude-VM\Claude-VM\Windows11.vhdx";
+            const string diskId = "11111111-2222-3333-4444-555555555555";
+
+            var normalPreview = new DiskExpansionPreview(
+                State: "Running",
+                DiskPath: diskPath,
+                DiskId: diskId,
+                VhdBytes: 80 * gib,
+                FreeBytes: 150 * gib,
+                FromBytes: 80 * gib,
+                TargetBytes: 0,
+                Pending: false,
+                VolumePending: false,
+                LeaveOff: false,
+                GuestVolumeKnown: true,
+                GuestVolumeBytes: preC,
+                GuestPartitionBytes: preC,
+                GuestBlocker: "",
+                VmId: vmId,
+                ConfirmedDiskBytes: 80 * gib);
+            var normalDialog = BuildDiskExpansionDialog("Claude-VM", normalPreview, "fixture-secret", out _, out _, out _);
+            var normalTexts = string.Join(" ", LogicalDescendants<TextBlock>((DependencyObject)normalDialog.Content).Select(t => t.Text));
+            var normalConfirm = LogicalDescendants<Button>((DependencyObject)normalDialog.Content).FirstOrDefault(b => (string?)b.Content == "确认并扩容");
+
+            // Resume state 1: VHDX expanded to 120 GiB, C: still ~79.71 GiB (not yet expanded).
+            var resumeNotExpanded = normalPreview with
+            {
+                VhdBytes = 120 * gib,
+                TargetBytes = 120 * gib,
+                Pending = true,
+                VolumePending = true,
+                PendingPartitionBytes = preC,
+                GuestVolumeKnown = true,
+                GuestVolumeBytes = preC,
+                GuestPartitionBytes = preC,
+                GuestVolumeReached = false
+            };
+            var resume1Dialog = BuildDiskExpansionDialog("Claude-VM", resumeNotExpanded, "fixture-secret", out var getTarget1, out _, out _);
+            var resume1Texts = string.Join(" ", LogicalDescendants<TextBlock>((DependencyObject)resume1Dialog.Content).Select(t => t.Text));
+            var resume1Confirm = LogicalDescendants<Button>((DependencyObject)resume1Dialog.Content).FirstOrDefault(b => (string?)b.Content == "确认并继续本次扩容");
+            var resume1HasBackupBox = LogicalDescendants<CheckBox>((DependencyObject)resume1Dialog.Content).Any();
+
+            // Resume state 2: VHDX 120 GiB AND C: already ~119.71 GiB, waiting for commit (must NEVER add +40 GiB to show 159.71 GiB!).
+            var resumeCommitReady = resumeNotExpanded with
+            {
+                GuestVolumeBytes = expandedC,
+                GuestPartitionBytes = expandedC,
+                GuestVolumeReached = true
+            };
+            var resume2Dialog = BuildDiskExpansionDialog("Claude-VM", resumeCommitReady, "fixture-secret", out var getTarget2, out _, out _);
+            var resume2Texts = string.Join(" ", LogicalDescendants<TextBlock>((DependencyObject)resume2Dialog.Content).Select(t => t.Text));
+            var resume2Confirm = LogicalDescendants<Button>((DependencyObject)resume2Dialog.Content).FirstOrDefault(b => (string?)b.Content == "确认回读并完成提交");
+            var resume2HasBackupBox = LogicalDescendants<CheckBox>((DependencyObject)resume2Dialog.Content).Any();
+
+            // Resume state 3: VHDX 120 GiB, guest C: cannot be read (must omit unreliable estimate and say 待核验).
+            var resumeUnreadable = resumeNotExpanded with
+            {
+                GuestVolumeKnown = false,
+                GuestVolumeBytes = 0,
+                GuestPartitionBytes = 0,
+                GuestVolumeReached = false
+            };
+            var resume3Dialog = BuildDiskExpansionDialog("Claude-VM", resumeUnreadable, "fixture-secret", out var getTarget3, out _, out _);
+            var resume3Texts = string.Join(" ", LogicalDescendants<TextBlock>((DependencyObject)resume3Dialog.Content).Select(t => t.Text));
+            var resume3Confirm = LogicalDescendants<Button>((DependencyObject)resume3Dialog.Content).FirstOrDefault(b => (string?)b.Content == "确认并继续本次扩容");
+
+            // Reopen after committed expansion: displays verified last expansion record cleanly.
+            var committedPreview = normalPreview with
+            {
+                VhdBytes = 120 * gib,
+                FromBytes = 120 * gib,
+                ConfirmedDiskBytes = 120 * gib,
+                GuestVolumeBytes = expandedC,
+                GuestPartitionBytes = expandedC,
+                LastExpansion = new DiskExpansionCompletedRecord(vmId, diskPath, diskId, 80 * gib, 120 * gib, expandedC)
+            };
+            var committedDialog = BuildDiskExpansionDialog("Claude-VM", committedPreview, "fixture-secret", out _, out _, out _);
+            var committedTexts = string.Join(" ", LogicalDescendants<TextBlock>((DependencyObject)committedDialog.Content).Select(t => t.Text));
+
+            var blockedPreview = normalPreview with { GuestVolumeKnown = false, GuestVolumeBytes = 0, GuestBlocker = "EXPAND_LAYOUT" };
+            var blockedDialog = BuildDiskExpansionDialog("Claude-VM", blockedPreview, "fixture-secret", out _, out _, out _);
+            var blockedTexts = string.Join(" ", LogicalDescendants<TextBlock>((DependencyObject)blockedDialog.Content).Select(t => t.Text));
+            var blockedConfirm = LogicalDescendants<Button>((DependencyObject)blockedDialog.Content).FirstOrDefault(b => (string?)b.Content == "确认并扩容");
+
+            var diskExpandUiOk =
+                normalConfirm is { IsEnabled: true } &&
+                normalTexts.Contains("80 GiB") && normalTexts.Contains("120 GiB") &&
+                normalTexts.Contains("79.71 GiB") && normalTexts.Contains("119.71 GiB") &&
+                normalTexts.Contains(diskPath) &&
+                resume1Confirm is { IsEnabled: true } && !resume1HasBackupBox && getTarget1() == 120 * gib &&
+                resume1Texts.Contains("虚拟硬盘已扩容，C 盘尚未完成") && resume1Texts.Contains("79.71 GiB") && resume1Texts.Contains("119.71 GiB") &&
+                resume2Confirm is { IsEnabled: true } && !resume2HasBackupBox && getTarget2() == 120 * gib &&
+                resume2Texts.Contains("119.71 GiB") && resume2Texts.Contains("待完成提交") && !resume2Texts.Contains("159.71") &&
+                resume3Confirm is { IsEnabled: true } && getTarget3() == 120 * gib &&
+                resume3Texts.Contains("待核验") && resume3Texts.Contains("80 GiB → 120 GiB") && !resume3Texts.Contains("119.71") && !resume3Texts.Contains("159.71") &&
+                committedTexts.Contains("上次已完成扩容：80 GiB → 120 GiB") && committedTexts.Contains("119.71 GiB") &&
+                blockedConfirm is { IsEnabled: false } && blockedTexts.Contains("恢复分区");
+            if (!diskExpandUiOk) failed++;
+            rows.Add(new { name = "hyperv-disk-expansion-dialog-renders-all-resume-committed-and-blocker-states", passed = diskExpandUiOk });
+        }
+
         Directory.Delete(autoRestoreDir, true);
         ApplyLoadedTask(new SessionState { Options = new() { Root = Path.Combine(directory, "clean-reset-fixture") } }, false);
         JsonFile.Write(Path.Combine(directory, "customer-feedback-ui-tests.json"), new { type = "synthetic WPF visual captions; no VM deployment", passed = rows.Count - failed, failed, tests = rows });

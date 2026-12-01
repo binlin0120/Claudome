@@ -38,6 +38,7 @@ public static class SelfTests
         await FirewallAddressTests.Run(Check);
         await DesktopRecoveryTests.Run(Check,root);
         await ThreeItemTests.Run(Check,root);
+        await DiskExpansionTests.Run(Check);
         await BootstrapTests.Run(Check,root);
         await NetworkSniTests.Run(Check,root);
         await InstallerAndNineFixTests.Run(Check, root);

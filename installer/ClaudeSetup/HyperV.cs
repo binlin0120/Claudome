@@ -154,7 +154,7 @@ public sealed class HyperV : IVmBackend
 
     private static bool IsCancellableReadOperation(string operation) => operation is
         "ready" or "running" or "windows-install-state" or "windows-install-diagnose" or
-        "clipboard-status" or "gpu-status" or "boundary-verify" or "ensure-checkpoint-policy" or "sync-display";
+        "clipboard-status" or "gpu-status" or "disk-expansion-inspect" or "boundary-verify" or "ensure-checkpoint-policy" or "sync-display";
 
     private TimeSpan? TimeoutForOperation(string operation) => operation switch
     {
@@ -164,6 +164,8 @@ public sealed class HyperV : IVmBackend
         "sync-display" => TimeSpan.FromSeconds(30),
         "set-display-limit" => TimeSpan.FromSeconds(20),
         "launch-verifier" => LaunchVerifierTimeout,
+        "disk-expansion-inspect" => TimeSpan.FromSeconds(45),
+        "disk-expansion-apply" => TimeSpan.FromMinutes(9),
         "gpu-enable" => TimeSpan.FromMinutes(15),
         "gpu-disable" or "gpu-repair" => TimeSpan.FromMinutes(3),
         "gpu-login-display" => TimeSpan.FromSeconds(80),
@@ -856,6 +858,19 @@ public sealed class HyperV : IVmBackend
                     "VM_TPM_ENABLE_FAILED" => "Hyper-V 未能启用虚拟 TPM。已保留原密钥保护器，请查看 Hyper-V-VMMS 管理日志。",
                     "VM_CHECKPOINT_POLICY" => "Hyper-V 未能关闭当前虚拟机的自动检查点设置，请确认虚拟机已正常关机且无未合并检查点后重试。",
                     "HYPERV_CHECKPOINT_ACTIVE" => "当前虚拟机存在尚未合并的检查点或差分盘（.avhdx）。请保持原盘不要删除，先正常关机并在 Hyper-V 管理器合并检查点后继续。",
+                    "EXPAND_OWNERSHIP" => "不能同时确认 Claudome 任务归属、原 VM ID 和系统盘，或任务不符合首版扩容范围。",
+                    "EXPAND_CHECKPOINT" => "存在检查点或自动检查点已开启。本程序不会自动删除、合并检查点，未改动磁盘。",
+                    "EXPAND_ENCRYPTED" => "来宾 BitLocker、虚拟机或磁盘加密状态不支持或无法确认。未更改加密设置，未改动磁盘。",
+                    "EXPAND_HOST_SPACE" => "无法确认本地宿主卷，或宿主卷剩余空间不足（需至少覆盖增加量再加 512 MiB 余量）。",
+                    "EXPAND_BACKUP" => "备份未通过核对。请选择另一宿主卷上、未挂载、同盘标识且容量等于扩容前原盘的离线 VHDX 备份。",
+                    "EXPAND_SHARED_DISK" => "原盘被其他虚拟机或检查点引用，或无法确认磁盘未被共享，已停止扩容。",
+                    "EXPAND_LAYOUT" => "来宾 C 盘身份、容量或布局不符合要求。首版仅支持 EFI、MSR、C 盘依序排列的单 GPT/NTFS 系统盘，C 盘后不得有恢复分区等阻挡分区。",
+                    "EXPAND_GUEST_CHANNEL" => "未能建立任务虚拟机的 PowerShell Direct 来宾管理会话。请确认 Windows 已启动及来宾管理员密码正确。",
+                    "EXPAND_GUEST_READBACK" => "未确认来宾 C 盘已按目标扩大。若虚拟硬盘已扩大，请重开「扩容系统盘」继续完成 C 盘扩展，不要重新填写增加量。",
+                    "EXPAND_VHD" => "未确认原 VHDX 达到记录中的绝对目标，不会再次累加空间。请重开扩容窗口核对状态。",
+                    "EXPAND_POWER" => "未能确认正常关机或当前电源状态不支持，未执行强制断电。",
+                    "EXPAND_BUSY" => "同一虚拟机的扩容操作正在进行，请稍后重新核对。",
+                    "EXPAND_CHANGED" => "确认后虚拟机状态、目标盘或容量已发生变化，已停止操作。请重新查看实际状态。",
                     "DISK_SCOPE" => "虚拟磁盘身份校验失败，未执行分区或格式化。",
                     "HYPERV_NOT_READY" => "Hyper-V 尚未就绪。请在宿主机排查：1) 进入主板 BIOS 确认开启 VT-x / AMD-V 与 SLAT 虚拟化；2) 在「启用或关闭 Windows 功能」勾选全部 Hyper-V 项并重启电脑；3) 以管理员身份重新运行 Claudome。",
                     "HYPERV_MODULE_UNAVAILABLE" => "已启用 Hyper-V，但未能加载 PowerShell Hyper-V 模块。请在宿主机打开「控制面板 → 程序 → 启用或关闭 Windows 功能」，勾选「Hyper-V 管理工具（Hyper-V Module for Windows PowerShell）」并重启后继续。",
@@ -940,6 +955,7 @@ public sealed class HyperV : IVmBackend
         "open" or "running" or "shutdown" => "在读取、启动或关闭虚拟机状态时未完成。请在宿主机确认 Hyper-V 虚拟机管理服务（vmms）和虚拟机当前状态后继续。",
         "boundary-prepare" or "boundary-verify" or "boundary-offline" => "在配置或核验 Hyper-V 受控总线边界时未完成。请核对宿主机管理员权限及 Hyper-V 服务状态。",
         "set-clipboard" or "clipboard-status" or "console-restore" => "在读写宿主机 Hyper-V 会话或剪贴板设置时未完成。请确认管理员权限与虚拟机状态后重试。",
+        "disk-expansion-inspect" or "disk-expansion-apply" => "系统盘扩容未完成回读确认，请重开扩容窗口核对实际状态，不要手动再次叠加空间。",
         "windows" => "在写入 Windows 系统盘或配置启动引导时未完成。请核对目标盘剩余空间、ISO 完整性与宿主机 DISM 日志，原任务已保留。",
         "guest" or "ready" or "repair-guest-session" or "copy-to" or "copy-from" or "file-exists" => "在虚拟机内执行命令或传输资源时未完成。请查看来宾中的管理员提示、Windows 登录状态与磁盘空间后再继续。",
         _ => "该 Hyper-V 管理操作未完成。请核对宿主机管理员权限、vmms 服务与当前任务状态后继续。"
@@ -992,6 +1008,28 @@ public sealed class HyperV : IVmBackend
         if (File.Exists(intentPath)) try { File.Delete(intentPath); } catch { }
         return state.VmId;
     }
+
+    internal Task<DiskExpansionPreview> InspectDiskExpansion(SessionState target, string? guestPassword, CancellationToken token) =>
+        DiskExpansionCall<DiskExpansionPreview>(target, "disk-expansion-inspect",
+            new { vmId = target.VmId, password = string.IsNullOrEmpty(guestPassword) ? null : guestPassword }, token);
+
+    internal Task<DiskExpansionResult> ExpandDisk(SessionState target, string password, DiskExpansionPreview preview,
+        long targetBytes, string backupPath, CancellationToken token) =>
+        DiskExpansionCall<DiskExpansionResult>(target, "disk-expansion-apply", new
+        {
+            vmId = target.VmId, password, preview.FromBytes, targetBytes, preview.DiskId, preview.DiskPath,
+            preview.LeaveOff, initialState = preview.State, backupPath
+        }, token);
+
+    private async Task<T> DiskExpansionCall<T>(SessionState target, string operation, object data, CancellationToken token)
+    {
+        if (!ProductProfile.IsHyperVStandalone || !target.SetupFinished || target.Options.PlatformId != "hyperv" ||
+            !Guid.TryParse(target.VmId, out var id) || id == Guid.Empty)
+            throw new SetupException("仅限已完成的 Claudome Hyper-V 专线任务。");
+        return JsonSerializer.Deserialize<T>(await Call(target.Options, operation, data, token), JsonFile.Format)
+            ?? throw new SetupException("缺少系统盘扩容回读结果。");
+    }
+
     private object Context(SessionState s, Secrets? secrets = null) => new { vmId = s.VmId, password = secrets?.VmPassword };
     public Task Configure(SessionState s, CancellationToken token) => Call(s.Options, "configure", Context(s), token);
     public Task PrepareBoundary(SessionState s, BridgeSpec spec, CancellationToken token)

@@ -1,0 +1,204 @@
+#requires -Version 7.0
+param([Parameter(Mandatory)][string]$OutputDirectory)
+$ErrorActionPreference='Stop'
+$tokens=$null;$errors=$null
+$workerPath=Join-Path $PSScriptRoot '..\ClaudeSetup\Guest\HyperVWorker.ps1'
+$ast=[Management.Automation.Language.Parser]::ParseFile($workerPath,[ref]$tokens,[ref]$errors)
+if($errors.Count){throw 'WORKER_PARSE_FAILED'}
+foreach($name in @('Assert-LocalPath','Assert-InstallDiskPath','Assert-InstallDrives','Test-OwnedVmMarker','Test-WindowsDiskCapacity','Confirm-WindowsDisk',
+    'Get-DiskExpansionTarget','Test-DiskExpansionGuestReached','Get-DiskExpansionReport','Assert-DiskExpansionBackup','Assert-ExpansionDiskNotShared','Save-DiskExpansionCheckpoint','Invoke-TaskDiskExpansion','Get-WindowsInstallDiagnostics','Get-WindowsInstallProbe')) {
+    $definition=$ast.Find({param($a)$a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name},$true)
+    if(-not $definition){throw ('MISSING_PRODUCTION_FUNCTION '+$name)}
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+$guestFnAst=$ast.Find({param($a)$a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Invoke-DiskExpansionGuest'},$true)
+if(-not $guestFnAst){throw 'MISSING_PRODUCTION_FUNCTION Invoke-DiskExpansionGuest'}
+$guestScriptBlockAst=$guestFnAst.Find({param($a)$a -is [Management.Automation.Language.ScriptBlockExpressionAst] -and $a.Extent.Text.Contains('Get-PartitionSupportedSize')},$true)
+if(-not $guestScriptBlockAst){throw 'MISSING_GUEST_EXPANSION_SCRIPTBLOCK'}
+$guestScriptBlock=[scriptblock]::Create($guestScriptBlockAst.ScriptBlock.Extent.Text.TrimStart('{').TrimEnd('}'))
+
+# The worker state machine and validation are real; VM, storage and guest commands are fake.
+$rows=[Collections.Generic.List[object]]::new()
+$testRoot=[IO.Path]::GetFullPath((Join-Path $OutputDirectory ('expansion-fixture-'+[guid]::NewGuid().ToString('N'))))
+function Fixture {
+    $root=Join-Path $testRoot ([guid]::NewGuid().ToString('N'))
+    $path=Join-Path $root 'machines\FixtureVM\FixtureVM'
+    $null=[IO.Directory]::CreateDirectory($path)
+    $script:vm=[pscustomobject]@{Id=[guid]::NewGuid();Name='FixtureVM';Path=$path;State='Running';Generation=2;AutomaticCheckpointsEnabled=$false}
+    $script:o=[pscustomobject]@{VmName=$vm.Name;Root=$root;WorkspaceId=[guid]::NewGuid().ToString('N');IsoSha256=('a'*64);WindowsImageIndex=6;UserName='FixtureUser';DiskGb=80}
+    @{schema=1;vmId=[string]$vm.Id;workspaceId=$o.WorkspaceId;vmName=$vm.Name} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path (Split-Path $path) '.claude-hyperv-owner.json')
+    $disk=Join-Path $path 'Windows11.vhdx'; $backup=Join-Path $root 'backup.vhdx'; [IO.File]::WriteAllText($disk,'preserve this fixture');[IO.File]::WriteAllText($backup,'offline backup')
+    $script:vhd=[pscustomobject]@{Path=$disk;DiskIdentifier=[guid]::NewGuid();Size=80GB;VhdType='Dynamic';VhdFormat='VHDX';ParentPath='';Attached=$false}
+    $script:backupVhd=$vhd.PSObject.Copy(); $backupVhd.Path=$backup
+    $script:journal=Join-Path $path '.windows-install.json'
+    @{schema=1;vmId=[string]$vm.Id;workspaceId=$o.WorkspaceId;isoSha256=$o.IsoSha256;imageIndex=6;userName=$o.UserName;diskGb=80;diskPath=$disk;diskId=[string]$vhd.DiskIdentifier;phase='ready';preservedDisks=@()} | ConvertTo-Json | Set-Content -LiteralPath $journal
+    $script:d=@{vmId=[string]$vm.Id;diskId=[string]$vhd.DiskIdentifier;diskPath=$disk;initialState='Running';fromBytes=80GB;targetBytes=120GB;leaveOff=$false;backupPath=$backup;password='not-a-real-credential'}
+    $script:snap=$false;$script:encrypted=$false;$script:nic=$false;$script:free=100GB;$script:badBackup=$false;$script:failure='';$script:mutations=0;$script:starts=0;$script:stops=0;$script:guestEdits=0;$script:shared=$false;$script:guestAlreadyExpanded=$false;$script:guestUnreadable=$false;$script:lostCommitResponse=$false
+}
+function Assert($ok,[string]$message='ASSERT_FAILED'){if(-not $ok){throw $message}}
+function Reject([string]$Expected,[scriptblock]$Action){try{& $Action | Out-Null}catch{Assert ($_.Exception.Message -eq $Expected) ('expected '+$Expected+', got '+$_.Exception.Message);return};throw ('expected '+$Expected)}
+function Check([string]$Name,[scriptblock]$Action){try{Fixture;& $Action;$rows.Add(@{name=$Name;passed=$true})}catch{$rows.Add(@{name=$Name;passed=$false;detail=$_.Exception.Message;line=$_.ScriptStackTrace})}}
+function Target-VM($Data){if([string]$Data.vmId -ne [string]$vm.Id){throw 'VM_SCOPE'};$vm}
+function Get-VM {$vm;if($shared){[pscustomobject]@{Id=[guid]::NewGuid()}}}
+function Get-VMSnapshot($VM) {if($snap){[pscustomobject]@{Name='Snapshot'}}}
+function Get-VMSecurity($VM) {[pscustomobject]@{Shielded=$encrypted;EncryptStateAndVmMigrationTraffic=$false}}
+function Get-VMNetworkAdapter($VM) {if($nic){'Ordinary NIC'}}
+function Get-VMHardDiskDrive($VM,$VMSnapshot) {[pscustomobject]@{Path=$vhd.Path}}
+function Get-VHD([string]$Path) {if($Path -eq $vhd.Path){$vhd}elseif($Path -eq $backupVhd.Path){$backupVhd}else{throw 'MISSING_VHD'}}
+function Test-VHD([string]$Path,$ErrorAction) { $Path -eq $backupVhd.Path }
+function Get-ExpansionVolume([string]$Path) { @{free=$free;id=if($Path -eq $vhd.Path -or $badBackup){'disk-volume'}else{'backup-volume'}} }
+function Start-VM($VM){$script:starts++;$vm.State='Running'}
+function Stop-DiskExpansionVm($VM){$script:stops++;if($failure -eq 'shutdown'){throw 'EXPAND_POWER'};$vm.State='Off'}
+function Resize-VHD([string]$Path,[long]$SizeBytes,[switch]$Confirm,$ErrorAction){
+    Assert ($Path -eq $vhd.Path -and $vm.State -eq 'Off') 'wrong path or power state'
+    Assert ((Read-C).diskExpansion.to -eq $SizeBytes) 'journal must be durable before writes'
+    if($failure -eq 'before-vhd'){throw 'INJECTED_RESIZE_FAILURE'}
+    $vhd.Size=$SizeBytes;$script:mutations++
+    if($failure -eq 'after-vhd'){throw 'INJECTED_LOST_RESPONSE'}
+}
+function Invoke-DiskExpansionGuest($Data,[long]$DiskSize,$Plan,[bool]$Apply,[int]$Attempts=1){
+    Assert ($vm.State -eq 'Running') 'VM must be running for guest preflight'
+    if($guestUnreadable){throw 'EXPAND_GUEST_CHANNEL'}
+    if($failure -eq 'layout'){throw 'EXPAND_LAYOUT'}
+    if($failure -eq 'guest-encrypted'){throw 'EXPAND_ENCRYPTED'}
+    if($Apply){
+        Assert ([long]$Plan.to -eq $DiskSize -and (Read-C).diskExpansion.stage -eq 'disk-expanded') 'guest expanded before VHD was confirmed'
+        if($failure -eq 'guest'){throw 'EXPAND_GUEST_READBACK'}
+        if(-not $guestAlreadyExpanded){$script:guestEdits++}
+        $script:guestAlreadyExpanded=$true
+        if($failure -eq 'after-guest-before-commit'){throw 'EXPAND_GUEST_READBACK'}
+    }
+    $partSize=if($Apply -or $guestAlreadyExpanded){$DiskSize-300MB}else{80GB-300MB}
+    @{guestDiskId='23c3d2a7-5856-42ab-a790-e3319046f34e';partitionNumber=3;partitionOffset=278MB;partitionBytes=$partSize;volumeBytes=$partSize}
+}
+function Read-C { [IO.File]::ReadAllText($journal) | ConvertFrom-Json -AsHashtable }
+function Apply { Invoke-TaskDiskExpansion $d }
+function No-Vhd-Edit { Assert ($mutations -eq 0 -and $vhd.Size -eq 80GB -and [IO.File]::ReadAllText($vhd.Path) -eq 'preserve this fixture') 'unexpected disk write' }
+
+Check 'expand-ready-preserves-install-size-original-path-id-and-probe' {
+    Assert ((Get-WindowsInstallProbe $vm) -eq 'ready') 'baseline not readable'
+    $result=Apply; $c=Read-C
+    Assert ($mutations -eq 1 -and $guestEdits -eq 1 -and $result.vhdBytes -eq 120GB -and $result.volumeBytes -gt 119GB)
+    Assert ($c.diskGb -eq 80 -and $c.confirmedDiskBytes -eq 120GB -and $c.diskPath -eq $d.diskPath -and $c.diskId -eq $d.diskId -and -not $c.diskExpansion)
+    Assert ($c.lastDiskExpansion.vmId -eq [string]$vm.Id -and $c.lastDiskExpansion.diskPath -eq $d.diskPath -and $c.lastDiskExpansion.diskId -eq $d.diskId -and $c.lastDiskExpansion.from -eq 80GB -and $c.lastDiskExpansion.to -eq 120GB)
+    Assert ((Get-WindowsInstallProbe $vm) -eq 'ready') 'reopen must accept bound expanded disk'
+    $vhd.Size=121GB; Assert ((Get-WindowsInstallProbe $vm) -ne 'ready') 'arbitrary size accepted'
+}
+Check 'expand-read-only-preview-and-cancel-have-no-side-effects' {
+    $before=[IO.File]::ReadAllText($journal)
+    $rRunning=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert ($rRunning.vmId -eq [string]$vm.Id -and $rRunning.confirmedDiskBytes -eq 80GB -and $null -eq $rRunning.lastExpansion) 'baseline report metadata wrong'
+    Assert ($rRunning.guestVolumeKnown -and $rRunning.guestVolumeBytes -eq (80GB-300MB) -and $rRunning.guestBlocker -eq '' -and -not $rRunning.guestVolumeReached) 'running preview must read C volume'
+    $vm.State='Off'
+    $rOff=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert (-not $rOff.guestVolumeKnown -and $rOff.guestVolumeBytes -eq 0 -and $starts -eq 0 -and $stops -eq 0) 'off preview must not start VM'
+    Assert ($before -eq [IO.File]::ReadAllText($journal)); No-Vhd-Edit
+}
+Check 'expand-read-only-preview-surfaces-guest-layout-blocker-without-mutating' {
+    $script:failure='layout'
+    $before=[IO.File]::ReadAllText($journal)
+    $report=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert (-not $report.guestVolumeKnown -and $report.guestBlocker -eq 'EXPAND_LAYOUT' -and $before -eq [IO.File]::ReadAllText($journal))
+    No-Vhd-Edit
+}
+foreach($condition in @('checkpoint','automatic','other-vm','no-space','bad-backup','encrypted','extra-nic','guest-layout','shutdown','wrong-id')) {
+    Check ('expand-blocks-'+$condition) {
+        $reason=switch($condition){
+            'checkpoint' {$script:snap=$true;'EXPAND_CHECKPOINT'}
+            'automatic' {$vm.AutomaticCheckpointsEnabled=$true;'EXPAND_CHECKPOINT'}
+            'other-vm' {$script:shared=$true;'EXPAND_SHARED_DISK'}
+            'no-space' {$script:free=1GB;'EXPAND_HOST_SPACE'}
+            'bad-backup' {$script:badBackup=$true;'EXPAND_BACKUP'}
+            'encrypted' {$script:encrypted=$true;'EXPAND_ENCRYPTED'}
+            'extra-nic' {$script:nic=$true;'EXPAND_OWNERSHIP'}
+            'guest-layout' {$script:failure='layout';'EXPAND_LAYOUT'}
+            'shutdown' {$script:failure='shutdown';'EXPAND_POWER'}
+            'wrong-id' {$d.diskId=[guid]::NewGuid().ToString();'EXPAND_CHANGED'}
+        }
+        Reject $reason { Apply };No-Vhd-Edit;Assert (-not (Read-C).diskExpansion) 'preflight wrote a journal'
+    }
+}
+Check 'expand-after-vhd-crash-reopens-and-never-adds-again' {
+    $script:failure='after-vhd';Reject 'EXPAND_VHD' {Apply}
+    Assert ((Get-WindowsInstallProbe $vm) -eq 'ready') 'pending absolute target invalidated task'
+    # VM is Off after Resize-VHD crash: read-only preview must not power it on.
+    $pOff=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert ($pOff.pending -and $pOff.volumePending -and $pOff.fromBytes -eq 80GB -and $pOff.targetBytes -eq 120GB -and $pOff.pendingPartitionBytes -eq (80GB-300MB) -and -not $pOff.guestVolumeKnown -and -not $pOff.guestVolumeReached)
+    # If VM is running before C: resize, read-only preview reports unexpanded C: and guestVolumeReached=false.
+    $vm.State='Running'
+    $pRun=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert ($pRun.pending -and $pRun.volumePending -and $pRun.guestVolumeKnown -and $pRun.guestVolumeBytes -eq (80GB-300MB) -and -not $pRun.guestVolumeReached)
+    $d.targetBytes=160GB;Reject 'EXPAND_CHANGED' {Apply};$d.targetBytes=120GB
+    $script:failure='';$null=Apply;Assert ($mutations -eq 1 -and $guestEdits -eq 1)
+}
+Check 'expand-failure-after-vhd-keeps-stage-and-retries-c-only' {
+    $script:failure='guest';Reject 'EXPAND_GUEST_READBACK' {Apply}
+    Assert ((Read-C).diskExpansion.stage -eq 'disk-expanded' -and $mutations -eq 1)
+    $d.backupPath='';$script:failure='';$null=Apply;Assert ($mutations -eq 1 -and $guestEdits -eq 1)
+}
+Check 'expand-resumes-cleanly-when-guest-already-expanded-before-commit' {
+    $script:failure='after-guest-before-commit';Reject 'EXPAND_GUEST_READBACK' {Apply}
+    Assert ($mutations -eq 1 -and $guestEdits -eq 1 -and (Read-C).diskExpansion.stage -eq 'disk-expanded')
+    # Read-only preview must identify that C: already reached target (119.7 GiB) and is pending commit, not pending resize.
+    $preview=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert ($preview.pending -and $preview.volumePending -and $preview.pendingPartitionBytes -eq (80GB-300MB) -and $preview.guestVolumeKnown -and $preview.guestVolumeBytes -eq (120GB-300MB) -and $preview.guestVolumeReached) 'preview missed commit-ready state'
+    # Unreadable guest state during pending resume must omit reached claim.
+    $script:guestUnreadable=$true
+    $unreadable=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert ($unreadable.pending -and $unreadable.volumePending -and -not $unreadable.guestVolumeKnown -and -not $unreadable.guestVolumeReached -and $unreadable.guestBlocker -eq 'EXPAND_GUEST_CHANNEL')
+    $script:guestUnreadable=$false
+    $d.backupPath='';$script:failure=''
+    $result=Apply; $c=Read-C
+    Assert ($mutations -eq 1 -and $guestEdits -eq 1 -and $result.vhdBytes -eq 120GB -and $result.volumeBytes -gt 119GB) 'resume must converge without mutating again'
+    Assert ($c.confirmedDiskBytes -eq 120GB -and -not $c.diskExpansion) 'checkpoint not committed cleanly'
+}
+Check 'expand-guest-scriptblock-skips-resize-partition-when-already-reached' {
+    # Run the real production guest scriptblock with mocked storage cmdlets to prove Resize-Partition is not invoked when C: already reached target.
+    $script:realResizeCalls=0
+    $guestDiskGuid='23c3d2a7-5856-42ab-a790-e3319046f34e'
+    $plan=@{from=80GB;to=120GB;guestDiskId=$guestDiskGuid;partitionNumber=3;partitionOffset=278MB;partitionBytes=(80GB-280MB)}
+    $cPart=[pscustomobject]@{DiskNumber=0;PartitionNumber=3;Offset=278MB;Size=(120GB-280MB);IsBoot=$true;IsReadOnly=$false;GptType='{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'}
+    $efiPart=[pscustomobject]@{DiskNumber=0;PartitionNumber=1;Offset=1MB;Size=260MB;IsBoot=$false;IsReadOnly=$false;GptType='{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'}
+    $msrPart=[pscustomobject]@{DiskNumber=0;PartitionNumber=2;Offset=261MB;Size=16MB;IsBoot=$false;IsReadOnly=$false;GptType='{e3c9e316-0b5c-4db8-817d-f92df00215ae}'}
+    function Get-Partition($DriveLetter,$DiskNumber){ if($DriveLetter -eq 'C'){return $cPart}; return @($efiPart,$msrPart,$cPart) }
+    function Get-Disk($Number){ [pscustomobject]@{Number=0;Size=120GB;PartitionStyle='GPT';IsBoot=$true;IsSystem=$true;IsOffline=$false;IsReadOnly=$false;Guid=$guestDiskGuid} }
+    function Get-Volume($DriveLetter){ [pscustomobject]@{FileSystem='NTFS';HealthStatus='Healthy';Size=(120GB-280MB)} }
+    function Get-CimInstance($Namespace,$ClassName,$Filter){ [pscustomobject]@{DriveLetter='C:'} }
+    function Invoke-CimMethod($InputObject,$MethodName,$Arguments){ [pscustomobject]@{ReturnValue=0;ConversionStatus=0} }
+    # Even with tiny 1 MB alignment slack above current size (Offset+SizeMax = 120GB-1MB, within 16MB GPT tail), alreadyReached must skip Resize-Partition!
+    function Get-PartitionSupportedSize($DiskNumber,$PartitionNumber){ [pscustomobject]@{SizeMin=40GB;SizeMax=(120GB-279MB)} }
+    function Resize-Partition($DiskNumber,$PartitionNumber,$Size,[switch]$Confirm){ $script:realResizeCalls++ }
+    $out=& $guestScriptBlock 120GB $plan $true
+    Assert ($realResizeCalls -eq 0 -and $out.volumeBytes -eq (120GB-280MB) -and $out.partitionBytes -eq (120GB-280MB)) 'Resize-Partition was called even though C: already reached target'
+}
+Check 'expand-lost-response-after-commit-surfaces-committed-record-on-readback' {
+    # Simulate committed expansion whose success response was lost before reaching UI.
+    $null=Apply
+    $report=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert (-not $report.pending -and -not $report.volumePending -and $report.vhdBytes -eq 120GB -and $report.confirmedDiskBytes -eq 120GB)
+    Assert ($null -ne $report.lastExpansion -and $report.lastExpansion.vmId -eq [string]$vm.Id -and $report.lastExpansion.diskPath -eq $d.diskPath -and
+        $report.lastExpansion.diskId -eq $d.diskId -and $report.lastExpansion.from -eq 80GB -and $report.lastExpansion.to -eq 120GB -and $report.lastExpansion.volumeBytes -gt 119GB)
+    Assert ($report.guestVolumeKnown -and $report.guestVolumeBytes -gt 119GB) 'live readback should also measure expanded C:'
+    # Legacy checkpoint without lastDiskExpansion must still load cleanly.
+    $c=Read-C; $null=$c.Remove('lastDiskExpansion'); $c | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $journal
+    $legacy=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert ($null -eq $legacy.lastExpansion -and $legacy.confirmedDiskBytes -eq 120GB -and (Get-WindowsInstallProbe $vm) -eq 'ready')
+}
+Check 'expand-journal-before-vhd-retries-same-target' {
+    $script:failure='before-vhd';Reject 'EXPAND_VHD' {Apply};No-Vhd-Edit
+    Assert ((Read-C).diskExpansion.stage -eq 'prepared' -and (Get-WindowsInstallProbe $vm) -eq 'ready')
+    $script:failure='';$null=Apply;Assert ($mutations -eq 1)
+}
+Check 'expand-off-vm-restores-power-state-after-success' {
+    $vm.State='Off';$d.initialState='Off';$d.leaveOff=$true
+    $r=Apply;Assert ($r.state -eq 'Off' -and $starts -eq 2 -and $stops -eq 2 -and $mutations -eq 1)
+}
+Check 'expand-off-vm-preflight-layout-rejected-without-writing' {
+    $vm.State='Off';$d.initialState='Off';$d.leaveOff=$true;$script:failure='layout'
+    Reject 'EXPAND_LAYOUT' {Apply};No-Vhd-Edit;Assert ($vm.State -eq 'Off')
+}
+[IO.Directory]::CreateDirectory($OutputDirectory) | Out-Null
+@{passed=@($rows|Where-Object passed).Count;failed=@($rows|Where-Object { -not $_.passed }).Count;checks=$rows} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'hyperv-disk-expansion-tests.json') -Encoding utf8NoBOM
+Write-Output ("Hyper-V disk expansion passed={0} failed={1}" -f @($rows|Where-Object passed).Count, @($rows|Where-Object { -not $_.passed }).Count)
+$rows | Where-Object { -not $_.passed } | Format-List
+if(@($rows|Where-Object { -not $_.passed }).Count){exit 1}

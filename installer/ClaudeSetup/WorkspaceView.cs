@@ -345,7 +345,7 @@ public sealed partial class SetupWindow
                         desktopRecoverDisplayMenuItem,
                         desktopForceRepairMenuItem,
                         Action("关机后设置分辨率上限", (_, _) => ShowPoweredOffVideoLimitDialog()),
-                        Action("关机后调整 CPU / 内存", (_, _) => ResourceDialog()),
+                        Action(ProductProfile.IsHyperVStandalone ? "资源调整" : "关机后调整 CPU / 内存", (_, _) => ResourceDialog()),
                         Action("打开网络配置", (_, _) => { if (desktopMaintenancePopup is not null) desktopMaintenancePopup.IsOpen = false; Navigate(3); })
                     }
                 }
@@ -565,7 +565,7 @@ public sealed partial class SetupWindow
                 };
                 desktopTimer.Tick += async (_, _) => {
                     UpdateDesktopGuide();
-                    if (shuttingDownVm || changingGpuSharing) return;
+                    if (shuttingDownVm || changingGpuSharing || diskExpansionActive) return;
                     if (hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp && hyperVRdpHost?.IsConnected == true)
                         return;
                     if (hyperVDesktopMode == HyperVDesktopMode.StandaloneRdp && standaloneRdpWindow?.IsVisible == true)
@@ -1081,7 +1081,7 @@ public sealed partial class SetupWindow
 
     private async Task ConnectDesktop(bool requested = false, bool renewHyperVRdp = false)
     {
-        if(!taskSavingEnabled||closingDesktop||shuttingDownVm||changingGpuSharing||connectingConsole||desktopConnectionPolicy.Suspended||(!requested&&(taskFaulted||enteringWorkspace))||section!=7)return;
+        if(!taskSavingEnabled||closingDesktop||shuttingDownVm||changingGpuSharing||diskExpansionActive||connectingConsole||desktopConnectionPolicy.Suspended||(!requested&&(taskFaulted||enteringWorkspace))||section!=7)return;
         if(consoleHost is null||string.IsNullOrEmpty(state.VmId))return;
         if (!renewHyperVRdp && hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp && hyperVRdpHost?.IsConnected == true &&
             string.Equals(hyperVRdpHost.ConnectedVmId, state.VmId, StringComparison.OrdinalIgnoreCase))
@@ -2163,6 +2163,12 @@ public sealed partial class SetupWindow
 
     private void ResourceDialog()
     {
+        if (ProductProfile.IsHyperVStandalone)
+        {
+            if (desktopMaintenancePopup is not null) desktopMaintenancePopup.IsOpen = false;
+            ShowHyperVResources();
+            return;
+        }
         if(busy){Notice("请先暂停并等待当前步骤结束，或使用“强制关闭无响应虚拟机并修复”。");return;}
         if(state.Options.PlatformId!="virtualbox"||string.IsNullOrEmpty(state.VmId)){Notice("此关机后调整入口当前用于本任务的 VirtualBox 虚拟机。");return;}
         var dialog = BuildResourceDialog(out _, out _, out _);
