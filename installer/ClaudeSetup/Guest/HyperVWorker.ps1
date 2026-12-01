@@ -1118,7 +1118,12 @@ function Assert-DiskExpansionBackup($Target,[string]$Path,[long]$From,[long]$To)
     try {
         if([string]::IsNullOrWhiteSpace($Path) -or [IO.Path]::GetExtension($Path) -ne '.vhdx'){throw 'EXPAND_BACKUP'}
         $full=Assert-LocalPath $Path ([IO.Path]::GetPathRoot($Path))
-        if((Get-ExpansionVolume $full).id -eq $volume.id){throw 'EXPAND_BACKUP'}
+        $null=Get-ExpansionVolume $full
+        $vmDir=[IO.Path]::GetFullPath((Join-Path $o.Root ('machines\'+$o.VmName))).TrimEnd('\')+'\'
+        $diskDir=[IO.Path]::GetFullPath((Split-Path -Parent $Target.disk)).TrimEnd('\')+'\'
+        if($full.Equals($Target.disk,[StringComparison]::OrdinalIgnoreCase) -or
+            $full.StartsWith($vmDir,[StringComparison]::OrdinalIgnoreCase) -or
+            $full.StartsWith($diskDir,[StringComparison]::OrdinalIgnoreCase)){throw 'EXPAND_BACKUP'}
         $backup=Get-VHD -Path $full
         if($backup.Attached -or $backup.ParentPath -or $backup.VhdFormat -ne 'VHDX' -or $backup.VhdType -ne 'Dynamic' -or
             [string]$backup.DiskIdentifier -ne [string]$Target.vhd.DiskIdentifier -or $backup.Size -ne $From -or -not (Test-VHD -Path $full -ErrorAction Stop)){throw 'EXPAND_BACKUP'}

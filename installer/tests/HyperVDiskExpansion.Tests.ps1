@@ -33,7 +33,7 @@ function Fixture {
     $script:journal=Join-Path $path '.windows-install.json'
     @{schema=1;vmId=[string]$vm.Id;workspaceId=$o.WorkspaceId;isoSha256=$o.IsoSha256;imageIndex=6;userName=$o.UserName;diskGb=80;diskPath=$disk;diskId=[string]$vhd.DiskIdentifier;phase='ready';preservedDisks=@()} | ConvertTo-Json | Set-Content -LiteralPath $journal
     $script:d=@{vmId=[string]$vm.Id;diskId=[string]$vhd.DiskIdentifier;diskPath=$disk;initialState='Running';fromBytes=80GB;targetBytes=120GB;leaveOff=$false;backupPath=$backup;password='not-a-real-credential'}
-    $script:snap=$false;$script:encrypted=$false;$script:nic=$false;$script:free=100GB;$script:badBackup=$false;$script:failure='';$script:mutations=0;$script:starts=0;$script:stops=0;$script:guestEdits=0;$script:shared=$false;$script:guestAlreadyExpanded=$false;$script:guestUnreadable=$false;$script:lostCommitResponse=$false
+    $script:snap=$false;$script:encrypted=$false;$script:nic=$false;$script:free=100GB;$script:badBackup=$false;$script:sameVolumeBackup=$false;$script:failure='';$script:mutations=0;$script:starts=0;$script:stops=0;$script:guestEdits=0;$script:shared=$false;$script:guestAlreadyExpanded=$false;$script:guestUnreadable=$false;$script:lostCommitResponse=$false
 }
 function Assert($ok,[string]$message='ASSERT_FAILED'){if(-not $ok){throw $message}}
 function Reject([string]$Expected,[scriptblock]$Action){try{& $Action | Out-Null}catch{Assert ($_.Exception.Message -eq $Expected) ('expected '+$Expected+', got '+$_.Exception.Message);return};throw ('expected '+$Expected)}
@@ -45,8 +45,8 @@ function Get-VMSecurity($VM) {[pscustomobject]@{Shielded=$encrypted;EncryptState
 function Get-VMNetworkAdapter($VM) {if($nic){'Ordinary NIC'}}
 function Get-VMHardDiskDrive($VM,$VMSnapshot) {[pscustomobject]@{Path=$vhd.Path}}
 function Get-VHD([string]$Path) {if($Path -eq $vhd.Path){$vhd}elseif($Path -eq $backupVhd.Path){$backupVhd}else{throw 'MISSING_VHD'}}
-function Test-VHD([string]$Path,$ErrorAction) { $Path -eq $backupVhd.Path }
-function Get-ExpansionVolume([string]$Path) { @{free=$free;id=if($Path -eq $vhd.Path -or $badBackup){'disk-volume'}else{'backup-volume'}} }
+function Test-VHD([string]$Path,$ErrorAction) { -not $badBackup -and $Path -eq $backupVhd.Path }
+function Get-ExpansionVolume([string]$Path) { @{free=$free;id=if($Path -eq $vhd.Path -or $sameVolumeBackup){'disk-volume'}else{'backup-volume'}} }
 function Start-VM($VM){$script:starts++;$vm.State='Running'}
 function Stop-DiskExpansionVm($VM){$script:stops++;if($failure -eq 'shutdown'){throw 'EXPAND_POWER'};$vm.State='Off'}
 function Resize-VHD([string]$Path,[long]$SizeBytes,[switch]$Confirm,$ErrorAction){
@@ -117,6 +117,23 @@ foreach($condition in @('checkpoint','automatic','other-vm','no-space','bad-back
         }
         Reject $reason { Apply };No-Vhd-Edit;Assert (-not (Read-C).diskExpansion) 'preflight wrote a journal'
     }
+}
+Check 'expand-accepts-same-volume-backup-outside-vm-dir-and-blocks-inside-vm-dir' {
+    # Pointing to the original disk itself or a copy inside the VM directory must be rejected.
+    $d.backupPath=$vhd.Path
+    Reject 'EXPAND_BACKUP' { Apply }; No-Vhd-Edit
+    $inVmBackup=Join-Path (Split-Path -Parent $vm.Path) 'inside-backup.vhdx'
+    [IO.File]::WriteAllText($inVmBackup,'inside vm dir')
+    $backupVhd.Path=$inVmBackup; $d.backupPath=$inVmBackup; $script:sameVolumeBackup=$true
+    Reject 'EXPAND_BACKUP' { Apply }; No-Vhd-Edit
+    # A verified offline backup in task-root disk-backups\<VmName> on the same host volume must succeed.
+    $taskBackupDir=Join-Path $o.Root ('disk-backups\'+$vm.Name)
+    $null=[IO.Directory]::CreateDirectory($taskBackupDir)
+    $taskBackup=Join-Path $taskBackupDir 'Windows11-backup.vhdx'
+    [IO.File]::WriteAllText($taskBackup,'same-volume offline backup')
+    $backupVhd.Path=$taskBackup; $d.backupPath=$taskBackup
+    $result=Apply
+    Assert ($mutations -eq 1 -and $result.vhdBytes -eq 120GB -and $result.volumeBytes -gt 119GB)
 }
 Check 'expand-after-vhd-crash-reopens-and-never-adds-again' {
     $script:failure='after-vhd';Reject 'EXPAND_VHD' {Apply}

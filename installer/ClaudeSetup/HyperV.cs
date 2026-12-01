@@ -862,7 +862,7 @@ public sealed class HyperV : IVmBackend
                     "EXPAND_CHECKPOINT" => "存在检查点或自动检查点已开启。本程序不会自动删除、合并检查点，未改动磁盘。",
                     "EXPAND_ENCRYPTED" => "来宾 BitLocker、虚拟机或磁盘加密状态不支持或无法确认。未更改加密设置，未改动磁盘。",
                     "EXPAND_HOST_SPACE" => "无法确认本地宿主卷，或宿主卷剩余空间不足（需至少覆盖增加量再加 512 MiB 余量）。",
-                    "EXPAND_BACKUP" => "备份未通过核对。请选择另一宿主卷上、未挂载、同盘标识且容量等于扩容前原盘的离线 VHDX 备份。",
+                    "EXPAND_BACKUP" => "备份未通过核对。请选择位于虚拟机目录之外、未挂载、同盘标识且容量等于扩容前原盘的离线 VHDX 备份。",
                     "EXPAND_SHARED_DISK" => "原盘被其他虚拟机或检查点引用，或无法确认磁盘未被共享，已停止扩容。",
                     "EXPAND_LAYOUT" => "来宾 C 盘身份、容量或布局不符合要求。首版仅支持 EFI、MSR、C 盘依序排列的单 GPT/NTFS 系统盘，C 盘后不得有恢复分区等阻挡分区。",
                     "EXPAND_GUEST_CHANNEL" => "未能建立任务虚拟机的 PowerShell Direct 来宾管理会话。请确认 Windows 已启动及来宾管理员密码正确。",

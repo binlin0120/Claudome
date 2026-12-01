@@ -305,7 +305,8 @@ public sealed partial class SetupWindow
         string? savedPassword,
         out Func<long> getSelectedTarget,
         out Func<string> getBackupPath,
-        out Func<string> getEnteredPassword)
+        out Func<string> getEnteredPassword,
+        string? taskRoot = null)
     {
         var needBackup = !data.VolumePending;
         var hardGuestBlocker = data.GuestBlocker is "EXPAND_LAYOUT" or "EXPAND_ENCRYPTED";
@@ -428,13 +429,19 @@ public sealed partial class SetupWindow
         backup.IsReadOnly = true;
         var backupConfirmed = new CheckBox
         {
-            Content = "这是扩容前创建、位于另一宿主卷且经核验可恢复的离线备份",
+            Content = "这是扩容前创建、位于虚拟机目录之外且经核验可恢复的离线备份",
             Foreground = Ink,
             Margin = new Thickness(0, 5, 0, 12)
         };
         if (needBackup)
         {
-            panel.Children.Add(Text("写盘前需核对另一宿主卷上的未挂载 VHDX 离线备份（核对同盘标识、扩容前容量与 VHDX 完整性，不代替人工恢复演练）。", 12));
+            var suggestedBackupDir = !string.IsNullOrWhiteSpace(taskRoot)
+                ? Path.Combine(taskRoot, "disk-backups", vmName)
+                : "";
+            var backupHint = string.IsNullOrWhiteSpace(suggestedBackupDir)
+                ? "写盘前需核对位于虚拟机目录之外的未挂载 VHDX 离线备份（支持放在任务根目录的独立备份目录或另一宿主卷；程序会核对同盘标识、扩容前容量与 VHDX 完整性，不代替人工恢复演练）。"
+                : $"写盘前需核对位于虚拟机目录之外的未挂载 VHDX 离线备份（建议存放位置：{suggestedBackupDir}，也支持放到另一宿主卷；程序会核对同盘标识、扩容前容量与 VHDX 完整性，不代替人工恢复演练）。";
+            panel.Children.Add(Text(backupHint, 12));
             panel.Children.Add(Field("系统盘离线备份", backup));
             panel.Children.Add(Action("选择备份文件…", (_, _) =>
             {
@@ -444,6 +451,14 @@ public sealed partial class SetupWindow
                     Multiselect = false,
                     Filter = "Hyper-V 虚拟硬盘 (*.vhdx)|*.vhdx"
                 };
+                if (!string.IsNullOrWhiteSpace(suggestedBackupDir) && Directory.Exists(suggestedBackupDir))
+                    picker.InitialDirectory = suggestedBackupDir;
+                else if (!string.IsNullOrWhiteSpace(taskRoot))
+                {
+                    var backupsRoot = Path.Combine(taskRoot, "disk-backups");
+                    if (Directory.Exists(backupsRoot)) picker.InitialDirectory = backupsRoot;
+                    else if (Directory.Exists(taskRoot)) picker.InitialDirectory = taskRoot;
+                }
                 if (picker.ShowDialog(dialog) == true) backup.Text = picker.FileName;
             }));
             panel.Children.Add(backupConfirmed);
@@ -484,7 +499,7 @@ public sealed partial class SetupWindow
             }
             if (needBackup && (backupConfirmed.IsChecked != true || !File.Exists(backup.Text)))
             {
-                MessageBox.Show(dialog, "请先选择并确认另一宿主卷上的可恢复离线备份。", dialog.Title);
+                MessageBox.Show(dialog, "请先选择并确认位于虚拟机目录之外的可恢复离线备份。", dialog.Title);
                 return;
             }
             if (needBackup && data.FreeBytes < (selected - data.FromBytes) + (512L << 20))
@@ -543,7 +558,8 @@ public sealed partial class SetupWindow
             savedPassword,
             out var getSelectedTarget,
             out var getBackupPath,
-            out var getEnteredPassword);
+            out var getEnteredPassword,
+            original.Options.Root);
 
         if (ShowDecisionDialog(dialog) != true || state != original || closeAfterPause)
         {
