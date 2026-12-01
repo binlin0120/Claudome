@@ -165,7 +165,7 @@ public sealed class HyperV : IVmBackend
         "set-display-limit" => TimeSpan.FromSeconds(20),
         "launch-verifier" => LaunchVerifierTimeout,
         "disk-expansion-inspect" => TimeSpan.FromSeconds(45),
-        "disk-expansion-apply" => TimeSpan.FromMinutes(20),
+        "disk-expansion-apply" => TimeSpan.FromMinutes(25),
         "gpu-enable" => TimeSpan.FromMinutes(15),
         "gpu-disable" or "gpu-repair" => TimeSpan.FromMinutes(3),
         "gpu-login-display" => TimeSpan.FromSeconds(80),

@@ -63,7 +63,7 @@ function Resize-VHD([string]$Path,[long]$SizeBytes,[switch]$Confirm,$ErrorAction
     $vhd.Size=$SizeBytes;$script:mutations++
     if($failure -eq 'after-vhd'){throw 'INJECTED_LOST_RESPONSE'}
 }
-function Invoke-DiskExpansionGuest($Data,[long]$DiskSize,$Plan,[bool]$Apply,[int]$Attempts=1){
+function Invoke-DiskExpansionGuest($Data,[long]$DiskSize,$Plan,[bool]$Apply,[int]$Attempts=1,[bool]$DecryptDefaultEncryption=$false){
     Assert ($vm.State -eq 'Running') 'VM must be running for guest preflight'
     if($guestUnreadable){throw 'EXPAND_GUEST_CHANNEL'}
     if($failure -eq 'layout'){throw 'EXPAND_LAYOUT'}
@@ -212,11 +212,48 @@ Check 'expand-guest-scriptblock-accepts-4-part-claudome-layout-and-blocks-recove
     function Get-CimInstance($Namespace,$ClassName,$Filter){ [pscustomobject]@{DriveLetter='C:'} }
     function Invoke-CimMethod($InputObject,$MethodName,$Arguments){ [pscustomobject]@{ReturnValue=0;ConversionStatus=0} }
     function Get-PartitionSupportedSize($DiskNumber,$PartitionNumber){ [pscustomobject]@{SizeMin=40GB;SizeMax=85592113152} }
-    $probe=& $guestScriptBlock 85899345920 $null $false
-    Assert ($probe.partitionNumber -eq 4 -and $probe.partitionBytes -eq 85592113152) '4-partition Claudome Win11 layout was falsely rejected'
+    $probe=& $guestScriptBlock 85899345920 $null $false $false
+    Assert ($probe.partitionNumber -eq 4 -and $probe.partitionBytes -eq 85592113152 -and -not $probe.unprotectedDefaultEncryption) '4-partition Claudome Win11 layout was falsely rejected'
     # Recovery partition after C: must still be rejected with EXPAND_LAYOUT.
     $script:mockParts=@($msr1,$efi,$msr2,$cPart,$rec)
-    Reject 'EXPAND_LAYOUT' { & $guestScriptBlock 85899345920 $null $false }
+    Reject 'EXPAND_LAYOUT' { & $guestScriptBlock 85899345920 $null $false $false }
+}
+Check 'expand-guest-scriptblock-decrypts-unprotected-win11-default-and-blocks-real-bitlocker' {
+    $guestDiskGuid='153c85a9-31c6-4d24-94ac-d2eb23a4eef8'
+    $msr1=[pscustomobject]@{DiskNumber=0;PartitionNumber=1;Offset=17408;Size=16759808;IsBoot=$false;IsReadOnly=$false;GptType='{e3c9e316-0b5c-4db8-817d-f92df00215ae}'}
+    $efi =[pscustomobject]@{DiskNumber=0;PartitionNumber=2;Offset=16777216;Size=272629760;IsBoot=$false;IsReadOnly=$false;GptType='{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'}
+    $msr2=[pscustomobject]@{DiskNumber=0;PartitionNumber=3;Offset=289406976;Size=16777216;IsBoot=$false;IsReadOnly=$false;GptType='{e3c9e316-0b5c-4db8-817d-f92df00215ae}'}
+    $cPart=[pscustomobject]@{DiskNumber=0;PartitionNumber=4;Offset=306184192;Size=85592113152;IsBoot=$true;IsReadOnly=$false;GptType='{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'}
+    function Get-Partition($DriveLetter,$DiskNumber){ if($DriveLetter -eq 'C'){return $cPart}; return @($msr1,$efi,$msr2,$cPart) }
+    function Get-Disk($Number){ [pscustomobject]@{Number=0;Size=85899345920;PartitionStyle='GPT';IsBoot=$true;IsSystem=$true;IsOffline=$false;IsReadOnly=$false;Guid="{$guestDiskGuid}"} }
+    function Get-Volume($DriveLetter){ [pscustomobject]@{FileSystem='NTFS';HealthStatus='Healthy';Size=85592109056} }
+    function Get-CimInstance($Namespace,$ClassName,$Filter){ [pscustomobject]@{DriveLetter='C:'} }
+    function Get-PartitionSupportedSize($DiskNumber,$PartitionNumber){ [pscustomobject]@{SizeMin=40GB;SizeMax=85592113152} }
+    function Start-Sleep([int]$Seconds){}
+    $script:convStatus=1; $script:protStatus=0; $script:lockStatus=0; $script:keyProtectors=$null; $script:decryptCalls=0
+    function Invoke-CimMethod($InputObject,$MethodName,$Arguments){
+        switch($MethodName){
+            'GetConversionStatus' { return [pscustomobject]@{ReturnValue=0;ConversionStatus=$script:convStatus} }
+            'GetProtectionStatus' { return [pscustomobject]@{ReturnValue=0;ProtectionStatus=$script:protStatus} }
+            'GetLockStatus'       { return [pscustomobject]@{ReturnValue=0;LockStatus=$script:lockStatus} }
+            'GetKeyProtectors'    { return [pscustomobject]@{ReturnValue=0;VolumeKeyProtectorID=$script:keyProtectors} }
+            'Decrypt'             { $script:decryptCalls++; $script:convStatus=0; return [pscustomobject]@{ReturnValue=0} }
+        }
+    }
+    # 1. Read-only preview sees Win11 unprotected default encryption without mutating or calling Decrypt.
+    $preview=& $guestScriptBlock 85899345920 $null $false $false
+    Assert ($preview.unprotectedDefaultEncryption -and $script:decryptCalls -eq 0 -and $preview.volumeBytes -eq 85592109056) 'preview must report unprotected default encryption read-only'
+    # 2. Apply preflight with DecryptDefaultEncryption=$true decrypts cleanly and waits for ConversionStatus=0.
+    $ready=& $guestScriptBlock 85899345920 $null $false $true
+    Assert ($script:decryptCalls -eq 1 -and -not $ready.unprotectedDefaultEncryption -and $script:convStatus -eq 0) 'apply preflight did not auto-decrypt unprotected default encryption'
+    # 3. Real BitLocker with ProtectionStatus=1 must hard-block with EXPAND_ENCRYPTED and never call Decrypt.
+    $script:convStatus=1; $script:protStatus=1; $script:decryptCalls=0
+    Reject 'EXPAND_ENCRYPTED' { & $guestScriptBlock 85899345920 $null $false $true }
+    Assert ($script:decryptCalls -eq 0) 'Decrypt was called when ProtectionStatus=1'
+    # 4. Real BitLocker with any key protector (even ProtectionStatus=0) must hard-block and never call Decrypt.
+    $script:convStatus=1; $script:protStatus=0; $script:keyProtectors=@('{11111111-2222-3333-4444-555555555555}'); $script:decryptCalls=0
+    Reject 'EXPAND_ENCRYPTED' { & $guestScriptBlock 85899345920 $null $false $true }
+    Assert ($script:decryptCalls -eq 0) 'Decrypt was called when key protectors exist'
 }
 Check 'expand-guest-scriptblock-skips-resize-partition-when-already-reached' {
     # Run the real production guest scriptblock with mocked storage cmdlets to prove Resize-Partition is not invoked when C: already reached target.
@@ -234,7 +271,7 @@ Check 'expand-guest-scriptblock-skips-resize-partition-when-already-reached' {
     # Even with tiny 1 MB alignment slack above current size (Offset+SizeMax = 120GB-1MB, within 16MB GPT tail), alreadyReached must skip Resize-Partition!
     function Get-PartitionSupportedSize($DiskNumber,$PartitionNumber){ [pscustomobject]@{SizeMin=40GB;SizeMax=(120GB-279MB)} }
     function Resize-Partition($DiskNumber,$PartitionNumber,$Size,[switch]$Confirm){ $script:realResizeCalls++ }
-    $out=& $guestScriptBlock 120GB $plan $true
+    $out=& $guestScriptBlock 120GB $plan $true $false
     Assert ($realResizeCalls -eq 0 -and $out.volumeBytes -eq (120GB-280MB) -and $out.partitionBytes -eq (120GB-280MB)) 'Resize-Partition was called even though C: already reached target'
 }
 Check 'expand-lost-response-after-commit-surfaces-committed-record-on-readback' {

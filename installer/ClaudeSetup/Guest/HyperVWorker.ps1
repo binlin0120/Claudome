@@ -1092,12 +1092,12 @@ function Get-DiskExpansionReport($Target,$Data=$null) {
             }
         }
     }
-    $guestKnown=$false;$guestVol=0L;$guestPart=0L;$guestBlocker=''
+    $guestKnown=$false;$guestVol=0L;$guestPart=0L;$guestBlocker='';$guestDefaultEnc=$false
     # Only probe guest C: read-only if VM is already running and caller passed credentials; never power on a stopped VM.
     if($Target.vm.State -eq 'Running' -and $null -ne $Data -and -not [string]::IsNullOrEmpty([string]$Data.password)) {
         try {
-            $g=Invoke-DiskExpansionGuest $Data $size $r $false 1
-            $guestKnown=$true;$guestVol=[long]$g.volumeBytes;$guestPart=[long]$g.partitionBytes
+            $g=Invoke-DiskExpansionGuest $Data $size $r $false 1 $false
+            $guestKnown=$true;$guestVol=[long]$g.volumeBytes;$guestPart=[long]$g.partitionBytes;$guestDefaultEnc=[bool]$g.unprotectedDefaultEncryption
         } catch {
             $code=$_.Exception.Message
             if($code -match '^EXPAND_(LAYOUT|ENCRYPTED|GUEST_CHANNEL)$'){$guestBlocker=$code}
@@ -1111,7 +1111,7 @@ function Get-DiskExpansionReport($Target,$Data=$null) {
         pending=[bool]$r; volumePending=$volumePending; leaveOff=if($r){[bool]$r.leaveOff}else{$Target.vm.State -eq 'Off'};
         pendingPartitionBytes=if($r -and (& $isInt $r.partitionBytes)){[long]$r.partitionBytes}else{0L};
         guestVolumeKnown=$guestKnown; guestVolumeBytes=$guestVol; guestPartitionBytes=$guestPart; guestVolumeReached=$guestReached; guestBlocker=$guestBlocker;
-        confirmedDiskBytes=$confirmed; lastExpansion=$last}
+        guestDefaultEncryption=$guestDefaultEnc; confirmedDiskBytes=$confirmed; lastExpansion=$last}
 }
 function Resolve-DiskExpansionAutoBackupDir($Target,$Data) {
     $raw=if($null -ne $Data -and -not [string]::IsNullOrWhiteSpace([string]$Data.backupDirectory)){[string]$Data.backupDirectory}else{Join-Path $o.Root ('disk-backups\'+$o.VmName)}
@@ -1220,7 +1220,7 @@ function Stop-DiskExpansionVm($Vm) {
         throw 'EXPAND_POWER'
     } catch {throw 'EXPAND_POWER'}
 }
-function Invoke-DiskExpansionGuest($Data,[long]$DiskSize,$Plan,[bool]$Apply,[int]$Attempts=1) {
+function Invoke-DiskExpansionGuest($Data,[long]$DiskSize,$Plan,[bool]$Apply,[int]$Attempts=1,[bool]$DecryptDefaultEncryption=$false) {
     $session=$null
     for($i=0;$i -lt $Attempts;$i++) {
         try {
@@ -1231,8 +1231,8 @@ function Invoke-DiskExpansionGuest($Data,[long]$DiskSize,$Plan,[bool]$Apply,[int
     }
     if(-not $session){throw 'EXPAND_GUEST_CHANNEL'}
     try {
-        Invoke-Command -Session $session -ArgumentList $DiskSize,$Plan,$Apply -ErrorAction Stop -ScriptBlock {
-            param([long]$DiskSize,$Plan,[bool]$Apply)
+        Invoke-Command -Session $session -ArgumentList $DiskSize,$Plan,$Apply,$DecryptDefaultEncryption -ErrorAction Stop -ScriptBlock {
+            param([long]$DiskSize,$Plan,[bool]$Apply,[bool]$DecryptDefaultEncryption)
             $ErrorActionPreference='Stop'
             if($env:SystemDrive -ne 'C:'){throw 'EXPAND_LAYOUT'}
             $part=Get-Partition -DriveLetter C
@@ -1249,11 +1249,40 @@ function Invoke-DiskExpansionGuest($Data,[long]$DiskSize,$Plan,[bool]$Apply,[int
             $efiCount=@($beforeC | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' }).Count
             $msrCount=@($beforeC | Where-Object { $_.GptType -eq '{e3c9e316-0b5c-4db8-817d-f92df00215ae}' }).Count
             if($efiCount -ne 1 -or ($efiCount+$msrCount) -ne $beforeC.Count){throw 'EXPAND_LAYOUT'}
+            $unprotectedDefaultEncryption=$false
             try {
                 $bit=Get-CimInstance -Namespace 'root\CIMV2\Security\MicrosoftVolumeEncryption' -ClassName Win32_EncryptableVolume -Filter "DriveLetter='C:'"
                 if(-not $bit){throw 'EXPAND_ENCRYPTED'}
                 $encryption=Invoke-CimMethod -InputObject $bit -MethodName GetConversionStatus -Arguments @{PrecisionFactor=[uint32]0}
-                if($encryption.ReturnValue -ne 0 -or $encryption.ConversionStatus -ne 0){throw 'EXPAND_ENCRYPTED'}
+                if($encryption.ReturnValue -ne 0){throw 'EXPAND_ENCRYPTED'}
+                if($encryption.ConversionStatus -ne 0) {
+                    # Only Windows 11 default clear-key device encryption (ProtectionStatus=0, LockStatus=0, zero key protectors) may be auto-decrypted.
+                    # Any real user-enabled BitLocker (protection on, locked, or any key protector present) is strictly blocked.
+                    $prot=Invoke-CimMethod -InputObject $bit -MethodName GetProtectionStatus
+                    $lock=Invoke-CimMethod -InputObject $bit -MethodName GetLockStatus
+                    $keys=Invoke-CimMethod -InputObject $bit -MethodName GetKeyProtectors -Arguments @{KeyProtectorType=[uint32]0}
+                    $keyCount=if($null -eq $keys.VolumeKeyProtectorID){0}else{@($keys.VolumeKeyProtectorID | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }).Count}
+                    if($prot.ReturnValue -ne 0 -or $prot.ProtectionStatus -ne 0 -or
+                        $lock.ReturnValue -ne 0 -or $lock.LockStatus -ne 0 -or
+                        $keys.ReturnValue -ne 0 -or $keyCount -ne 0 -or
+                        $encryption.ConversionStatus -notin @(1,2,3,4,5)){throw 'EXPAND_ENCRYPTED'}
+                    if($Apply){throw 'EXPAND_ENCRYPTED'}
+                    $unprotectedDefaultEncryption=$true
+                    if($DecryptDefaultEncryption) {
+                        if($encryption.ConversionStatus -ne 3) {
+                            $dec=Invoke-CimMethod -InputObject $bit -MethodName Decrypt
+                            if($dec.ReturnValue -ne 0){throw 'EXPAND_ENCRYPTED'}
+                        }
+                        $clock=[Diagnostics.Stopwatch]::StartNew()
+                        do {
+                            Start-Sleep -Seconds 3
+                            $encryption=Invoke-CimMethod -InputObject $bit -MethodName GetConversionStatus -Arguments @{PrecisionFactor=[uint32]0}
+                            if($encryption.ReturnValue -ne 0){throw 'EXPAND_ENCRYPTED'}
+                            if($encryption.ConversionStatus -eq 0){ $unprotectedDefaultEncryption=$false; break }
+                        } while($clock.Elapsed.TotalSeconds -lt 600)
+                        if($encryption.ConversionStatus -ne 0){throw 'EXPAND_ENCRYPTED'}
+                    }
+                }
             } catch {throw 'EXPAND_ENCRYPTED'}
             $supported=Get-PartitionSupportedSize -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber
             if($supported.SizeMax -lt $part.Size -or ($DiskSize-($part.Offset+$supported.SizeMax)) -gt 16MB){throw 'EXPAND_LAYOUT'}
@@ -1272,7 +1301,7 @@ function Invoke-DiskExpansionGuest($Data,[long]$DiskSize,$Plan,[bool]$Apply,[int
                 if($part.DiskNumber -ne $disk.Number -or $part.PartitionNumber -ne [long]$Plan.partitionNumber -or $part.Offset -ne [long]$Plan.partitionOffset -or
                     $part.Size -lt $min -or $vol.Size -lt ($min-16MB) -or $vol.HealthStatus -ne 'Healthy'){throw 'EXPAND_GUEST_READBACK'}
             }
-            @{guestDiskId=[string]$disk.Guid;partitionNumber=[int]$part.PartitionNumber;partitionBytes=[long]$part.Size;partitionOffset=[long]$part.Offset;volumeBytes=[long]$vol.Size}
+            @{guestDiskId=[string]$disk.Guid;partitionNumber=[int]$part.PartitionNumber;partitionBytes=[long]$part.Size;partitionOffset=[long]$part.Offset;volumeBytes=[long]$vol.Size;unprotectedDefaultEncryption=$unprotectedDefaultEncryption}
         }
     } catch {
         $msg=$_.Exception.Message
@@ -1314,7 +1343,7 @@ function Invoke-TaskDiskExpansion($Data) {
                     Start-VM -VM $initial.vm | Out-Null
                     $startedDuringOperation=$true
                 }
-                $guest=Invoke-DiskExpansionGuest $Data $from $r $false $(if($startedDuringOperation){20}else{3})
+                $guest=Invoke-DiskExpansionGuest $Data $from $r $false $(if($startedDuringOperation){20}else{3}) $true
                 Stop-DiskExpansionVm (Target-VM $Data)
                 $target=Get-DiskExpansionTarget $Data
                 if($target.vm.State -ne 'Off' -or $target.disk -ne $initial.disk -or [string]$target.vhd.DiskIdentifier -ne $Data.diskId -or $target.vhd.Size -ne $from -or
