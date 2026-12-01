@@ -82,6 +82,12 @@ function Read-C { [IO.File]::ReadAllText($journal) | ConvertFrom-Json -AsHashtab
 function Apply { Invoke-TaskDiskExpansion $d }
 function No-Vhd-Edit { Assert ($mutations -eq 0 -and $vhd.Size -eq 80GB -and [IO.File]::ReadAllText($vhd.Path) -eq 'preserve this fixture') 'unexpected disk write' }
 
+Check 'expand-guest-session-uses-valid-vmid-parameter-set' {
+    # PowerShell Direct New-PSSession -VMId does not support -SessionOption; ensure Invoke-DiskExpansionGuest uses Guest-Session.
+    $fnText=$guestFnAst.Extent.Text
+    Assert (-not $fnText.Contains('-SessionOption')) 'Invoke-DiskExpansionGuest must not pass -SessionOption to New-PSSession -VMId'
+    Assert ($fnText.Contains('Guest-Session')) 'Invoke-DiskExpansionGuest should reuse production Guest-Session helper'
+}
 Check 'expand-ready-preserves-install-size-original-path-id-and-probe' {
     Assert ((Get-WindowsInstallProbe $vm) -eq 'ready') 'baseline not readable'
     $result=Apply; $c=Read-C

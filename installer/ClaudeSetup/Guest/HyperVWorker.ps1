@@ -1224,9 +1224,7 @@ function Invoke-DiskExpansionGuest($Data,[long]$DiskSize,$Plan,[bool]$Apply,[int
     $session=$null
     for($i=0;$i -lt $Attempts;$i++) {
         try {
-            $vm=Target-VM $Data
-            $cred=[pscredential]::new([string]$o.UserName,(ConvertTo-SecureString -String ([string]$Data.password) -AsPlainText -Force))
-            $session=New-PSSession -VMId $vm.Id -Credential $cred -SessionOption (New-PSSessionOption -OpenTimeout 5000 -OperationTimeout 30000) -ErrorAction Stop
+            try { $session=Guest-Session $Data -Default } catch { $session=Guest-Session $Data }
             break
         }
         catch { if($i+1 -lt $Attempts){Start-Sleep -Seconds 3} }
@@ -1313,7 +1311,7 @@ function Invoke-TaskDiskExpansion($Data) {
                     Start-VM -VM $initial.vm | Out-Null
                     $startedDuringOperation=$true
                 }
-                $guest=Invoke-DiskExpansionGuest $Data $from $r $false $(if($startedDuringOperation){20}else{1})
+                $guest=Invoke-DiskExpansionGuest $Data $from $r $false $(if($startedDuringOperation){20}else{3})
                 Stop-DiskExpansionVm (Target-VM $Data)
                 $target=Get-DiskExpansionTarget $Data
                 if($target.vm.State -ne 'Off' -or $target.disk -ne $initial.disk -or [string]$target.vhd.DiskIdentifier -ne $Data.diskId -or $target.vhd.Size -ne $from -or
