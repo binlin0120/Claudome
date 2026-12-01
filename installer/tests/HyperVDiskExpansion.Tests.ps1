@@ -6,7 +6,7 @@ $workerPath=Join-Path $PSScriptRoot '..\ClaudeSetup\Guest\HyperVWorker.ps1'
 $ast=[Management.Automation.Language.Parser]::ParseFile($workerPath,[ref]$tokens,[ref]$errors)
 if($errors.Count){throw 'WORKER_PARSE_FAILED'}
 foreach($name in @('Assert-LocalPath','Assert-InstallDiskPath','Assert-InstallDrives','Test-OwnedVmMarker','Test-WindowsDiskCapacity','Confirm-WindowsDisk',
-    'Get-DiskExpansionTarget','Test-DiskExpansionGuestReached','Get-DiskExpansionReport','Resolve-DiskExpansionAutoBackupDir','Assert-DiskExpansionAutoBackupSpace','Send-DiskExpansionProgress','New-DiskExpansionAutoBackup','Assert-DiskExpansionBackup','Assert-ExpansionDiskNotShared','Save-DiskExpansionCheckpoint','Invoke-TaskDiskExpansion','Get-WindowsInstallDiagnostics','Get-WindowsInstallProbe')) {
+    'Get-DiskExpansionTarget','Test-DiskExpansionGuestReached','Get-DiskExpansionReport','Resolve-DiskExpansionAutoBackupDir','Assert-DiskExpansionAutoBackupSpace','Send-DiskExpansionProgress','New-DiskExpansionBackupCandidatePath','New-DiskExpansionAutoBackup','Assert-DiskExpansionBackup','Assert-ExpansionDiskNotShared','Save-DiskExpansionCheckpoint','Invoke-TaskDiskExpansion','Get-WindowsInstallDiagnostics','Get-WindowsInstallProbe')) {
     $definition=$ast.Find({param($a)$a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name},$true)
     if(-not $definition){throw ('MISSING_PRODUCTION_FUNCTION '+$name)}
     . ([scriptblock]::Create($definition.Extent.Text))
@@ -33,7 +33,7 @@ function Fixture {
     $script:journal=Join-Path $path '.windows-install.json'
     @{schema=1;vmId=[string]$vm.Id;workspaceId=$o.WorkspaceId;isoSha256=$o.IsoSha256;imageIndex=6;userName=$o.UserName;diskGb=80;diskPath=$disk;diskId=[string]$vhd.DiskIdentifier;phase='ready';preservedDisks=@()} | ConvertTo-Json | Set-Content -LiteralPath $journal
     $script:d=@{vmId=[string]$vm.Id;diskId=[string]$vhd.DiskIdentifier;diskPath=$disk;initialState='Running';fromBytes=80GB;targetBytes=120GB;leaveOff=$false;backupPath=$backup;password='not-a-real-credential'}
-    $script:snap=$false;$script:encrypted=$false;$script:nic=$false;$script:free=100GB;$script:badBackup=$false;$script:sameVolumeBackup=$false;$script:failure='';$script:mutations=0;$script:starts=0;$script:stops=0;$script:guestEdits=0;$script:shared=$false;$script:guestAlreadyExpanded=$false;$script:guestUnreadable=$false;$script:lostCommitResponse=$false
+    $script:snap=$false;$script:encrypted=$false;$script:nic=$false;$script:free=100GB;$script:badBackup=$false;$script:sameVolumeBackup=$false;$script:failure='';$script:mutations=0;$script:starts=0;$script:stops=0;$script:guestEdits=0;$script:shared=$false;$script:guestAlreadyExpanded=$false;$script:guestUnreadable=$false;$script:lostCommitResponse=$false;$script:defaultEncrypted=$false;$script:decryptCalls=0;$script:orderLog=[Collections.Generic.List[string]]::new()
 }
 function Assert($ok,[string]$message='ASSERT_FAILED'){if(-not $ok){throw $message}}
 function Reject([string]$Expected,[scriptblock]$Action){try{& $Action | Out-Null}catch{Assert ($_.Exception.Message -eq $Expected) ('expected '+$Expected+', got '+$_.Exception.Message);return};throw ('expected '+$Expected)}
@@ -52,7 +52,11 @@ function Get-VHD([string]$Path) {
     }
     throw 'MISSING_VHD'
 }
-function Test-VHD([string]$Path,$ErrorAction) { -not $badBackup -and ($Path -eq $backupVhd.Path -or ([IO.File]::Exists($Path) -and $Path -like '*Windows11-pre-expand-*.vhdx')) }
+function Test-VHD([string]$Path,$ErrorAction) {
+    $ok=(-not $badBackup) -and ($Path -eq $backupVhd.Path -or ([IO.File]::Exists($Path) -and $Path -like '*Windows11-pre-expand-*.vhdx'))
+    if($ok){ $script:orderLog.Add('backup-verified') }
+    return $ok
+}
 function Get-ExpansionVolume([string]$Path) { @{free=$free;id=if($Path -eq $vhd.Path -or $sameVolumeBackup){'disk-volume'}else{'backup-volume'}} }
 function Start-VM($VM){$script:starts++;$vm.State='Running'}
 function Stop-DiskExpansionVm($VM){$script:stops++;if($failure -eq 'shutdown'){throw 'EXPAND_POWER'};$vm.State='Off'}
@@ -60,6 +64,7 @@ function Resize-VHD([string]$Path,[long]$SizeBytes,[switch]$Confirm,$ErrorAction
     Assert ($Path -eq $vhd.Path -and $vm.State -eq 'Off') 'wrong path or power state'
     Assert ((Read-C).diskExpansion.to -eq $SizeBytes) 'journal must be durable before writes'
     if($failure -eq 'before-vhd'){throw 'INJECTED_RESIZE_FAILURE'}
+    $script:orderLog.Add('resize-vhd')
     $vhd.Size=$SizeBytes;$script:mutations++
     if($failure -eq 'after-vhd'){throw 'INJECTED_LOST_RESPONSE'}
 }
@@ -68,15 +73,24 @@ function Invoke-DiskExpansionGuest($Data,[long]$DiskSize,$Plan,[bool]$Apply,[int
     if($guestUnreadable){throw 'EXPAND_GUEST_CHANNEL'}
     if($failure -eq 'layout'){throw 'EXPAND_LAYOUT'}
     if($failure -eq 'guest-encrypted'){throw 'EXPAND_ENCRYPTED'}
+    if($DecryptDefaultEncryption -and $defaultEncrypted){
+        Assert ($null -ne $Plan -and $Plan.guestDiskId -eq '23c3d2a7-5856-42ab-a790-e3319046f34e') 'decrypt step must re-verify guest disk identity'
+        if($failure -eq 'decrypt'){throw 'EXPAND_ENCRYPTED'}
+        $script:decryptCalls++
+        $script:orderLog.Add('decrypt')
+        $script:defaultEncrypted=$false
+    }
     if($Apply){
+        Assert (-not $defaultEncrypted) 'cannot expand guest partition while still encrypted'
         Assert ([long]$Plan.to -eq $DiskSize -and (Read-C).diskExpansion.stage -eq 'disk-expanded') 'guest expanded before VHD was confirmed'
         if($failure -eq 'guest'){throw 'EXPAND_GUEST_READBACK'}
+        $script:orderLog.Add('resize-partition')
         if(-not $guestAlreadyExpanded){$script:guestEdits++}
         $script:guestAlreadyExpanded=$true
         if($failure -eq 'after-guest-before-commit'){throw 'EXPAND_GUEST_READBACK'}
     }
     $partSize=if($Apply -or $guestAlreadyExpanded){$DiskSize-300MB}else{80GB-300MB}
-    @{guestDiskId='23c3d2a7-5856-42ab-a790-e3319046f34e';partitionNumber=3;partitionOffset=278MB;partitionBytes=$partSize;volumeBytes=$partSize}
+    @{guestDiskId='23c3d2a7-5856-42ab-a790-e3319046f34e';partitionNumber=3;partitionOffset=278MB;partitionBytes=$partSize;volumeBytes=$partSize;unprotectedDefaultEncryption=$defaultEncrypted}
 }
 function Read-C { [IO.File]::ReadAllText($journal) | ConvertFrom-Json -AsHashtable }
 function Apply { Invoke-TaskDiskExpansion $d }
@@ -168,6 +182,86 @@ Check 'expand-auto-backup-creates-verifies-and-records-path' {
     Assert ($c.lastDiskExpansion.backupPath -eq $result.backupPath) 'auto-backup path not recorded in lastDiskExpansion'
     $events=@($script:progressLines | ForEach-Object { $_ | ConvertFrom-Json })
     Assert ($events.Count -ge 7 -and ($events | Where-Object { $_.event -eq 'disk-expansion-progress' -and $_.stage -eq 'backup' }).Count -ge 1 -and ($events[-1].percent -eq 100)) 'missing real-time disk-expansion-progress events'
+}
+Check 'expand-auto-backup-preserves-existing-file-on-name-collision' {
+    $backupDir=Join-Path $o.Root ('disk-backups\'+$vm.Name)
+    $null=[IO.Directory]::CreateDirectory($backupDir)
+    $existingPath=Join-Path $backupDir 'Windows11-pre-expand-20261202-000000-existing.vhdx'
+    [IO.File]::WriteAllText($existingPath,'DO_NOT_DELETE_EXISTING_OFFLINE_BACKUP')
+    $existingHash=(Get-FileHash -LiteralPath $existingPath -Algorithm SHA256).Hash
+    $target=Get-DiskExpansionTarget $d
+    $info=Resolve-DiskExpansionAutoBackupDir $target @{backupDirectory=$backupDir}
+    $script:free=150GB
+    $origCandidateFn=(Get-Item Function:\New-DiskExpansionBackupCandidatePath).ScriptBlock
+    try {
+        # Case 1: Attempt 0 collides with existing file; attempt 1 picks unique name. Existing file must remain bit-for-bit intact.
+        function script:New-DiskExpansionBackupCandidatePath([string]$Dir,[int]$Attempt) {
+            if($Attempt -eq 0){ return $existingPath }
+            return (Join-Path $Dir 'Windows11-pre-expand-20261202-000000-unique01.vhdx')
+        }
+        $created=New-DiskExpansionAutoBackup $target $info 80GB 120GB
+        Assert ($created -ne $existingPath -and [IO.File]::Exists($created)) 'collision did not switch to a unique filename'
+        Assert ([IO.File]::Exists($existingPath) -and (Get-FileHash -LiteralPath $existingPath -Algorithm SHA256).Hash -eq $existingHash) 'existing backup was modified or deleted on collision retry'
+        # Case 2: All attempts collide -> rejects with EXPAND_BACKUP and STILL preserves existing file bit-for-bit.
+        function script:New-DiskExpansionBackupCandidatePath([string]$Dir,[int]$Attempt) { return $existingPath }
+        Reject 'EXPAND_BACKUP' { New-DiskExpansionAutoBackup $target $info 80GB 120GB }
+        Assert ([IO.File]::Exists($existingPath) -and (Get-FileHash -LiteralPath $existingPath -Algorithm SHA256).Hash -eq $existingHash) 'existing backup was deleted after collision exhaustion'
+    } finally {
+        Set-Item Function:\New-DiskExpansionBackupCandidatePath -Value $origCandidateFn
+    }
+}
+Check 'expand-auto-backup-failure-only-cleans-created-file-and-preserves-existing' {
+    $backupDir=Join-Path $o.Root ('disk-backups\'+$vm.Name)
+    $null=[IO.Directory]::CreateDirectory($backupDir)
+    $existingPath=Join-Path $backupDir 'Windows11-pre-expand-20261202-000000-keepme.vhdx'
+    [IO.File]::WriteAllText($existingPath,'PRESERVE_EXISTING_BACKUP_CONTENT')
+    $existingHash=(Get-FileHash -LiteralPath $existingPath -Algorithm SHA256).Hash
+    $target=Get-DiskExpansionTarget $d
+    $info=Resolve-DiskExpansionAutoBackupDir $target @{backupDirectory=$backupDir}
+    $script:free=150GB
+    # Case 1: Backup verification (Test-VHD) fails -> newly created file is cleaned up, existing backup stays intact.
+    $script:badBackup=$true
+    Reject 'EXPAND_BACKUP' { New-DiskExpansionAutoBackup $target $info 80GB 120GB }
+    $remaining=@(Get-ChildItem -LiteralPath $backupDir -File)
+    Assert ($remaining.Count -eq 1 -and $remaining[0].FullName -eq $existingPath -and (Get-FileHash -LiteralPath $existingPath -Algorithm SHA256).Hash -eq $existingHash) 'verification failure did not scope cleanup strictly to newly created file'
+    $script:badBackup=$false
+    # Case 2: Opening source VHD fails -> zero new file created, existing backup stays intact.
+    $lockedSrc=[IO.File]::Open($target.disk,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    try {
+        Reject 'EXPAND_BACKUP' { New-DiskExpansionAutoBackup $target $info 80GB 120GB }
+    } finally { $lockedSrc.Dispose() }
+    $remaining2=@(Get-ChildItem -LiteralPath $backupDir -File)
+    Assert ($remaining2.Count -eq 1 -and $remaining2[0].FullName -eq $existingPath -and (Get-FileHash -LiteralPath $existingPath -Algorithm SHA256).Hash -eq $existingHash) 'source open failure touched existing backup or left stray file'
+}
+Check 'expand-blocks-decrypt-and-writes-when-shutdown-or-backup-fails' {
+    # 1. Shutdown fails -> Decrypt=0, Resize-VHD=0, Resize-Partition=0.
+    $d.backupPath=''; $d.autoBackup=$true; $d.backupDirectory=''; $script:free=150GB; $script:defaultEncrypted=$true; $script:failure='shutdown'
+    Reject 'EXPAND_POWER' { Apply }
+    Assert ($decryptCalls -eq 0 -and $mutations -eq 0 -and $guestEdits -eq 0) 'Decrypt or disk write ran despite shutdown failure'
+    # 2. Auto-backup creation fails (insufficient space) -> Decrypt=0, Resize-VHD=0, Resize-Partition=0.
+    Fixture; $d.backupPath=''; $d.autoBackup=$true; $d.backupDirectory=''; $script:sameVolumeBackup=$true; $script:free=70GB; $script:defaultEncrypted=$true
+    Reject 'EXPAND_HOST_SPACE' { Apply }
+    Assert ($decryptCalls -eq 0 -and $mutations -eq 0 -and $guestEdits -eq 0) 'Decrypt or disk write ran despite auto-backup space failure'
+    # 3. Backup verification (Test-VHD) fails -> Decrypt=0, Resize-VHD=0, Resize-Partition=0.
+    Fixture; $d.backupPath=''; $d.autoBackup=$true; $d.backupDirectory=''; $script:free=150GB; $script:defaultEncrypted=$true; $script:badBackup=$true
+    Reject 'EXPAND_BACKUP' { Apply }
+    Assert ($decryptCalls -eq 0 -and $mutations -eq 0 -and $guestEdits -eq 0) 'Decrypt or disk write ran despite backup verification failure'
+}
+Check 'expand-auto-backup-and-decrypt-strict-ordering-and-backup-retention' {
+    # Positive: strict call order must be backup-verified -> decrypt -> resize-vhd -> resize-partition.
+    $d.backupPath=''; $d.autoBackup=$true; $d.backupDirectory=''; $script:free=150GB; $script:defaultEncrypted=$true
+    $result=Apply
+    Assert ($mutations -eq 1 -and $decryptCalls -eq 1 -and $guestEdits -eq 1 -and $result.vhdBytes -eq 120GB) 'backup-then-decrypt flow did not succeed'
+    $orderStr=$orderLog -join '>'
+    Assert ($orderStr -eq 'backup-verified>decrypt>resize-vhd>resize-partition') ('wrong execution order: '+$orderStr)
+    Assert ([IO.File]::Exists($result.backupPath)) 'verified backup missing after completion'
+    # Failure during decrypt AFTER backup is verified must preserve the verified backup and perform zero VHD/partition writes.
+    Fixture; $d.backupPath=''; $d.autoBackup=$true; $d.backupDirectory=''; $script:free=150GB; $script:defaultEncrypted=$true; $script:failure='decrypt'
+    Reject 'EXPAND_ENCRYPTED' { Apply }
+    Assert ($mutations -eq 0 -and $guestEdits -eq 0 -and $decryptCalls -eq 0) 'VHD or partition mutated when decrypt failed'
+    $bakDir=Join-Path $o.Root ('disk-backups\'+$vm.Name)
+    $preserved=@(Get-ChildItem -LiteralPath $bakDir -Filter 'Windows11-pre-expand-*.vhdx' -File)
+    Assert ($preserved.Count -eq 1) 'verified backup was deleted when later decrypt step failed'
 }
 Check 'expand-after-vhd-crash-reopens-and-never-adds-again' {
     $script:failure='after-vhd';Reject 'EXPAND_VHD' {Apply}

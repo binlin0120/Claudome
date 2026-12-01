@@ -383,7 +383,7 @@ public sealed partial class SetupWindow
         if (DiskExpansionLimits.DescribeGuestBlocker(data.GuestBlocker) is { } blockerText)
             panel.Children.Add(Text(blockerText, 12, false));
         else if (data.GuestDefaultEncryption)
-            panel.Children.Add(Text("检测到 Windows 11 默认未启用保护的设备加密（保护关闭且无密钥保护器）；确认扩容后程序将先自动完成无损解密，再自动执行离线备份与扩容（耗时约增加 1–3 分钟）。", 12, false));
+            panel.Children.Add(Text("检测到 Windows 11 默认未启用保护的设备加密（保护关闭且无密钥保护器）；确认扩容后程序将先完成离线备份并核验，再自动无损解密并扩容（耗时约增加 1–3 分钟）。", 12, false));
 
         if (data.Pending)
         {
