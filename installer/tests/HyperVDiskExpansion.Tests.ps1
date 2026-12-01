@@ -6,7 +6,7 @@ $workerPath=Join-Path $PSScriptRoot '..\ClaudeSetup\Guest\HyperVWorker.ps1'
 $ast=[Management.Automation.Language.Parser]::ParseFile($workerPath,[ref]$tokens,[ref]$errors)
 if($errors.Count){throw 'WORKER_PARSE_FAILED'}
 foreach($name in @('Assert-LocalPath','Assert-InstallDiskPath','Assert-InstallDrives','Test-OwnedVmMarker','Test-WindowsDiskCapacity','Confirm-WindowsDisk',
-    'Get-DiskExpansionTarget','Test-DiskExpansionGuestReached','Get-DiskExpansionReport','Assert-DiskExpansionBackup','Assert-ExpansionDiskNotShared','Save-DiskExpansionCheckpoint','Invoke-TaskDiskExpansion','Get-WindowsInstallDiagnostics','Get-WindowsInstallProbe')) {
+    'Get-DiskExpansionTarget','Test-DiskExpansionGuestReached','Get-DiskExpansionReport','Resolve-DiskExpansionAutoBackupDir','Assert-DiskExpansionAutoBackupSpace','New-DiskExpansionAutoBackup','Assert-DiskExpansionBackup','Assert-ExpansionDiskNotShared','Save-DiskExpansionCheckpoint','Invoke-TaskDiskExpansion','Get-WindowsInstallDiagnostics','Get-WindowsInstallProbe')) {
     $definition=$ast.Find({param($a)$a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name},$true)
     if(-not $definition){throw ('MISSING_PRODUCTION_FUNCTION '+$name)}
     . ([scriptblock]::Create($definition.Extent.Text))
@@ -28,7 +28,7 @@ function Fixture {
     $script:o=[pscustomobject]@{VmName=$vm.Name;Root=$root;WorkspaceId=[guid]::NewGuid().ToString('N');IsoSha256=('a'*64);WindowsImageIndex=6;UserName='FixtureUser';DiskGb=80}
     @{schema=1;vmId=[string]$vm.Id;workspaceId=$o.WorkspaceId;vmName=$vm.Name} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path (Split-Path $path) '.claude-hyperv-owner.json')
     $disk=Join-Path $path 'Windows11.vhdx'; $backup=Join-Path $root 'backup.vhdx'; [IO.File]::WriteAllText($disk,'preserve this fixture');[IO.File]::WriteAllText($backup,'offline backup')
-    $script:vhd=[pscustomobject]@{Path=$disk;DiskIdentifier=[guid]::NewGuid();Size=80GB;VhdType='Dynamic';VhdFormat='VHDX';ParentPath='';Attached=$false}
+    $script:vhd=[pscustomobject]@{Path=$disk;DiskIdentifier=[guid]::NewGuid();Size=80GB;FileSize=48GB;VhdType='Dynamic';VhdFormat='VHDX';ParentPath='';Attached=$false}
     $script:backupVhd=$vhd.PSObject.Copy(); $backupVhd.Path=$backup
     $script:journal=Join-Path $path '.windows-install.json'
     @{schema=1;vmId=[string]$vm.Id;workspaceId=$o.WorkspaceId;isoSha256=$o.IsoSha256;imageIndex=6;userName=$o.UserName;diskGb=80;diskPath=$disk;diskId=[string]$vhd.DiskIdentifier;phase='ready';preservedDisks=@()} | ConvertTo-Json | Set-Content -LiteralPath $journal
@@ -44,8 +44,15 @@ function Get-VMSnapshot($VM) {if($snap){[pscustomobject]@{Name='Snapshot'}}}
 function Get-VMSecurity($VM) {[pscustomobject]@{Shielded=$encrypted;EncryptStateAndVmMigrationTraffic=$false}}
 function Get-VMNetworkAdapter($VM) {if($nic){'Ordinary NIC'}}
 function Get-VMHardDiskDrive($VM,$VMSnapshot) {[pscustomobject]@{Path=$vhd.Path}}
-function Get-VHD([string]$Path) {if($Path -eq $vhd.Path){$vhd}elseif($Path -eq $backupVhd.Path){$backupVhd}else{throw 'MISSING_VHD'}}
-function Test-VHD([string]$Path,$ErrorAction) { -not $badBackup -and $Path -eq $backupVhd.Path }
+function Get-VHD([string]$Path) {
+    if($Path -eq $vhd.Path){return $vhd}
+    if($Path -eq $backupVhd.Path){return $backupVhd}
+    if([IO.File]::Exists($Path) -and $Path -like '*Windows11-pre-expand-*.vhdx'){
+        $copy=$vhd.PSObject.Copy(); $copy.Path=$Path; $copy.Size=80GB; $copy.Attached=$false; return $copy
+    }
+    throw 'MISSING_VHD'
+}
+function Test-VHD([string]$Path,$ErrorAction) { -not $badBackup -and ($Path -eq $backupVhd.Path -or ([IO.File]::Exists($Path) -and $Path -like '*Windows11-pre-expand-*.vhdx')) }
 function Get-ExpansionVolume([string]$Path) { @{free=$free;id=if($Path -eq $vhd.Path -or $sameVolumeBackup){'disk-volume'}else{'backup-volume'}} }
 function Start-VM($VM){$script:starts++;$vm.State='Running'}
 function Stop-DiskExpansionVm($VM){$script:stops++;if($failure -eq 'shutdown'){throw 'EXPAND_POWER'};$vm.State='Off'}
@@ -134,6 +141,21 @@ Check 'expand-accepts-same-volume-backup-outside-vm-dir-and-blocks-inside-vm-dir
     $backupVhd.Path=$taskBackup; $d.backupPath=$taskBackup
     $result=Apply
     Assert ($mutations -eq 1 -and $result.vhdBytes -eq 120GB -and $result.volumeBytes -gt 119GB)
+}
+Check 'expand-auto-backup-creates-verifies-and-records-path' {
+    # Same-volume auto backup must fail fast before stopping VM when free space < FileSize + delta + 1GB.
+    $d.backupPath=''; $d.autoBackup=$true; $d.backupDirectory=''; $script:sameVolumeBackup=$true
+    $script:free=70GB
+    Reject 'EXPAND_HOST_SPACE' { Apply }; No-Vhd-Edit; Assert ($stops -eq 0) 'VM stopped despite insufficient auto-backup space'
+    # Auto backup directory inside VM folder must be rejected before stopping VM.
+    $script:free=150GB; $d.backupDirectory=(Split-Path -Parent $vm.Path)
+    Reject 'EXPAND_BACKUP' { Apply }; No-Vhd-Edit; Assert ($stops -eq 0) 'VM stopped despite invalid auto-backup directory'
+    # With default task-root disk-backups\<VmName> and sufficient space, auto backup creates, verifies, and records backup path.
+    $d.backupDirectory=''
+    $result=Apply; $c=Read-C
+    Assert ($mutations -eq 1 -and $result.vhdBytes -eq 120GB -and $result.volumeBytes -gt 119GB) 'auto-backup expansion failed'
+    Assert (-not [string]::IsNullOrWhiteSpace($result.backupPath) -and [IO.File]::Exists($result.backupPath) -and $result.backupPath -like '*\disk-backups\FixtureVM\Windows11-pre-expand-*.vhdx') 'auto-backup file missing or wrong path'
+    Assert ($c.lastDiskExpansion.backupPath -eq $result.backupPath) 'auto-backup path not recorded in lastDiskExpansion'
 }
 Check 'expand-after-vhd-crash-reopens-and-never-adds-again' {
     $script:failure='after-vhd';Reject 'EXPAND_VHD' {Apply}

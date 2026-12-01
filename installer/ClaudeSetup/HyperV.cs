@@ -165,7 +165,7 @@ public sealed class HyperV : IVmBackend
         "set-display-limit" => TimeSpan.FromSeconds(20),
         "launch-verifier" => LaunchVerifierTimeout,
         "disk-expansion-inspect" => TimeSpan.FromSeconds(45),
-        "disk-expansion-apply" => TimeSpan.FromMinutes(9),
+        "disk-expansion-apply" => TimeSpan.FromMinutes(20),
         "gpu-enable" => TimeSpan.FromMinutes(15),
         "gpu-disable" or "gpu-repair" => TimeSpan.FromMinutes(3),
         "gpu-login-display" => TimeSpan.FromSeconds(80),
@@ -1014,11 +1014,11 @@ public sealed class HyperV : IVmBackend
             new { vmId = target.VmId, password = string.IsNullOrEmpty(guestPassword) ? null : guestPassword }, token);
 
     internal Task<DiskExpansionResult> ExpandDisk(SessionState target, string password, DiskExpansionPreview preview,
-        long targetBytes, string backupPath, CancellationToken token) =>
+        long targetBytes, string backupPath, CancellationToken token, bool autoBackup = false, string backupDirectory = "") =>
         DiskExpansionCall<DiskExpansionResult>(target, "disk-expansion-apply", new
         {
             vmId = target.VmId, password, preview.FromBytes, targetBytes, preview.DiskId, preview.DiskPath,
-            preview.LeaveOff, initialState = preview.State, backupPath
+            preview.LeaveOff, initialState = preview.State, backupPath, autoBackup, backupDirectory
         }, token);
 
     private async Task<T> DiskExpansionCall<T>(SessionState target, string operation, object data, CancellationToken token)

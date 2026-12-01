@@ -35,9 +35,10 @@ internal record DiskExpansionPreview(
     long PendingPartitionBytes = 0,
     bool GuestVolumeReached = false,
     long ConfirmedDiskBytes = 0,
-    DiskExpansionCompletedRecord? LastExpansion = null);
+    DiskExpansionCompletedRecord? LastExpansion = null,
+    long VhdFileBytes = 0);
 
-internal record DiskExpansionResult(long VhdBytes, long VolumeBytes, string DiskPath, string State);
+internal record DiskExpansionResult(long VhdBytes, long VolumeBytes, string DiskPath, string State, string BackupPath = "");
 
 internal record DiskExpansionFailureOutcome(bool Completed, string StatusLine, string DetailMessage);
 
@@ -290,8 +291,9 @@ public sealed partial class SetupWindow
             SizeToContent = SizeToContent.Height,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             ResizeMode = ResizeMode.NoResize,
-            Background = Surface,
+            Background = ModalSurface,
             Foreground = Ink,
+            FontFamily = FontFamily,
             Content = panel
         };
         panel.Children.Add(Text("原地扩大当前 Claudome Hyper-V 虚拟机内的 C 盘，继续使用原宿主目录下的原 VHDX，不搬盘、不重装、不改网络与软件。", 13));
@@ -306,7 +308,8 @@ public sealed partial class SetupWindow
         out Func<long> getSelectedTarget,
         out Func<string> getBackupPath,
         out Func<string> getEnteredPassword,
-        string? taskRoot = null)
+        string? taskRoot = null,
+        Action<bool, string>? onBackupModeSelected = null)
     {
         var needBackup = !data.VolumePending;
         var hardGuestBlocker = data.GuestBlocker is "EXPAND_LAYOUT" or "EXPAND_ENCRYPTED";
@@ -321,8 +324,9 @@ public sealed partial class SetupWindow
             MaxHeight = Math.Max(380, SystemParameters.WorkArea.Height - 44),
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             ResizeMode = ResizeMode.NoResize,
-            Background = Surface,
+            Background = ModalSurface,
             Foreground = Ink,
+            FontFamily = FontFamily,
             Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }
         };
 
@@ -425,6 +429,20 @@ public sealed partial class SetupWindow
             UpdateTarget();
         }
 
+        var suggestedBackupDir = !string.IsNullOrWhiteSpace(taskRoot)
+            ? Path.Combine(taskRoot, "disk-backups", vmName)
+            : (!string.IsNullOrWhiteSpace(data.DiskPath) && Path.GetPathRoot(data.DiskPath) is { Length: > 0 } rootDrive
+                ? Path.Combine(rootDrive, "Claudome-DiskBackups", vmName)
+                : "");
+        var autoBackupCheck = new CheckBox
+        {
+            Content = "扩容前由程序自动创建并校验离线备份（推荐，无需手工复制）",
+            IsChecked = true,
+            Foreground = Ink,
+            Margin = new Thickness(0, 4, 0, 8)
+        };
+        var autoBackupDirInput = Input(suggestedBackupDir);
+        autoBackupDirInput.IsReadOnly = true;
         var backup = Input("");
         backup.IsReadOnly = true;
         var backupConfirmed = new CheckBox
@@ -435,15 +453,32 @@ public sealed partial class SetupWindow
         };
         if (needBackup)
         {
-            var suggestedBackupDir = !string.IsNullOrWhiteSpace(taskRoot)
-                ? Path.Combine(taskRoot, "disk-backups", vmName)
-                : "";
-            var backupHint = string.IsNullOrWhiteSpace(suggestedBackupDir)
-                ? "写盘前需核对位于虚拟机目录之外的未挂载 VHDX 离线备份（支持放在任务根目录的独立备份目录或另一宿主卷；程序会核对同盘标识、扩容前容量与 VHDX 完整性，不代替人工恢复演练）。"
-                : $"写盘前需核对位于虚拟机目录之外的未挂载 VHDX 离线备份（建议存放位置：{suggestedBackupDir}，也支持放到另一宿主卷；程序会核对同盘标识、扩容前容量与 VHDX 完整性，不代替人工恢复演练）。";
-            panel.Children.Add(Text(backupHint, 12));
-            panel.Children.Add(Field("系统盘离线备份", backup));
-            panel.Children.Add(Action("选择备份文件…", (_, _) =>
+            var fileSizeNote = data.VhdFileBytes > 0 ? $"（当前原盘实占约 {DiskExpansionLimits.Capacity(data.VhdFileBytes)}）" : "";
+            var autoPanel = new StackPanel();
+            autoPanel.Children.Add(Text(
+                $"程序将在正常关机后自动只读复制原盘到下方目录{fileSizeNote}并执行 Test-VHD 完整核验，核验通过后才开始扩容；扩容完成并确认系统正常后，可自行删除备份释放空间。",
+                12));
+            autoPanel.Children.Add(Field("自动离线备份目录", autoBackupDirInput));
+            autoPanel.Children.Add(Action("更改备份目录…", (_, _) =>
+            {
+                var folderPicker = new OpenFolderDialog
+                {
+                    Title = "选择离线备份存放目录（需位于虚拟机目录之外）"
+                };
+                if (!string.IsNullOrWhiteSpace(autoBackupDirInput.Text) && Directory.Exists(autoBackupDirInput.Text))
+                    folderPicker.InitialDirectory = autoBackupDirInput.Text;
+                else if (!string.IsNullOrWhiteSpace(taskRoot) && Directory.Exists(taskRoot))
+                    folderPicker.InitialDirectory = taskRoot;
+                if (folderPicker.ShowDialog(dialog) == true)
+                    autoBackupDirInput.Text = folderPicker.FolderName;
+            }));
+
+            var manualPanel = new StackPanel { Visibility = Visibility.Collapsed };
+            manualPanel.Children.Add(Text(
+                "若你已提前手动复制了离线备份，可在此选择位于虚拟机目录之外的未挂载 VHDX 文件（程序将核对同盘标识、扩容前容量与 VHDX 完整性）。",
+                12));
+            manualPanel.Children.Add(Field("已有离线备份文件", backup));
+            manualPanel.Children.Add(Action("选择备份文件…", (_, _) =>
             {
                 var picker = new OpenFileDialog
                 {
@@ -461,7 +496,21 @@ public sealed partial class SetupWindow
                 }
                 if (picker.ShowDialog(dialog) == true) backup.Text = picker.FileName;
             }));
-            panel.Children.Add(backupConfirmed);
+            manualPanel.Children.Add(backupConfirmed);
+
+            void SyncBackupMode()
+            {
+                var auto = autoBackupCheck.IsChecked == true;
+                autoPanel.Visibility = auto ? Visibility.Visible : Visibility.Collapsed;
+                manualPanel.Visibility = auto ? Visibility.Collapsed : Visibility.Visible;
+            }
+            autoBackupCheck.Checked += (_, _) => SyncBackupMode();
+            autoBackupCheck.Unchecked += (_, _) => SyncBackupMode();
+            SyncBackupMode();
+
+            panel.Children.Add(autoBackupCheck);
+            panel.Children.Add(autoPanel);
+            panel.Children.Add(manualPanel);
         }
 
         panel.Children.Add(Text(
@@ -497,21 +546,39 @@ public sealed partial class SetupWindow
                 MessageBox.Show(dialog, "请填写有效的正整数 GiB 增加量。", dialog.Title);
                 return;
             }
-            if (needBackup && (backupConfirmed.IsChecked != true || !File.Exists(backup.Text)))
+            var useAutoBackup = needBackup && autoBackupCheck.IsChecked == true;
+            if (needBackup && !useAutoBackup && (backupConfirmed.IsChecked != true || !File.Exists(backup.Text)))
             {
                 MessageBox.Show(dialog, "请先选择并确认位于虚拟机目录之外的可恢复离线备份。", dialog.Title);
                 return;
             }
-            if (needBackup && data.FreeBytes < (selected - data.FromBytes) + (512L << 20))
+            if (useAutoBackup && string.IsNullOrWhiteSpace(autoBackupDirInput.Text))
             {
-                MessageBox.Show(dialog, "原盘所在宿主卷剩余空间不足（至少需要增加量再加 512 MiB 余量），未开始扩容。", dialog.Title);
+                MessageBox.Show(dialog, "请指定自动离线备份的存放目录。", dialog.Title);
                 return;
+            }
+            if (needBackup)
+            {
+                var sameDriveAuto = useAutoBackup &&
+                    string.Equals(Path.GetPathRoot(autoBackupDirInput.Text), Path.GetPathRoot(data.DiskPath), StringComparison.OrdinalIgnoreCase);
+                var requiredBytes = sameDriveAuto && data.VhdFileBytes > 0
+                    ? data.VhdFileBytes + (selected - data.FromBytes) + (1L << 30)
+                    : (selected - data.FromBytes) + (512L << 20);
+                if (data.FreeBytes < requiredBytes)
+                {
+                    var msg = sameDriveAuto
+                        ? $"原盘所在宿主卷剩余空间不足（自动备份约 {DiskExpansionLimits.Capacity(data.VhdFileBytes)} + 扩容增量 {DiskExpansionLimits.Capacity(selected - data.FromBytes)} + 1 GiB 余量）。请先清理空间，或点击「更改备份目录…」将备份放到其他盘。"
+                        : "原盘所在宿主卷剩余空间不足（至少需要增加量再加 512 MiB 余量），未开始扩容。";
+                    MessageBox.Show(dialog, msg, dialog.Title);
+                    return;
+                }
             }
             if (string.IsNullOrEmpty(savedPassword) && string.IsNullOrEmpty(credentials.Password))
             {
                 MessageBox.Show(dialog, "请输入来宾 Windows 管理员密码。", dialog.Title);
                 return;
             }
+            onBackupModeSelected?.Invoke(useAutoBackup, useAutoBackup ? autoBackupDirInput.Text.Trim() : "");
             dialog.DialogResult = true;
         }, true);
         confirmButton.IsEnabled = !hardGuestBlocker;
@@ -519,7 +586,7 @@ public sealed partial class SetupWindow
         panel.Children.Add(Row(confirmButton, Action("取消", (_, _) => dialog.DialogResult = false)));
 
         getSelectedTarget = () => selected;
-        getBackupPath = () => backup.Text;
+        getBackupPath = () => autoBackupCheck.IsChecked == true ? "" : backup.Text;
         getEnteredPassword = () =>
         {
             var value = string.IsNullOrEmpty(savedPassword) ? credentials.Password : savedPassword;
@@ -552,6 +619,8 @@ public sealed partial class SetupWindow
         }
 
         var data = preview;
+        var useAutoBackup = !data.VolumePending;
+        var backupDirectory = "";
         var dialog = BuildDiskExpansionDialog(
             original.Options.VmName,
             data,
@@ -559,7 +628,8 @@ public sealed partial class SetupWindow
             out var getSelectedTarget,
             out var getBackupPath,
             out var getEnteredPassword,
-            original.Options.Root);
+            original.Options.Root,
+            (auto, dir) => { useAutoBackup = auto; backupDirectory = dir; });
 
         if (ShowDecisionDialog(dialog) != true || state != original || closeAfterPause)
         {
@@ -574,18 +644,23 @@ public sealed partial class SetupWindow
         busy = true;
         diskExpansionActive = true;
         autoConnectDesktop = false;
-        SetDesktopConnectionStatus("正在核对并扩容系统盘，请勿同时操作这台虚拟机…");
+        SetDesktopConnectionStatus(useAutoBackup
+            ? "正在核对、自动创建离线备份并扩容系统盘（备份大盘约需数分钟，请勿同时操作这台虚拟机）…"
+            : "正在核对并扩容系统盘，请勿同时操作这台虚拟机…");
         try
         {
             using var workspaceLock = WorkspaceLock.Acquire(original);
             await using var backend = new HyperV();
-            var result = await backend.ExpandDisk(original, password, data, selected, backupPath, CancellationToken.None);
+            var result = await backend.ExpandDisk(original, password, data, selected, backupPath, CancellationToken.None, useAutoBackup, backupDirectory);
             SetDesktopConnectionStatus("已完成系统盘扩容，并回读确认原 VHDX 与来宾 C 盘容量。");
+            var backupSummary = string.IsNullOrWhiteSpace(result.BackupPath)
+                ? ""
+                : $"\n扩容前离线备份：{result.BackupPath}\n（进入桌面确认文件与软件均正常后，可直接删除该备份释放空间）";
             Notice(
                 $"系统盘扩容已完成。\n" +
                 $"原 VHDX 容量：{DiskExpansionLimits.Capacity(result.VhdBytes)}\n" +
                 $"来宾 C 盘容量：{DiskExpansionLimits.Capacity(result.VolumeBytes)}\n" +
-                $"原盘路径：{result.DiskPath}");
+                $"原盘路径：{result.DiskPath}{backupSummary}");
         }
         catch (Exception ex)
         {

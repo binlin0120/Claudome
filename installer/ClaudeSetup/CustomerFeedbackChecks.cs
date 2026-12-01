@@ -1331,10 +1331,13 @@ public sealed partial class SetupWindow
                 GuestPartitionBytes: preC,
                 GuestBlocker: "",
                 VmId: vmId,
-                ConfirmedDiskBytes: 80 * gib);
-            var normalDialog = BuildDiskExpansionDialog("Claude-VM", normalPreview, "fixture-secret", out _, out _, out _);
+                ConfirmedDiskBytes: 80 * gib,
+                VhdFileBytes: 48 * gib);
+            var normalDialog = BuildDiskExpansionDialog("Claude-VM", normalPreview, "fixture-secret", out _, out _, out _, @"D:\Claudome");
             var normalTexts = string.Join(" ", LogicalDescendants<TextBlock>((DependencyObject)normalDialog.Content).Select(t => t.Text));
             var normalConfirm = LogicalDescendants<Button>((DependencyObject)normalDialog.Content).FirstOrDefault(b => (string?)b.Content == "确认并扩容");
+            var normalAutoCheck = LogicalDescendants<CheckBox>((DependencyObject)normalDialog.Content).FirstOrDefault(c => c.Content?.ToString()?.Contains("自动创建并校验离线备份") == true);
+            var normalBackupDirBoxes = LogicalDescendants<TextBox>((DependencyObject)normalDialog.Content).Select(t => t.Text).ToList();
 
             // Resume state 1: VHDX expanded to 120 GiB, C: still ~79.71 GiB (not yet expanded).
             var resumeNotExpanded = normalPreview with
@@ -1409,6 +1412,10 @@ public sealed partial class SetupWindow
             var blockedConfirm = LogicalDescendants<Button>((DependencyObject)blockedDialog.Content).FirstOrDefault(b => (string?)b.Content == "确认并扩容");
 
             var diskExpandUiOk =
+                ReferenceEquals(normalDialog.Background, ModalSurface) &&
+                ReferenceEquals(resume1Dialog.Background, ModalSurface) &&
+                normalAutoCheck is { IsChecked: true } &&
+                normalBackupDirBoxes.Any(t => t.EndsWith(@"disk-backups\Claude-VM", StringComparison.OrdinalIgnoreCase)) &&
                 normalConfirm is { IsEnabled: true } &&
                 normalTexts.Contains("80 GiB") && normalTexts.Contains("120 GiB") &&
                 normalTexts.Contains("79.71 GiB") && normalTexts.Contains("119.71 GiB") &&

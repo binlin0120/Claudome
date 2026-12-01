@@ -1106,11 +1106,52 @@ function Get-DiskExpansionReport($Target,$Data=$null) {
     $volumePending=[bool]($r -and $size -eq [long]$r.to)
     $guestReached=[bool]($volumePending -and $guestKnown -and (Test-DiskExpansionGuestReached $r $guestPart $guestVol))
     return @{vmId=[string]$Target.vm.Id; state=[string]$Target.vm.State; diskPath=$Target.disk; diskId=[string]$Target.vhd.DiskIdentifier; vhdBytes=$size;
+        vhdFileBytes=if($Target.vhd.FileSize -gt 0){[long]$Target.vhd.FileSize}else{0L};
         freeBytes=(Get-ExpansionVolume $Target.disk).free; fromBytes=if($r){[long]$r.from}else{$size}; targetBytes=if($r){[long]$r.to}else{0L};
         pending=[bool]$r; volumePending=$volumePending; leaveOff=if($r){[bool]$r.leaveOff}else{$Target.vm.State -eq 'Off'};
         pendingPartitionBytes=if($r -and (& $isInt $r.partitionBytes)){[long]$r.partitionBytes}else{0L};
         guestVolumeKnown=$guestKnown; guestVolumeBytes=$guestVol; guestPartitionBytes=$guestPart; guestVolumeReached=$guestReached; guestBlocker=$guestBlocker;
         confirmedDiskBytes=$confirmed; lastExpansion=$last}
+}
+function Resolve-DiskExpansionAutoBackupDir($Target,$Data) {
+    $raw=if($null -ne $Data -and -not [string]::IsNullOrWhiteSpace([string]$Data.backupDirectory)){[string]$Data.backupDirectory}else{Join-Path $o.Root ('disk-backups\'+$o.VmName)}
+    try {
+        $root=[IO.Path]::GetPathRoot($raw)
+        if([string]::IsNullOrWhiteSpace($root)){throw 'EXPAND_BACKUP'}
+        $full=Assert-LocalPath $raw $root
+        $vmDir=[IO.Path]::GetFullPath((Join-Path $o.Root ('machines\'+$o.VmName))).TrimEnd('\')+'\'
+        $diskDir=[IO.Path]::GetFullPath((Split-Path -Parent $Target.disk)).TrimEnd('\')+'\'
+        $fullSlash=$full.TrimEnd('\')+'\'
+        if($fullSlash.StartsWith($vmDir,[StringComparison]::OrdinalIgnoreCase) -or
+            $fullSlash.StartsWith($diskDir,[StringComparison]::OrdinalIgnoreCase)){throw 'EXPAND_BACKUP'}
+        $probe=$full
+        while(-not (Test-Path -LiteralPath $probe) -and $probe -ne $root) { $probe=Split-Path -Parent $probe }
+        $vol=Get-ExpansionVolume $probe
+        return @{ dir=$full; volume=$vol }
+    } catch { throw 'EXPAND_BACKUP' }
+}
+function Assert-DiskExpansionAutoBackupSpace($Target,$BackupInfo,[long]$From,[long]$To) {
+    $diskVol=Get-ExpansionVolume $Target.disk
+    $fileBytes=if($Target.vhd.FileSize -gt 0){[long]$Target.vhd.FileSize}else{[long]([IO.FileInfo]::new($Target.disk)).Length}
+    if($BackupInfo.volume.id -eq $diskVol.id) {
+        if($diskVol.free -lt ($fileBytes+($To-$From)+1GB)){throw 'EXPAND_HOST_SPACE'}
+    } else {
+        if($diskVol.free -lt (($To-$From)+512MB) -or $BackupInfo.volume.free -lt ($fileBytes+512MB)){throw 'EXPAND_HOST_SPACE'}
+    }
+}
+function New-DiskExpansionAutoBackup($Target,$BackupInfo,[long]$From,[long]$To) {
+    Assert-DiskExpansionAutoBackupSpace $Target $BackupInfo $From $To
+    $null=[IO.Directory]::CreateDirectory($BackupInfo.dir)
+    $dest=Join-Path $BackupInfo.dir ('Windows11-pre-expand-'+[datetime]::Now.ToString('yyyyMMdd-HHmmss')+'.vhdx')
+    try {
+        Copy-Item -LiteralPath $Target.disk -Destination $dest -ErrorAction Stop
+        Assert-DiskExpansionBackup $Target $dest $From $To
+        return $dest
+    } catch {
+        if([IO.File]::Exists($dest)){try{[IO.File]::Delete($dest)}catch{}}
+        if($_.Exception.Message -eq 'EXPAND_HOST_SPACE'){throw 'EXPAND_HOST_SPACE'}
+        throw 'EXPAND_BACKUP'
+    }
 }
 function Assert-DiskExpansionBackup($Target,[string]$Path,[long]$From,[long]$To) {
     $volume=Get-ExpansionVolume $Target.disk
@@ -1255,10 +1296,18 @@ function Invoke-TaskDiskExpansion($Data) {
             (!$r -and $initial.vm.State -ne $Data.initialState) -or $initial.vm.State -notin @('Off','Running')){throw 'EXPAND_CHANGED'}
         if(-not $Data.password){throw 'EXPAND_GUEST_CHANNEL'}
         $leaveOff=[bool]$Data.leaveOff
+        $autoBackup=[bool]$Data.autoBackup -and [string]::IsNullOrWhiteSpace([string]$Data.backupPath)
+        $effectiveBackupPath=if($r -and $r.Contains('backupPath')){[string]$r.backupPath}else{[string]$Data.backupPath}
         $startedDuringOperation=$false
         try {
             if($initial.vhd.Size -eq $from){
-                Assert-DiskExpansionBackup $initial ([string]$Data.backupPath) $from $to
+                $backupInfo=$null
+                if($autoBackup){
+                    $backupInfo=Resolve-DiskExpansionAutoBackupDir $initial $Data
+                    Assert-DiskExpansionAutoBackupSpace $initial $backupInfo $from $to
+                } else {
+                    Assert-DiskExpansionBackup $initial ([string]$Data.backupPath) $from $to
+                }
                 Assert-ExpansionDiskNotShared $initial
                 if($initial.vm.State -eq 'Off'){
                     Start-VM -VM $initial.vm | Out-Null
@@ -1269,11 +1318,16 @@ function Invoke-TaskDiskExpansion($Data) {
                 $target=Get-DiskExpansionTarget $Data
                 if($target.vm.State -ne 'Off' -or $target.disk -ne $initial.disk -or [string]$target.vhd.DiskIdentifier -ne $Data.diskId -or $target.vhd.Size -ne $from -or
                     $target.vhd.Attached -or [bool]$target.pending -ne [bool]$r){throw 'EXPAND_CHANGED'}
-                Assert-DiskExpansionBackup $target ([string]$Data.backupPath) $from $to
+                if($autoBackup){
+                    $effectiveBackupPath=New-DiskExpansionAutoBackup $target $backupInfo $from $to
+                } else {
+                    Assert-DiskExpansionBackup $target ([string]$Data.backupPath) $from $to
+                    $effectiveBackupPath=[string]$Data.backupPath
+                }
                 Assert-ExpansionDiskNotShared $target
                 if(-not $r){
                     $r=@{schema=1; stage='prepared'; vmId=[string]$id; diskPath=$target.disk; diskId=[string]$target.vhd.DiskIdentifier; from=$from; to=$to;
-                        leaveOff=$leaveOff; guestDiskId=[string]$guest.guestDiskId; partitionNumber=[long]$guest.partitionNumber;
+                        leaveOff=$leaveOff; backupPath=$effectiveBackupPath; guestDiskId=[string]$guest.guestDiskId; partitionNumber=[long]$guest.partitionNumber;
                         partitionBytes=[long]$guest.partitionBytes; partitionOffset=[long]$guest.partitionOffset}
                     $target.checkpoint['diskExpansion']=$r
                     Save-DiskExpansionCheckpoint $target
@@ -1293,11 +1347,12 @@ function Invoke-TaskDiskExpansion($Data) {
             $verified=Get-DiskExpansionTarget $Data
             if($verified.vhd.Size -ne $to -or $verified.disk -ne $initial.disk -or [string]$verified.vhd.DiskIdentifier -ne $Data.diskId -or
                 !$verified.pending -or [long]$verified.pending.to -ne $to -or [long]$verified.pending.from -ne $from){throw 'EXPAND_CHANGED'}
+            $finalBackupPath=if($verified.pending.Contains('backupPath')){[string]$verified.pending.backupPath}else{$effectiveBackupPath}
             $verified.checkpoint['confirmedDiskBytes']=$to
-            $verified.checkpoint['lastDiskExpansion']=@{schema=1;vmId=[string]$id;diskPath=$verified.disk;diskId=[string]$verified.vhd.DiskIdentifier;from=$from;to=$to;prePartitionBytes=[long]$verified.pending.partitionBytes;partitionBytes=[long]$guest.partitionBytes;volumeBytes=[long]$guest.volumeBytes;completedUtc=[datetime]::UtcNow.ToString('o')}
+            $verified.checkpoint['lastDiskExpansion']=@{schema=1;vmId=[string]$id;diskPath=$verified.disk;diskId=[string]$verified.vhd.DiskIdentifier;from=$from;to=$to;prePartitionBytes=[long]$verified.pending.partitionBytes;partitionBytes=[long]$guest.partitionBytes;volumeBytes=[long]$guest.volumeBytes;backupPath=$finalBackupPath;completedUtc=[datetime]::UtcNow.ToString('o')}
             $null=$verified.checkpoint.Remove('diskExpansion')
             Save-DiskExpansionCheckpoint $verified
-            return @{vhdBytes=$to;volumeBytes=[long]$guest.volumeBytes;diskPath=$verified.disk;state=[string]$verified.vm.State}
+            return @{vhdBytes=$to;volumeBytes=[long]$guest.volumeBytes;diskPath=$verified.disk;state=[string]$verified.vm.State;backupPath=$finalBackupPath}
         } catch {
             if($startedDuringOperation -and $leaveOff){try{Stop-DiskExpansionVm (Target-VM $Data)}catch{}}
             throw
