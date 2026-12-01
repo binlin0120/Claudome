@@ -1243,9 +1243,12 @@ function Invoke-DiskExpansionGuest($Data,[long]$DiskSize,$Plan,[bool]$Apply,[int
                 $disk.IsOffline -or $disk.IsReadOnly -or -not $part.IsBoot -or $part.IsReadOnly -or $vol.FileSystem -ne 'NTFS' -or $vol.HealthStatus -ne 'Healthy' -or
                 [string]$disk.Guid -notmatch '^\{?[a-fA-F0-9-]{36}\}?$'){throw 'EXPAND_LAYOUT'}
             $parts=@(Get-Partition -DiskNumber $disk.Number | Sort-Object Offset)
-            if($parts.Count -ne 3 -or $parts[-1].PartitionNumber -ne $part.PartitionNumber -or
-                $parts[0].GptType -ne '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' -or $parts[1].GptType -ne '{e3c9e316-0b5c-4db8-817d-f92df00215ae}' -or
+            if($parts.Count -lt 3 -or $parts.Count -gt 4 -or $parts[-1].PartitionNumber -ne $part.PartitionNumber -or
                 $part.GptType -ne '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'){throw 'EXPAND_LAYOUT'}
+            $beforeC=@($parts[0..($parts.Count-2)])
+            $efiCount=@($beforeC | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' }).Count
+            $msrCount=@($beforeC | Where-Object { $_.GptType -eq '{e3c9e316-0b5c-4db8-817d-f92df00215ae}' }).Count
+            if($efiCount -ne 1 -or ($efiCount+$msrCount) -ne $beforeC.Count){throw 'EXPAND_LAYOUT'}
             try {
                 $bit=Get-CimInstance -Namespace 'root\CIMV2\Security\MicrosoftVolumeEncryption' -ClassName Win32_EncryptableVolume -Filter "DriveLetter='C:'"
                 if(-not $bit){throw 'EXPAND_ENCRYPTED'}

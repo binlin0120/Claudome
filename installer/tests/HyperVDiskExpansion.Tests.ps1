@@ -197,6 +197,27 @@ Check 'expand-resumes-cleanly-when-guest-already-expanded-before-commit' {
     Assert ($mutations -eq 1 -and $guestEdits -eq 1 -and $result.vhdBytes -eq 120GB -and $result.volumeBytes -gt 119GB) 'resume must converge without mutating again'
     Assert ($c.confirmedDiskBytes -eq 120GB -and -not $c.diskExpansion) 'checkpoint not committed cleanly'
 }
+Check 'expand-guest-scriptblock-accepts-4-part-claudome-layout-and-blocks-recovery-after-c' {
+    # Real Claudome Win11 installs create 4 partitions: [MSR (Initialize-Disk), EFI, MSR, C:] with C: last.
+    $guestDiskGuid='153c85a9-31c6-4d24-94ac-d2eb23a4eef8'
+    $msr1=[pscustomobject]@{DiskNumber=0;PartitionNumber=1;Offset=17408;Size=16759808;IsBoot=$false;IsReadOnly=$false;GptType='{e3c9e316-0b5c-4db8-817d-f92df00215ae}'}
+    $efi =[pscustomobject]@{DiskNumber=0;PartitionNumber=2;Offset=16777216;Size=272629760;IsBoot=$false;IsReadOnly=$false;GptType='{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'}
+    $msr2=[pscustomobject]@{DiskNumber=0;PartitionNumber=3;Offset=289406976;Size=16777216;IsBoot=$false;IsReadOnly=$false;GptType='{e3c9e316-0b5c-4db8-817d-f92df00215ae}'}
+    $cPart=[pscustomobject]@{DiskNumber=0;PartitionNumber=4;Offset=306184192;Size=85592113152;IsBoot=$true;IsReadOnly=$false;GptType='{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}'}
+    $rec=[pscustomobject]@{DiskNumber=0;PartitionNumber=5;Offset=85898297344;Size=524288000;IsBoot=$false;IsReadOnly=$false;GptType='{de94bba4-06d1-4d40-a16a-bfd50179d6ac}'}
+    $script:mockParts=@($msr1,$efi,$msr2,$cPart)
+    function Get-Partition($DriveLetter,$DiskNumber){ if($DriveLetter -eq 'C'){return $cPart}; return $script:mockParts }
+    function Get-Disk($Number){ [pscustomobject]@{Number=0;Size=85899345920;PartitionStyle='GPT';IsBoot=$true;IsSystem=$true;IsOffline=$false;IsReadOnly=$false;Guid="{$guestDiskGuid}"} }
+    function Get-Volume($DriveLetter){ [pscustomobject]@{FileSystem='NTFS';HealthStatus='Healthy';Size=85592109056} }
+    function Get-CimInstance($Namespace,$ClassName,$Filter){ [pscustomobject]@{DriveLetter='C:'} }
+    function Invoke-CimMethod($InputObject,$MethodName,$Arguments){ [pscustomobject]@{ReturnValue=0;ConversionStatus=0} }
+    function Get-PartitionSupportedSize($DiskNumber,$PartitionNumber){ [pscustomobject]@{SizeMin=40GB;SizeMax=85592113152} }
+    $probe=& $guestScriptBlock 85899345920 $null $false
+    Assert ($probe.partitionNumber -eq 4 -and $probe.partitionBytes -eq 85592113152) '4-partition Claudome Win11 layout was falsely rejected'
+    # Recovery partition after C: must still be rejected with EXPAND_LAYOUT.
+    $script:mockParts=@($msr1,$efi,$msr2,$cPart,$rec)
+    Reject 'EXPAND_LAYOUT' { & $guestScriptBlock 85899345920 $null $false }
+}
 Check 'expand-guest-scriptblock-skips-resize-partition-when-already-reached' {
     # Run the real production guest scriptblock with mocked storage cmdlets to prove Resize-Partition is not invoked when C: already reached target.
     $script:realResizeCalls=0
