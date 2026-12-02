@@ -400,35 +400,109 @@ Check 'expand-guest-scriptblock-rejects-identity-mismatch-before-decrypt' {
     Assert ($script:decryptCalls -eq 1 -and -not $ok.unprotectedDefaultEncryption -and $script:convStatus -eq 0) 'matching guest identity did not decrypt'
 }
 Check 'expand-backup-cleanup-deletes-verified-registered-auto-and-manual-backups' {
-    # 1. Auto-backup flow registers identity -> eligible -> mutex + handle-bound delete removes file and clears backupIdentity.
+    # 1. Auto-backup flow registers 128-bit FileIdInfo + recordId -> eligible -> mutex + handle-bound delete removes file and clears backupIdentity.
     $d.backupPath=''; $d.autoBackup=$true; $d.backupDirectory=''; $script:free=150GB
     $res=Apply
     $rep=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
-    Assert ($rep.lastExpansion.backupCleanupEligible -and $rep.lastExpansion.backupPath -eq $res.backupPath -and [IO.File]::Exists($res.backupPath)) 'registered auto backup not marked eligible'
-    $del=Invoke-TaskDiskExpansionDeleteBackup @{vmId=$d.vmId;backupPath=$res.backupPath}
+    $le=$rep.lastExpansion
+    Assert ($le.backupCleanupEligible -and $le.backupPath -eq $res.backupPath -and [IO.File]::Exists($res.backupPath) -and
+        -not [string]::IsNullOrWhiteSpace($le.recordId) -and $le.backupFsVolumeSerial -match '^[a-f0-9]{16}$' -and $le.backupFsFileId -match '^[a-f0-9]{32}$') 'registered auto backup missing FileIdInfo or recordId'
+    # Missing expected record/file identity fields must be rejected even if path matches.
+    Reject 'EXPAND_BACKUP_CLEANUP_BLOCKED' { Invoke-TaskDiskExpansionDeleteBackup @{vmId=$d.vmId;backupPath=$res.backupPath} }
+    Assert ([IO.File]::Exists($res.backupPath)) 'backup deleted despite missing expected identity fields'
+    $del=Invoke-TaskDiskExpansionDeleteBackup @{
+        vmId=$d.vmId; backupPath=$res.backupPath; expectedRecordId=$le.recordId; expectedDiskId=$le.diskId;
+        expectedFrom=$le.from; expectedTo=$le.to; expectedCompletedUtc=$le.completedUtc;
+        expectedFsVolumeSerial=$le.backupFsVolumeSerial; expectedFsFileId=$le.backupFsFileId; expectedHeaderSha256=$le.backupHeaderSha256
+    }
     Assert ($del.deletedPath -eq $res.backupPath -and -not [IO.File]::Exists($res.backupPath)) 'verified auto backup was not deleted'
     $cAfter=Read-C
     Assert (-not $cAfter.lastDiskExpansion.Contains('backupIdentity') -and -not [string]::IsNullOrWhiteSpace([string]$cAfter.lastDiskExpansion.backupCleanedUtc)) 'backupIdentity not cleared after cleanup'
-    # 2. Manual backup flow ALSO registers sufficient identity and supports verified one-click cleanup.
+    # 2. Manual backup flow ALSO registers 128-bit FileIdInfo + recordId and supports verified one-click cleanup.
     Fixture; $script:free=150GB
     $manualPath=$d.backupPath
     $null=Apply
     $repM=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
-    Assert ($repM.lastExpansion.backupCleanupEligible -and $repM.lastExpansion.backupPath -eq $manualPath) 'registered manual backup not marked eligible'
-    $delM=Invoke-TaskDiskExpansionDeleteBackup @{vmId=$d.vmId;backupPath=$manualPath}
+    $leM=$repM.lastExpansion
+    Assert ($leM.backupCleanupEligible -and $leM.backupPath -eq $manualPath -and $leM.backupFsFileId -match '^[a-f0-9]{32}$') 'registered manual backup missing FileIdInfo'
+    $delM=Invoke-TaskDiskExpansionDeleteBackup @{
+        vmId=$d.vmId; backupPath=$manualPath; expectedRecordId=$leM.recordId; expectedDiskId=$leM.diskId;
+        expectedFrom=$leM.from; expectedTo=$leM.to; expectedCompletedUtc=$leM.completedUtc;
+        expectedFsVolumeSerial=$leM.backupFsVolumeSerial; expectedFsFileId=$leM.backupFsFileId; expectedHeaderSha256=$leM.backupHeaderSha256
+    }
     Assert ($delM.deletedPath -eq $manualPath -and -not [IO.File]::Exists($manualPath)) 'verified manual backup was not deleted'
+}
+Check 'expand-backup-cleanup-rejects-same-metadata-same-sha256-different-fileid' {
+    $d.backupPath=''; $d.autoBackup=$true; $d.backupDirectory=''; $script:free=150GB
+    $res=Apply
+    $bakPath=$res.backupPath
+    $repBefore=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    $le=$repBefore.lastExpansion
+    Assert ($le.backupCleanupEligible) 'initial backup must be eligible'
+    # Replace at the exact same path with IDENTICAL bytes (same length & header SHA-256) and IDENTICAL timestamps, differing ONLY in NTFS FileId!
+    $fi=[IO.FileInfo]::new($bakPath)
+    $origCreate=$fi.CreationTimeUtc
+    $origWrite=$fi.LastWriteTimeUtc
+    $bytes=[IO.File]::ReadAllBytes($bakPath)
+    $clonePath=$bakPath+'.clone'
+    [IO.File]::WriteAllBytes($clonePath,$bytes)
+    [IO.File]::Delete($bakPath)
+    [IO.File]::Move($clonePath,$bakPath)
+    [IO.File]::SetCreationTimeUtc($bakPath,$origCreate)
+    [IO.File]::SetLastWriteTimeUtc($bakPath,$origWrite)
+    $cloneInfo=[ClaudomeDiskExpandNativeV2]::InspectHandle($bakPath)
+    Assert ($cloneInfo.FileLength -eq $bytes.Length -and $cloneInfo.HeaderSha256 -eq $le.backupHeaderSha256 -and $cloneInfo.FsFileId -ne $le.backupFsFileId) 'fixture failed to produce distinct FileId with identical metadata/hash'
+    $repAfter=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert (-not $repAfter.lastExpansion.backupCleanupEligible) 'different-FileId replacement falsely marked eligible'
+    Reject 'EXPAND_BACKUP_CLEANUP_MISMATCH' {
+        Invoke-TaskDiskExpansionDeleteBackup @{
+            vmId=$d.vmId; backupPath=$bakPath; expectedRecordId=$le.recordId; expectedDiskId=$le.diskId;
+            expectedFrom=$le.from; expectedTo=$le.to; expectedCompletedUtc=$le.completedUtc;
+            expectedFsVolumeSerial=$le.backupFsVolumeSerial; expectedFsFileId=$le.backupFsFileId; expectedHeaderSha256=$le.backupHeaderSha256
+        }
+    }
+    Assert ([IO.File]::Exists($bakPath)) 'replacement file with different FileId was deleted'
+}
+Check 'expand-backup-cleanup-rejects-stale-record-reusing-same-path' {
+    $d.backupPath=''; $d.autoBackup=$true; $d.backupDirectory=''; $script:free=150GB
+    $res=Apply
+    $bakPath=$res.backupPath
+    $rep1=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    $le1=$rep1.lastExpansion
+    Assert ($le1.backupCleanupEligible) 'first record must be eligible'
+    # Simulate another expansion record overwriting lastDiskExpansion while reusing the same backup path during confirmation window.
+    $c=Read-C
+    $c.lastDiskExpansion.recordId=[guid]::NewGuid().ToString('N')
+    $c.lastDiskExpansion.completedUtc=[datetime]::UtcNow.AddSeconds(5).ToString('o')
+    $c | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $journal
+    # Old confirmation request (bound to le1.recordId) must be rejected even though the path and file are still there!
+    Reject 'EXPAND_BACKUP_CLEANUP_MISMATCH' {
+        Invoke-TaskDiskExpansionDeleteBackup @{
+            vmId=$d.vmId; backupPath=$bakPath; expectedRecordId=$le1.recordId; expectedDiskId=$le1.diskId;
+            expectedFrom=$le1.from; expectedTo=$le1.to; expectedCompletedUtc=$le1.completedUtc;
+            expectedFsVolumeSerial=$le1.backupFsVolumeSerial; expectedFsFileId=$le1.backupFsFileId; expectedHeaderSha256=$le1.backupHeaderSha256
+        }
+    }
+    Assert ([IO.File]::Exists($bakPath)) 'file deleted by stale record confirmation request'
 }
 Check 'expand-backup-cleanup-rejects-replaced-or-modified-file-at-same-path' {
     $d.backupPath=''; $d.autoBackup=$true; $d.backupDirectory=''; $script:free=150GB
     $res=Apply
     $bakPath=$res.backupPath
+    $le=(Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d).lastExpansion
     # Replace the file at the exact same path with a different VHDX (simulating swap during confirmation window).
     [IO.File]::Delete($bakPath)
     [IO.File]::WriteAllText($bakPath,'DIFFERENT_REPLACEMENT_VHDX_CONTENT_MUST_NOT_BE_DELETED')
     $replacementHash=(Get-FileHash -LiteralPath $bakPath -Algorithm SHA256).Hash
     $rep=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
     Assert (-not $rep.lastExpansion.backupCleanupEligible) 'replaced file falsely marked eligible'
-    Reject 'EXPAND_BACKUP_CLEANUP_MISMATCH' { Invoke-TaskDiskExpansionDeleteBackup @{vmId=$d.vmId;backupPath=$bakPath} }
+    Reject 'EXPAND_BACKUP_CLEANUP_MISMATCH' {
+        Invoke-TaskDiskExpansionDeleteBackup @{
+            vmId=$d.vmId; backupPath=$bakPath; expectedRecordId=$le.recordId; expectedDiskId=$le.diskId;
+            expectedFrom=$le.from; expectedTo=$le.to; expectedCompletedUtc=$le.completedUtc;
+            expectedFsVolumeSerial=$le.backupFsVolumeSerial; expectedFsFileId=$le.backupFsFileId; expectedHeaderSha256=$le.backupHeaderSha256
+        }
+    }
     Assert ([IO.File]::Exists($bakPath) -and (Get-FileHash -LiteralPath $bakPath -Algorithm SHA256).Hash -eq $replacementHash) 'replacement file was deleted or altered'
 }
 Check 'expand-backup-cleanup-blocks-legacy-missing-identity-and-referenced-or-attached-backup' {
@@ -436,25 +510,37 @@ Check 'expand-backup-cleanup-blocks-legacy-missing-identity-and-referenced-or-at
     $res=Apply
     $bakPath=$res.backupPath
     $bakHash=(Get-FileHash -LiteralPath $bakPath -Algorithm SHA256).Hash
+    $le=(Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d).lastExpansion
+    $req=@{
+        vmId=$d.vmId; backupPath=$bakPath; expectedRecordId=$le.recordId; expectedDiskId=$le.diskId;
+        expectedFrom=$le.from; expectedTo=$le.to; expectedCompletedUtc=$le.completedUtc;
+        expectedFsVolumeSerial=$le.backupFsVolumeSerial; expectedFsFileId=$le.backupFsFileId; expectedHeaderSha256=$le.backupHeaderSha256
+    }
     # 1. Referenced by a VM or snapshot -> blocked & preserved.
     $script:backupRefPath=$bakPath
     $repRef=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
     Assert (-not $repRef.lastExpansion.backupCleanupEligible) 'referenced backup falsely marked eligible'
-    Reject 'EXPAND_BACKUP_CLEANUP_REFERENCED' { Invoke-TaskDiskExpansionDeleteBackup @{vmId=$d.vmId;backupPath=$bakPath} }
+    Reject 'EXPAND_BACKUP_CLEANUP_REFERENCED' { Invoke-TaskDiskExpansionDeleteBackup $req }
     Assert ([IO.File]::Exists($bakPath) -and (Get-FileHash -LiteralPath $bakPath -Algorithm SHA256).Hash -eq $bakHash) 'referenced backup was deleted'
     $script:backupRefPath=''
     # 2. Attached VHDX -> blocked & preserved.
     $script:backupAttached=$true
     $repAtt=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
     Assert (-not $repAtt.lastExpansion.backupCleanupEligible) 'attached backup falsely marked eligible'
-    Reject 'EXPAND_BACKUP_CLEANUP_REFERENCED' { Invoke-TaskDiskExpansionDeleteBackup @{vmId=$d.vmId;backupPath=$bakPath} }
+    Reject 'EXPAND_BACKUP_CLEANUP_REFERENCED' { Invoke-TaskDiskExpansionDeleteBackup $req }
     Assert ([IO.File]::Exists($bakPath) -and (Get-FileHash -LiteralPath $bakPath -Algorithm SHA256).Hash -eq $bakHash) 'attached backup was deleted'
     $script:backupAttached=$false
-    # 3. Legacy record without backupIdentity (path-only) -> not eligible, blocked & preserved.
+    # 3. Legacy record missing fsVolumeSerial / fsFileId -> keep path display, disable cleanup & reject.
+    $c=Read-C; $null=$c.lastDiskExpansion.backupIdentity.Remove('fsFileId'); $c | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $journal
+    $repLegFs=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
+    Assert (-not $repLegFs.lastExpansion.backupCleanupEligible -and $repLegFs.lastExpansion.backupPath -eq $bakPath) 'legacy record missing fsFileId must disable cleanup'
+    Reject 'EXPAND_BACKUP_CLEANUP_BLOCKED' { Invoke-TaskDiskExpansionDeleteBackup $req }
+    Assert ([IO.File]::Exists($bakPath) -and (Get-FileHash -LiteralPath $bakPath -Algorithm SHA256).Hash -eq $bakHash) 'legacy missing-fsFileId backup was deleted'
+    # 4. Legacy record without backupIdentity (path-only) -> not eligible, blocked & preserved.
     $c=Read-C; $null=$c.lastDiskExpansion.Remove('backupIdentity'); $c | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $journal
     $repLeg=Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d
     Assert (-not $repLeg.lastExpansion.backupCleanupEligible -and $repLeg.lastExpansion.backupPath -eq $bakPath) 'legacy path-only record must keep path display but disable cleanup'
-    Reject 'EXPAND_BACKUP_CLEANUP_BLOCKED' { Invoke-TaskDiskExpansionDeleteBackup @{vmId=$d.vmId;backupPath=$bakPath} }
+    Reject 'EXPAND_BACKUP_CLEANUP_BLOCKED' { Invoke-TaskDiskExpansionDeleteBackup $req }
     Assert ([IO.File]::Exists($bakPath) -and (Get-FileHash -LiteralPath $bakPath -Algorithm SHA256).Hash -eq $bakHash) 'legacy path-only backup was deleted'
 }
 Check 'expand-guest-scriptblock-skips-resize-partition-when-already-reached' {

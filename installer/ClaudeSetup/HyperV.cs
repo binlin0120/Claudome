@@ -855,7 +855,8 @@ public sealed class HyperV : IVmBackend
                     "GPU_CHANGE_IN_PROGRESS" => "已有共享 GPU 操作正在处理。请等待完成后刷新状态。",
                     "GPU_VM_SCOPE" => "共享 GPU 仅支持没有虚拟网卡的第二代 Hyper-V 虚拟机。",
                     "GPU_VM_STATE" => "当前虚拟机状态不允许修改共享 GPU。请刷新状态后重试。",
-                    "GPU_UNSUPPORTED" => "没有找到一张可用于此功能的 NVIDIA 显卡。",
+                    "GPU_UNSUPPORTED" => "没有找到一张可用于此功能的 NVIDIA 显卡。请点击“刷新状态”查看具体的显卡筛选原因。",
+                    "GPU_MULTIPLE_CANDIDATES" => "检测到多张满足条件的 NVIDIA 可分区显卡，当前版本仅支持单张目标 NVIDIA 显卡。",
                     "GPU_MARKER_MISMATCH" or "GPU_NOT_MANAGED" => "无法确认此前的 GPU 配置由 Claudome 创建，已停止操作。",
                     "GPU_VM_SHUTDOWN" => "虚拟机未能正常关机。请在来宾内保存工作，关闭拦截关机的应用后重试。",
                     "GPU_REPAIR_NOT_REQUIRED" => "当前显卡状态已变化，请刷新状态。",
@@ -886,6 +887,13 @@ public sealed class HyperV : IVmBackend
                     "EXPAND_BACKUP_CLEANUP_BLOCKED" => "当前历史记录缺少可核验的备份身份或任务状态不支持一键清理，已保留原文件。",
                     "EXPAND_BACKUP_CLEANUP_REFERENCED" => "该备份文件当前已挂载或正被虚拟机/检查点引用，已停止清理并保留文件。",
                     "EXPAND_BACKUP_CLEANUP_MISMATCH" => "目标路径上的文件已被替换、移动或与登记的备份身份不符，已停止清理并保留现有文件。",
+                    "RESOURCES_BUSY" => "同一虚拟机的资源或磁盘维护操作正在进行，请稍后重试。",
+                    "RESOURCES_VM_NOT_OFF" => "虚拟机尚未关机。请先在来宾 Windows 内正常关机后再修改 CPU 和内存；本入口不会强制断电。",
+                    "RESOURCES_INVALID_RANGE" => "请填写有效的 CPU 核数（2 核至宿主机逻辑处理器上限）和内存（4096–32768 MB）。",
+                    "RESOURCES_DYNAMIC_RANGE" => "当前虚拟机启用了动态内存，启动内存必须落在现有动态内存最小/最大范围内（不会私自更改内存模式）。",
+                    "RESOURCES_WRITE_FAILED" => "未能写入新的 Hyper-V CPU/内存设置，已尝试回滚至原值，请重新核对。",
+                    "RESOURCES_READBACK_MISMATCH" => "Hyper-V 资源修改回读未通过，已尝试回滚至原值，请重新核对。",
+                    "RESOURCES_ROLLBACK_FAILED" => "Hyper-V 资源修改及自动回滚均未完全确认，请重新载入任务并核对当前实际 CPU/内存值。",
                     "DISK_SCOPE" => "虚拟磁盘身份校验失败，未执行分区或格式化。",
                     "HYPERV_NOT_READY" => "Hyper-V 尚未就绪。请在宿主机排查：1) 进入主板 BIOS 确认开启 VT-x / AMD-V 与 SLAT 虚拟化；2) 在「启用或关闭 Windows 功能」勾选全部 Hyper-V 项并重启电脑；3) 以管理员身份重新运行 Claudome。",
                     "HYPERV_MODULE_UNAVAILABLE" => "已启用 Hyper-V，但未能加载 PowerShell Hyper-V 模块。请在宿主机打开「控制面板 → 程序 → 启用或关闭 Windows 功能」，勾选「Hyper-V 管理工具（Hyper-V Module for Windows PowerShell）」并重启后继续。",
@@ -1044,9 +1052,29 @@ public sealed class HyperV : IVmBackend
         finally { diskExpansionProgress = null; }
     }
 
-    internal Task<DiskExpansionDeleteBackupResult> DeleteDiskExpansionBackup(SessionState target, string backupPath, CancellationToken token) =>
+    internal Task<DiskExpansionDeleteBackupResult> DeleteDiskExpansionBackup(SessionState target, DiskExpansionBackupCleanupRequest request, CancellationToken token) =>
         DiskExpansionCall<DiskExpansionDeleteBackupResult>(target, "disk-expansion-delete-backup",
-            new { vmId = target.VmId, backupPath }, token);
+            new
+            {
+                vmId = target.VmId,
+                backupPath = request.BackupPath,
+                expectedRecordId = request.ExpectedRecordId,
+                expectedDiskId = request.ExpectedDiskId,
+                expectedFrom = request.ExpectedFrom,
+                expectedTo = request.ExpectedTo,
+                expectedCompletedUtc = request.ExpectedCompletedUtc,
+                expectedFsVolumeSerial = request.ExpectedFsVolumeSerial,
+                expectedFsFileId = request.ExpectedFsFileId,
+                expectedHeaderSha256 = request.ExpectedHeaderSha256
+            }, token);
+
+    internal Task<HyperVResourcesSnapshot> InspectHyperVResources(SessionState target, CancellationToken token) =>
+        DiskExpansionCall<HyperVResourcesSnapshot>(target, "hyperv-resources-inspect",
+            new { vmId = target.VmId }, token);
+
+    internal Task<HyperVResourcesApplyResult> ApplyHyperVResources(SessionState target, int cpuCount, int memoryMb, CancellationToken token) =>
+        DiskExpansionCall<HyperVResourcesApplyResult>(target, "hyperv-resources-apply",
+            new { vmId = target.VmId, cpuCount, memoryMb }, token);
 
     private async Task<T> DiskExpansionCall<T>(SessionState target, string operation, object data, CancellationToken token)
     {
@@ -1290,7 +1318,17 @@ public sealed class HyperV : IVmBackend
         var value = await Call(s.Options, "file-exists", new { vmId = s.VmId, password = secrets.VmPassword, file }, token);
         return bool.TryParse(value, out var exists) ? exists : throw new SetupException("未取得来宾文件核对结果。");
     }
-    internal sealed record GpuSharingStatus(bool Supported, string Model, string Mode, bool Running, int? ProblemCode);
+    internal sealed record GpuSharingStatus(
+        bool Supported,
+        string Model,
+        string Mode,
+        bool Running,
+        int? ProblemCode,
+        string ReasonCode = "",
+        string ReasonDetail = "",
+        bool CommandAvailable = true,
+        int EnumeratedCount = 0,
+        int EligibleCount = 0);
 
     internal Task<GpuSharingStatus> ReadGpuSharingStatus(SessionState target, Secrets? credentials, CancellationToken token) =>
         RequestGpuSharing(target, "gpu-status", credentials, token);

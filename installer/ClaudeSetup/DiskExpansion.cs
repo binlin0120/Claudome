@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using Microsoft.Win32;
 
 namespace ClaudeSetup;
@@ -17,7 +18,22 @@ internal record DiskExpansionCompletedRecord(
     long PartitionBytes = 0,
     string BackupPath = "",
     bool BackupCleanupEligible = false,
-    long BackupSizeBytes = 0);
+    long BackupSizeBytes = 0,
+    string RecordId = "",
+    string BackupFsVolumeSerial = "",
+    string BackupFsFileId = "",
+    string BackupHeaderSha256 = "");
+
+internal record DiskExpansionBackupCleanupRequest(
+    string BackupPath,
+    string ExpectedRecordId,
+    string ExpectedDiskId,
+    long ExpectedFrom,
+    long ExpectedTo,
+    string ExpectedCompletedUtc,
+    string ExpectedFsVolumeSerial,
+    string ExpectedFsFileId,
+    string ExpectedHeaderSha256);
 
 internal record DiskExpansionPreview(
     string State,
@@ -47,6 +63,146 @@ internal record DiskExpansionResult(long VhdBytes, long VolumeBytes, string Disk
 internal record DiskExpansionDeleteBackupResult(string DeletedPath, long FreedBytes);
 
 internal record DiskExpansionFailureOutcome(bool Completed, string StatusLine, string DetailMessage);
+
+internal record HyperVResourcesSnapshot(
+    string VmId,
+    string State,
+    int CpuCount,
+    int MemoryMb,
+    bool DynamicMemoryEnabled,
+    int MinimumMemoryMb,
+    int MaximumMemoryMb,
+    int MinCpu = 2,
+    int MaxCpu = 2,
+    int MinMemoryMb = 4096,
+    int MaxMemoryMb = 32768);
+
+internal record HyperVResourcesApplyResult(
+    bool Applied,
+    bool RolledBack,
+    string ErrorCode,
+    string VmId,
+    string State,
+    int PreviousCpuCount,
+    int PreviousMemoryMb,
+    int CpuCount,
+    int MemoryMb,
+    bool DynamicMemoryEnabled,
+    int MinimumMemoryMb,
+    int MaximumMemoryMb);
+
+internal record HyperVResourcesCommitOutcome(
+    bool Succeeded,
+    bool RolledBack,
+    int ActualCpuCount,
+    int ActualMemoryMb,
+    string Message);
+
+internal static class HyperVResourcesLimits
+{
+    internal const int MinCpu = 2;
+    internal const int MinMemoryMb = 4096;
+    internal const int MaxMemoryMb = 32768;
+
+    internal static string? ValidateTarget(HyperVResourcesSnapshot snapshot, int targetCpu, int targetMemoryMb)
+    {
+        var maxCpu = Math.Max(MinCpu, snapshot.MaxCpu > 0 ? snapshot.MaxCpu : Environment.ProcessorCount);
+        if (targetCpu < MinCpu || targetCpu > maxCpu)
+            return $"虚拟 CPU 核数必须在 {MinCpu}–{maxCpu} 之间（受当前宿主机逻辑处理器数量限制）。";
+        if (targetMemoryMb < MinMemoryMb || targetMemoryMb > MaxMemoryMb)
+            return $"内存必须在 {MinMemoryMb}–{MaxMemoryMb} MB 之间。";
+        if (snapshot.DynamicMemoryEnabled &&
+            (targetMemoryMb < snapshot.MinimumMemoryMb || targetMemoryMb > snapshot.MaximumMemoryMb))
+            return $"当前虚拟机已启用动态内存，启动内存必须落在现有动态范围 {snapshot.MinimumMemoryMb}–{snapshot.MaximumMemoryMb} MB 内（不会私自更改内存模式）。";
+        return null;
+    }
+
+    internal static async Task<HyperVResourcesCommitOutcome> ApplyAndCommitAsync(
+        SessionState boundTask,
+        string boundVmId,
+        string boundWorkspaceId,
+        Func<SessionState> getCurrentTask,
+        int targetCpu,
+        int targetMemoryMb,
+        Func<int, int, Task<HyperVResourcesApplyResult>> applyHyperV,
+        Action<SessionState> saveTask)
+    {
+        bool IsBoundActive()
+        {
+            var current = getCurrentTask();
+            return ReferenceEquals(current, boundTask) &&
+                string.Equals(current.VmId, boundVmId, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(current.Options.WorkspaceId, boundWorkspaceId, StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (!IsBoundActive())
+            return new(false, false, boundTask.Options.CpuCount, boundTask.Options.MemoryMb, "当前窗口绑定的任务已切换，已取消应用。请重新打开「资源调整」。");
+
+        var result = await applyHyperV(targetCpu, targetMemoryMb);
+        if (!result.Applied)
+        {
+            if (result.RolledBack)
+                return new(false, true, result.CpuCount, result.MemoryMb,
+                    $"Hyper-V 资源修改或回读未通过（{result.ErrorCode}），已自动回滚并回读确认原值：{result.CpuCount} 核 / {result.MemoryMb} MB。");
+            return new(false, false, result.CpuCount, result.MemoryMb,
+                $"Hyper-V 资源修改失败且未能确认完全回滚（{result.ErrorCode}）。当前实际回读值：{result.CpuCount} 核 / {result.MemoryMb} MB。请重新载入任务并核对配置。");
+        }
+
+        if (!IsBoundActive())
+        {
+            try
+            {
+                var rb = await applyHyperV(result.PreviousCpuCount, result.PreviousMemoryMb);
+                if (rb.Applied && rb.CpuCount == result.PreviousCpuCount && rb.MemoryMb == result.PreviousMemoryMb)
+                    return new(false, true, rb.CpuCount, rb.MemoryMb,
+                        $"写入期间活动任务已切换，已取消提交并将原虚拟机回滚回 {rb.CpuCount} 核 / {rb.MemoryMb} MB。");
+                return new(false, false, rb.CpuCount, rb.MemoryMb,
+                    $"写入期间活动任务已切换且未能确认完全回滚。原虚拟机当前实际回读值：{rb.CpuCount} 核 / {rb.MemoryMb} MB，请重新载入核对。");
+            }
+            catch
+            {
+                return new(false, false, result.CpuCount, result.MemoryMb,
+                    $"写入期间活动任务已切换且自动回滚失败。原虚拟机当前实际回读值：{result.CpuCount} 核 / {result.MemoryMb} MB，请重新载入核对。");
+            }
+        }
+
+        var oldOptCpu = boundTask.Options.CpuCount;
+        var oldOptMem = boundTask.Options.MemoryMb;
+        var oldOptCustom = boundTask.Options.ManualCpuConfirmed;
+        var oldUpdated = boundTask.UpdatedUtc;
+        try
+        {
+            boundTask.Options.CpuCount = result.CpuCount;
+            boundTask.Options.MemoryMb = result.MemoryMb;
+            boundTask.Options.ManualCpuConfirmed = true;
+            boundTask.UpdatedUtc = DateTime.UtcNow;
+            saveTask(boundTask);
+            return new(true, false, result.CpuCount, result.MemoryMb,
+                $"已回读确认新的 Hyper-V CPU 和内存：{result.CpuCount} 核 / {result.MemoryMb} MB，原磁盘与网络边界未改动。");
+        }
+        catch (Exception saveEx)
+        {
+            boundTask.Options.CpuCount = oldOptCpu;
+            boundTask.Options.MemoryMb = oldOptMem;
+            boundTask.Options.ManualCpuConfirmed = oldOptCustom;
+            boundTask.UpdatedUtc = oldUpdated;
+            try
+            {
+                var rb = await applyHyperV(result.PreviousCpuCount, result.PreviousMemoryMb);
+                if (rb.Applied && rb.CpuCount == result.PreviousCpuCount && rb.MemoryMb == result.PreviousMemoryMb)
+                    return new(false, true, rb.CpuCount, rb.MemoryMb,
+                        $"保存任务记录失败（{Redaction.SafeError(saveEx)}），已将 Hyper-V 资源回滚并回读确认回原值：{rb.CpuCount} 核 / {rb.MemoryMb} MB。");
+                return new(false, false, rb.CpuCount, rb.MemoryMb,
+                    $"保存任务记录失败且自动回滚未完全确认。当前 Hyper-V 实际回读值：{rb.CpuCount} 核 / {rb.MemoryMb} MB，请重新载入任务并核对。");
+            }
+            catch
+            {
+                return new(false, false, result.CpuCount, result.MemoryMb,
+                    $"保存任务记录失败且自动回滚异常。当前 Hyper-V 实际回读值：{result.CpuCount} 核 / {result.MemoryMb} MB，请重新载入任务并核对。");
+            }
+        }
+    }
+}
 
 internal static class DiskExpansionLimits
 {
@@ -258,12 +414,27 @@ internal static class DiskExpansionLimits
 
     internal static string Capacity(long size) => $"{(double)size / GiB:0.##} GiB";
 
-    internal static bool CanDeleteCompletedBackup(DiskExpansionPreview data, string? taskRoot, string vmName, out string fullBackupPath)
+    internal static bool CanDeleteCompletedBackup(DiskExpansionPreview data, string? taskRoot, string vmName, out string fullBackupPath) =>
+        TryBuildBackupCleanupRequest(data, taskRoot, vmName, out fullBackupPath, out _);
+
+    internal static bool TryBuildBackupCleanupRequest(
+        DiskExpansionPreview data,
+        string? taskRoot,
+        string vmName,
+        out string fullBackupPath,
+        out DiskExpansionBackupCleanupRequest? request)
     {
         fullBackupPath = "";
+        request = null;
         if (data.Pending || data.VolumePending || data.LastExpansion is not { } last)
             return false;
         if (!last.BackupCleanupEligible)
+            return false;
+        if (string.IsNullOrWhiteSpace(last.RecordId) ||
+            string.IsNullOrWhiteSpace(last.CompletedUtc) ||
+            string.IsNullOrWhiteSpace(last.BackupFsVolumeSerial) ||
+            string.IsNullOrWhiteSpace(last.BackupFsFileId) ||
+            string.IsNullOrWhiteSpace(last.BackupHeaderSha256))
             return false;
         if (last.From <= 0 || last.To <= last.From || last.VolumeBytes <= 0 ||
             !string.Equals(last.DiskId, data.DiskId, StringComparison.OrdinalIgnoreCase) ||
@@ -298,6 +469,16 @@ internal static class DiskExpansionLimits
                     return false;
             }
             fullBackupPath = full;
+            request = new DiskExpansionBackupCleanupRequest(
+                full,
+                last.RecordId,
+                last.DiskId,
+                last.From,
+                last.To,
+                last.CompletedUtc,
+                last.BackupFsVolumeSerial,
+                last.BackupFsFileId,
+                last.BackupHeaderSha256);
             return true;
         }
         catch { return false; }
@@ -327,30 +508,251 @@ public sealed partial class SetupWindow
         return null;
     }
 
-    private void ShowHyperVResources()
+    private async Task ShowHyperVResourcesAsync()
     {
-        if (busy || connectingConsole || SharingOperationActive || !state.SetupFinished || state.Options.PlatformId != "hyperv")
+        if (busy || connectingConsole || SharingOperationActive)
         {
-            Notice("请先结束当前操作，并载入已完成的 Claudome Hyper-V 专线任务。");
+            Notice("请先结束当前操作后再调整虚拟机资源。");
             return;
         }
-        var panel = new StackPanel { Margin = new Thickness(24) };
-        var menu = new Window
+        if (string.IsNullOrEmpty(state.VmId) || !Guid.TryParse(state.VmId, out var parsedVmId) || parsedVmId == Guid.Empty)
         {
-            Title = "资源调整",
+            Notice("请先载入已创建的 Hyper-V 任务。");
+            return;
+        }
+        if (!state.SetupFinished || state.Options.PlatformId != "hyperv")
+        {
+            Notice("请先载入已完成的 Claudome Hyper-V 专线任务。");
+            return;
+        }
+        var original = state;
+        var originalVmId = original.VmId;
+        var originalWorkspaceId = original.Options.WorkspaceId;
+        HyperVResourcesSnapshot? snapshot = null;
+        busy = true;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            await using var backend = new HyperV();
+            snapshot = await backend.InspectHyperVResources(original, timeout.Token);
+        }
+        catch (Exception ex) { Notice(Redaction.SafeError(ex)); }
+        finally { busy = false; CompleteCloseAfterPause(); }
+        if (snapshot is null || !ReferenceEquals(state, original) || state.VmId != originalVmId || closeAfterPause)
+            return;
+
+        var openDiskExpansion = false;
+        var dialog = BuildHyperVResourcesDialog(
+            original,
+            snapshot,
+            out _,
+            out _,
+            out _,
+            out _,
+            applyHyperV: async (targetCpu, targetMemoryMb) =>
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                using var workspaceLock = WorkspaceLock.Acquire(original);
+                await using var backend = new HyperV();
+                return await backend.ApplyHyperVResources(original, targetCpu, targetMemoryMb, timeout.Token);
+            },
+            saveTask: t => t.Save(),
+            onOpenDiskExpansion: () => { openDiskExpansion = true; });
+        ShowDecisionDialog(dialog);
+        if (openDiskExpansion && ReferenceEquals(state, original) && !closeAfterPause)
+            await ShowDiskExpansion();
+    }
+
+    internal Window BuildHyperVResourcesDialog(
+        SessionState boundTask,
+        HyperVResourcesSnapshot snapshot,
+        out TextBox cpuInput,
+        out TextBox memoryInput,
+        out Button applyButton,
+        out TextBlock statusText,
+        Func<int, int, Task<HyperVResourcesApplyResult>>? applyHyperV = null,
+        Action<SessionState>? saveTask = null,
+        Action? onOpenDiskExpansion = null,
+        Func<SessionState>? getCurrentTask = null,
+        long? hostFreeMemoryBytesOverride = null)
+    {
+        var boundVmId = boundTask.VmId;
+        var boundWorkspaceId = boundTask.Options.WorkspaceId;
+        var currentTaskGetter = getCurrentTask ?? (() => state);
+        var isOff = string.Equals(snapshot.State, "Off", StringComparison.OrdinalIgnoreCase);
+
+        var cpuField = Input(snapshot.CpuCount.ToString());
+        var memField = Input(snapshot.MemoryMb.ToString());
+        cpuField.Name = "HyperVResourceCpuInput";
+        memField.Name = "HyperVResourceMemoryInput";
+        cpuInput = cpuField;
+        memoryInput = memField;
+
+        var modeSummary = snapshot.DynamicMemoryEnabled
+            ? $"动态内存（保留原模式，允许启动内存范围：{snapshot.MinimumMemoryMb}–{snapshot.MaximumMemoryMb} MB）"
+            : "静态内存（保留原模式）";
+        var maxCpu = Math.Max(HyperVResourcesLimits.MinCpu, snapshot.MaxCpu > 0 ? snapshot.MaxCpu : Environment.ProcessorCount);
+
+        var panel = new StackPanel { Margin = new Thickness(24, 18, 24, 14) };
+        panel.Children.Add(Text(
+            $"虚拟机：{boundTask.Options.VmName} · 当前电源状态：{snapshot.State}\n" +
+            $"Hyper-V 实际配置：{snapshot.CpuCount} 核 CPU · {snapshot.MemoryMb} MB 启动内存（{modeSummary}）\n" +
+            $"允许范围：CPU {HyperVResourcesLimits.MinCpu}–{maxCpu} 核，内存 {HyperVResourcesLimits.MinMemoryMb}–{HyperVResourcesLimits.MaxMemoryMb} MB。仅修改 CPU 与启动内存，不改动网卡、固件、安全启动或 vTPM。",
+            12));
+
+        var powerNotice = Text(
+            isOff
+                ? "虚拟机已关机，可直接写入新的 CPU 和内存配置并回读核验。"
+                : $"当前虚拟机处于「{snapshot.State}」状态，无法修改 CPU 和内存。请先在来宾 Windows 内正常关机后再试；本入口不会强制断电。",
+            12,
+            false);
+        powerNotice.Name = "HyperVResourceStatusText";
+        statusText = powerNotice;
+        panel.Children.Add(new Border
+        {
+            Background = Pale,
+            BorderBrush = isOff ? Line : Accent,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(10, 8, 10, 8),
+            Margin = new Thickness(0, 6, 0, 8),
+            Child = powerNotice
+        });
+
+        panel.Children.Add(Field($"虚拟 CPU 数量（{HyperVResourcesLimits.MinCpu}–{maxCpu}）", cpuField));
+        panel.Children.Add(Field($"内存（MB，{HyperVResourcesLimits.MinMemoryMb}–{HyperVResourcesLimits.MaxMemoryMb}）", memField));
+
+        var preflightNote = Text("", 12);
+        preflightNote.Name = "HyperVResourcePreflightText";
+        void RefreshMemoryPreflight()
+        {
+            if (!int.TryParse(memField.Text.Trim(), out var mb) || mb < HyperVResourcesLimits.MinMemoryMb || mb > HyperVResourcesLimits.MaxMemoryMb)
+            {
+                preflightNote.Text = $"启动内存预检：请输入 {HyperVResourcesLimits.MinMemoryMb}–{HyperVResourcesLimits.MaxMemoryMb} 之间的整数 MB。";
+                return;
+            }
+            var freeBytes = hostFreeMemoryBytesOverride ?? Machine.Read().FreeMemory;
+            var requiredBytes = (mb + 2048L) * 1024 * 1024;
+            preflightNote.Text = freeBytes < requiredBytes
+                ? $"启动前内存预检提醒：配置 {mb} MB 后，下次启动至少需空出 {(mb + 2048) / 1024d:F1} GB 宿主机空闲内存（当前约 {freeBytes / 1073741824d:F1} GB）。"
+                : $"启动前内存预检通过：当前宿主机空闲约 {freeBytes / 1073741824d:F1} GB，满足 {mb} MB（含 2 GB 余量）启动要求。";
+        }
+        memField.TextChanged += (_, _) => RefreshMemoryPreflight();
+        RefreshMemoryPreflight();
+        panel.Children.Add(preflightNote);
+
+        var layout = new DockPanel();
+        var dialog = new Window
+        {
+            Title = "调整 Hyper-V 虚拟机资源",
+            Name = "HyperVResourcesDialog",
             Owner = this,
-            Width = 450,
+            Width = 520,
             SizeToContent = SizeToContent.Height,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            MaxHeight = Math.Max(380, SystemParameters.WorkArea.Height - 44),
             ResizeMode = ResizeMode.NoResize,
+            Content = layout,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Background = ModalSurface,
             Foreground = Ink,
-            FontFamily = FontFamily,
-            Content = panel
+            FontFamily = FontFamily
         };
-        panel.Children.Add(Text("原地扩大当前 Claudome Hyper-V 虚拟机内的 C 盘，继续使用原宿主目录下的原 VHDX，不搬盘、不重装、不改网络与软件。", 13));
-        panel.Children.Add(Action("扩容系统盘…", async (_, _) => { menu.Close(); await ShowDiskExpansion(); }, true));
-        ShowDecisionDialog(menu);
+        dialog.PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape) { dialog.Close(); e.Handled = true; } };
+
+        var applyBtn = Action("关机后应用并回读", (_, _) => { }, true);
+        applyBtn.Name = "ApplyHyperVResourcesButton";
+        applyBtn.IsEnabled = isOff;
+        applyButton = applyBtn;
+
+        applyBtn.Click += async (_, _) =>
+        {
+            if (!isOff)
+            {
+                powerNotice.Text = $"当前虚拟机处于「{snapshot.State}」状态，请先正常关机后再修改 CPU 和内存。";
+                return;
+            }
+            if (!int.TryParse(cpuField.Text.Trim(), out var targetCpu) || !int.TryParse(memField.Text.Trim(), out var targetMem))
+            {
+                powerNotice.Text = "请填写整数 CPU 核数和内存（MB）。";
+                return;
+            }
+            if (HyperVResourcesLimits.ValidateTarget(snapshot, targetCpu, targetMem) is { } rangeError)
+            {
+                powerNotice.Text = rangeError;
+                return;
+            }
+            if (applyHyperV is null)
+                return;
+
+            applyBtn.IsEnabled = false;
+            powerNotice.Text = "正在写入 Hyper-V CPU/内存并回读核验…";
+            try
+            {
+                var outcome = await HyperVResourcesLimits.ApplyAndCommitAsync(
+                    boundTask,
+                    boundVmId,
+                    boundWorkspaceId,
+                    currentTaskGetter,
+                    targetCpu,
+                    targetMem,
+                    applyHyperV,
+                    saveTask ?? (t => t.Save()));
+                if (outcome.Succeeded)
+                {
+                    if (ReferenceEquals(state, boundTask))
+                    {
+                        updatingCpuRecommendation = true;
+                        try
+                        {
+                            cpu.Text = outcome.ActualCpuCount.ToString();
+                            memory.Text = outcome.ActualMemoryMb.ToString();
+                            useCustomVmConfig.IsChecked = boundTask.Options.ManualCpuConfirmed;
+                        }
+                        finally { updatingCpuRecommendation = false; }
+                        RefreshCreationFields();
+                        RefreshHost();
+                        UpdateDesktopGuide();
+                        if (section == 0) DrawOverview();
+                    }
+                    dialog.Close();
+                    Notice(outcome.Message + "\n" + preflightNote.Text);
+                }
+                else
+                {
+                    cpuField.Text = outcome.ActualCpuCount.ToString();
+                    memField.Text = outcome.ActualMemoryMb.ToString();
+                    powerNotice.Text = outcome.Message;
+                    applyBtn.IsEnabled = isOff;
+                }
+            }
+            catch (Exception ex)
+            {
+                powerNotice.Text = Redaction.SafeError(ex);
+                applyBtn.IsEnabled = isOff;
+            }
+        };
+
+        var expandBtn = Action("扩容系统盘…", (_, _) =>
+        {
+            dialog.Close();
+            onOpenDiskExpansion?.Invoke();
+        });
+        expandBtn.Name = "OpenDiskExpansionButton";
+        var closeBtn = Action("关闭", (_, _) => dialog.Close());
+
+        var footer = Row(applyBtn, expandBtn, closeBtn);
+        footer.Margin = new Thickness(24, 6, 24, 14);
+        var footerBorder = new Border
+        {
+            Background = ModalSurface,
+            BorderBrush = Line,
+            BorderThickness = new Thickness(0, 1, 0, 0),
+            Child = footer
+        };
+        DockPanel.SetDock(footerBorder, Dock.Bottom);
+        layout.Children.Add(footerBorder);
+        layout.Children.Add(new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        return dialog;
     }
 
     internal Window BuildDiskExpansionDialog(
@@ -362,7 +764,7 @@ public sealed partial class SetupWindow
         out Func<string> getEnteredPassword,
         string? taskRoot = null,
         Action<bool, string>? onBackupModeSelected = null,
-        Func<string, Task<DiskExpansionDeleteBackupResult>>? onDeleteCompletedBackup = null)
+        Func<DiskExpansionBackupCleanupRequest, Task<DiskExpansionDeleteBackupResult>>? onDeleteCompletedBackup = null)
     {
         var needBackup = !data.VolumePending;
         var hardGuestBlocker = data.GuestBlocker is "EXPAND_LAYOUT" or "EXPAND_ENCRYPTED";
@@ -406,7 +808,8 @@ public sealed partial class SetupWindow
             $"当前来宾 C 盘：{currentC}{lastSummary}",
             13, false));
 
-        if (DiskExpansionLimits.CanDeleteCompletedBackup(data, taskRoot, vmName, out var completedBackupPath))
+        if (DiskExpansionLimits.TryBuildBackupCleanupRequest(data, taskRoot, vmName, out var completedBackupPath, out var cleanupRequest) &&
+            cleanupRequest is not null)
         {
             var backupSizeBytes = data.LastExpansion!.BackupSizeBytes > 0
                 ? data.LastExpansion.BackupSizeBytes
@@ -423,7 +826,7 @@ public sealed partial class SetupWindow
                     $"请先确认扩容后的虚拟机已正常启动且文件和软件均可用。删除后无法通过该备份回退。\n\n" +
                     $"已登记备份：{completedBackupPath}\n" +
                     $"文件大小：约 {DiskExpansionLimits.Capacity(backupSizeBytes)}\n\n" +
-                    "确认后将按任务互斥流程重新核对备份身份与未引用状态，仅删除该登记文件。是否继续？",
+                    "确认后将按任务互斥流程重新核对记录标识、文件系统标识与未引用状态，仅删除该登记文件。是否继续？",
                     dialog.Title,
                     MessageBoxButton.YesNo,
                     MessageBoxImage.Warning,
@@ -433,7 +836,7 @@ public sealed partial class SetupWindow
                 cleanupStatus.Text = "正在按任务互斥流程重新核对备份身份并清理…";
                 try
                 {
-                    var deleted = await onDeleteCompletedBackup(completedBackupPath);
+                    var deleted = await onDeleteCompletedBackup(cleanupRequest);
                     cleanupStatus.Text = $"已核验身份并清理上次扩容离线备份，释放约 {DiskExpansionLimits.Capacity(deleted.FreedBytes)} 空间。";
                 }
                 catch (Exception ex)
@@ -735,12 +1138,12 @@ public sealed partial class SetupWindow
             out var getEnteredPassword,
             original.Options.Root,
             (auto, dir) => { useAutoBackup = auto; backupDirectory = dir; },
-            async pathToDelete =>
+            async cleanupRequest =>
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
                 using var workspaceLock = WorkspaceLock.Acquire(original);
                 await using var cleaner = new HyperV();
-                return await cleaner.DeleteDiskExpansionBackup(original, pathToDelete, timeout.Token);
+                return await cleaner.DeleteDiskExpansionBackup(original, cleanupRequest, timeout.Token);
             });
 
         if (ShowDecisionDialog(dialog) != true || state != original || closeAfterPause)

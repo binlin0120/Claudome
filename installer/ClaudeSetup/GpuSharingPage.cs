@@ -42,6 +42,36 @@ public sealed partial class SetupWindow
         }
     }
 
+    internal static string FormatGpuSharingStatus(HyperV.GpuSharingStatus status)
+    {
+        var device = string.IsNullOrWhiteSpace(status.Model) ? "" : status.Model + " · ";
+        return device + (status.Mode switch
+        {
+            "enabled" when status.ProblemCode == 0 => "已挂载，虚拟机内设备状态正常。",
+            "enabled" when status.ProblemCode == 43 => "已挂载，但 Windows 已停用显卡（代码 43）。可尝试修复并重启。",
+            "enabled" when status.ProblemCode is int code => $"已挂载，但虚拟机内显卡不可用（设备错误代码 {code}）。可以撤销共享 GPU。",
+            "enabled" => status.Running ? "已挂载，尚未确认虚拟机内的设备状态。登录 Windows 后可刷新。" : "已挂载，等待虚拟机启动。",
+            "restore" => "此前的 GPU 设置尚未完全恢复。可以点击撤销。",
+            "external" => "检测到由其他工具配置的 GPU。请通过原工具管理。",
+            "off" when !status.Supported => !string.IsNullOrWhiteSpace(status.ReasonDetail)
+                ? status.ReasonDetail
+                : status.ReasonCode switch
+                {
+                    "GPU_VM_NOT_GEN2" => "当前虚拟机不是第二代（Gen2）Hyper-V 虚拟机，不支持共享 GPU。",
+                    "GPU_VM_HAS_NIC" => "当前虚拟机仍存在普通虚拟网卡，共享 GPU 仅支持无普通虚拟网卡的受控 Hyper-V 虚拟机。",
+                    "GPU_COMMAND_UNAVAILABLE" => "宿主机缺少 Hyper-V GPU 分区管理命令，请检查系统版本与 Hyper-V 模块。",
+                    "GPU_NO_PARTITIONABLE" => "宿主机未枚举到可由 Hyper-V 分区的显卡。请确认宿主机显卡与驱动支持 GPU-P。",
+                    "GPU_NO_NVIDIA" => "宿主机未发现已签名的 NVIDIA 独立显卡。当前版本仅支持 NVIDIA 显卡。",
+                    "GPU_MULTIPLE_CANDIDATES" => "检测到多张可分区的 NVIDIA 显卡，当前版本仅支持单张目标 NVIDIA 显卡。",
+                    "GPU_DRIVER_PATH" => "检测到 NVIDIA 显卡，但宿主机 nvlddmkm 驱动路径未通过 DriverStore 核验，请重新安装官方 NVIDIA 驱动后重试。",
+                    _ => "未找到满足共享 GPU 启用条件的单张 NVIDIA 显卡。"
+                },
+            "off" when !status.Running => "可以启用。请先启动虚拟机并进入 Windows，再刷新状态。",
+            "off" => "可以启用，当前未挂载。",
+            _ => "无法识别当前共享 GPU 状态。"
+        });
+    }
+
     private void OpenGpuSharingDialog()
     {
         if (!ProductProfile.IsHyperVStandalone || state.Options.PlatformId != "hyperv" || !Guid.TryParse(state.VmId, out _))
@@ -103,20 +133,7 @@ public sealed partial class SetupWindow
         void ShowStatus()
         {
             if (status is null) return;
-            var device = string.IsNullOrWhiteSpace(status.Model) ? "" : status.Model + " · ";
-            statusText.Text = device + (status.Mode switch
-            {
-                "enabled" when status.ProblemCode == 0 => "已挂载，虚拟机内设备状态正常。",
-                "enabled" when status.ProblemCode == 43 => "已挂载，但 Windows 已停用显卡（代码 43）。可尝试修复并重启。",
-                "enabled" when status.ProblemCode is int code => $"已挂载，但虚拟机内显卡不可用（设备错误代码 {code}）。可以撤销共享 GPU。",
-                "enabled" => status.Running ? "已挂载，尚未确认虚拟机内的设备状态。登录 Windows 后可刷新。" : "已挂载，等待虚拟机启动。",
-                "restore" => "此前的 GPU 设置尚未完全恢复。可以点击撤销。",
-                "external" => "检测到由其他工具配置的 GPU。请通过原工具管理。",
-                "off" when !status.Supported => "当前主机或虚拟机不满足共享 GPU 的启用条件。",
-                "off" when !status.Running => "可以启用。请先启动虚拟机并进入 Windows，再刷新状态。",
-                "off" => "可以启用，当前未挂载。",
-                _ => "无法识别当前共享 GPU 状态。"
-            });
+            statusText.Text = FormatGpuSharingStatus(status);
         }
         Secrets? ReadGpuCredentials() => GpuCredentialsFor(target);
         async Task RefreshStatus()

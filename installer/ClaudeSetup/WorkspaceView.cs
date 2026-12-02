@@ -2170,12 +2170,12 @@ public sealed partial class SetupWindow
         notifiedMultiCoreBlankTimeout = false;
     }
 
-    private void ResourceDialog()
+    private async void ResourceDialog()
     {
         if (ProductProfile.IsHyperVStandalone)
         {
             if (desktopMaintenancePopup is not null) desktopMaintenancePopup.IsOpen = false;
-            ShowHyperVResources();
+            await ShowHyperVResourcesAsync();
             return;
         }
         if(busy){Notice("请先暂停并等待当前步骤结束，或使用“强制关闭无响应虚拟机并修复”。");return;}

@@ -267,18 +267,31 @@ internal static class DiskExpansionTests
                 const long expandedC = to - (300 * DiskExpansionLimits.MiB);
 
                 var rec = new DiskExpansionCompletedRecord(vmId, activeDisk, diskId, from, to, expandedC,
-                    "2026-12-02T00:00:00Z", prePart, expandedC, validBak, BackupCleanupEligible: true, BackupSizeBytes: 6);
+                    "2026-12-02T00:00:00Z", prePart, expandedC, validBak, BackupCleanupEligible: true, BackupSizeBytes: 6,
+                    RecordId: "rec0123456789abcdef0123456789abc",
+                    BackupFsVolumeSerial: "0123456789abcdef",
+                    BackupFsFileId: "0123456789abcdef0123456789abcdef",
+                    BackupHeaderSha256: new string('a', 64));
                 var committed = new DiskExpansionPreview(
                     "Running", activeDisk, diskId, to, 100 * DiskExpansionLimits.GiB, to, 0,
                     Pending: false, VolumePending: false, LeaveOff: false,
                     GuestVolumeKnown: true, GuestVolumeBytes: expandedC, GuestPartitionBytes: expandedC,
                     VmId: vmId, ConfirmedDiskBytes: to, LastExpansion: rec);
 
-                Assert(DiskExpansionLimits.CanDeleteCompletedBackup(committed, root, "VM1", out var resolved) &&
-                    string.Equals(resolved, Path.GetFullPath(validBak), StringComparison.OrdinalIgnoreCase),
-                    "valid completed backup was rejected");
+                Assert(DiskExpansionLimits.TryBuildBackupCleanupRequest(committed, root, "VM1", out var resolved, out var req) &&
+                    req is not null &&
+                    string.Equals(resolved, Path.GetFullPath(validBak), StringComparison.OrdinalIgnoreCase) &&
+                    req.ExpectedRecordId == rec.RecordId &&
+                    req.ExpectedFsVolumeSerial == rec.BackupFsVolumeSerial &&
+                    req.ExpectedFsFileId == rec.BackupFsFileId &&
+                    req.ExpectedHeaderSha256 == rec.BackupHeaderSha256,
+                    "valid completed backup was rejected or missing bound identity fields");
                 Assert(!DiskExpansionLimits.CanDeleteCompletedBackup(committed with { LastExpansion = rec with { BackupCleanupEligible = false } }, root, "VM1", out _),
                     "legacy record without verified backup identity allowed one-click deletion");
+                Assert(!DiskExpansionLimits.CanDeleteCompletedBackup(committed with { LastExpansion = rec with { BackupFsFileId = "" } }, root, "VM1", out _),
+                    "legacy record missing 128-bit FileId allowed one-click deletion");
+                Assert(!DiskExpansionLimits.CanDeleteCompletedBackup(committed with { LastExpansion = rec with { RecordId = "" } }, root, "VM1", out _),
+                    "legacy record missing RecordId allowed one-click deletion");
                 Assert(!DiskExpansionLimits.CanDeleteCompletedBackup(committed with { Pending = true }, root, "VM1", out _),
                     "pending expansion allowed backup deletion");
                 Assert(!DiskExpansionLimits.CanDeleteCompletedBackup(committed with { LastExpansion = rec with { BackupPath = activeDisk } }, root, "VM1", out _),
@@ -295,6 +308,95 @@ internal static class DiskExpansionTests
                 if (Directory.Exists(root)) try { Directory.Delete(root, true); } catch { }
             }
             return Task.CompletedTask;
+        });
+
+        await check("hyperv-gpu-status-formatting-specific-reasons-and-code43-distinction", () =>
+        {
+            var zeroHost = SetupWindow.FormatGpuSharingStatus(new HyperV.GpuSharingStatus(
+                Supported: false, Model: "", Mode: "off", Running: true, ProblemCode: null,
+                ReasonCode: "GPU_NO_PARTITIONABLE",
+                ReasonDetail: "宿主机未枚举到可由 Hyper-V 分区的显卡（显示设备 1 个，NVIDIA 0 个，可分区 0 个）。"));
+            Assert(zeroHost.Contains("可分区 0 个") && !zeroHost.Contains("不满足共享 GPU 的启用条件"),
+                "zero-candidate status fell back to generic text");
+
+            var multiHost = SetupWindow.FormatGpuSharingStatus(new HyperV.GpuSharingStatus(
+                Supported: false, Model: "", Mode: "off", Running: true, ProblemCode: null,
+                ReasonCode: "GPU_MULTIPLE_CANDIDATES",
+                ReasonDetail: "检测到 2 张满足条件的 NVIDIA 可分区显卡（RTX 4090、RTX 4070），当前版本仅支持单张目标 NVIDIA 显卡。"));
+            Assert(multiHost.Contains("2 张") && multiHost.Contains("仅支持单张"),
+                "multiple-candidate status did not distinguish from zero-candidate");
+
+            var driverPath = SetupWindow.FormatGpuSharingStatus(new HyperV.GpuSharingStatus(
+                Supported: false, Model: "", Mode: "off", Running: true, ProblemCode: null,
+                ReasonCode: "GPU_DRIVER_PATH", ReasonDetail: ""));
+            Assert(driverPath.Contains("DriverStore"), "driver path fallback text missing");
+
+            var guestCode43 = SetupWindow.FormatGpuSharingStatus(new HyperV.GpuSharingStatus(
+                Supported: false, Model: "NVIDIA GeForce RTX 4090", Mode: "enabled", Running: true, ProblemCode: 43,
+                ReasonCode: "", ReasonDetail: ""));
+            Assert(guestCode43.Contains("代码 43") && guestCode43.Contains("RTX 4090") && !guestCode43.Contains("可分区 0 个"),
+                "guest Code 43 was not kept distinct from host screening");
+            return Task.CompletedTask;
+        });
+
+        await check("hyperv-resources-validation-rollback-task-save-failure-and-stale-window", async () =>
+        {
+            var snap = new HyperVResourcesSnapshot("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "Off", 2, 4096, false, 4096, 32768, 2, 8, 4096, 32768);
+            Assert(HyperVResourcesLimits.ValidateTarget(snap, 4, 8192) is null, "valid CPU/memory rejected");
+            Assert(HyperVResourcesLimits.ValidateTarget(snap, 1, 8192) is not null, "1 CPU accepted for Hyper-V");
+            Assert(HyperVResourcesLimits.ValidateTarget(snap, 9, 8192) is not null, "CPU above host max accepted");
+            Assert(HyperVResourcesLimits.ValidateTarget(snap, 2, 2048) is not null, "memory below 4096 accepted");
+            Assert(HyperVResourcesLimits.ValidateTarget(snap, 2, 65536) is not null, "memory above 32768 accepted");
+            var dynSnap = snap with { DynamicMemoryEnabled = true, MinimumMemoryMb = 4096, MaximumMemoryMb = 12288 };
+            Assert(HyperVResourcesLimits.ValidateTarget(dynSnap, 2, 16384) is not null, "dynamic memory above max accepted");
+            Assert(HyperVResourcesLimits.ValidateTarget(dynSnap, 2, 8192) is null, "valid dynamic startup memory rejected");
+
+            var task = new SessionState { VmId = snap.VmId, SetupFinished = true };
+            task.Options.PlatformId = "hyperv";
+            task.Options.CpuCount = 2;
+            task.Options.MemoryMb = 4096;
+            var activeTask = task;
+
+            // 1. Success path updates options and saves task.
+            var saved = false;
+            var ok = await HyperVResourcesLimits.ApplyAndCommitAsync(
+                task, task.VmId, task.Options.WorkspaceId, () => activeTask, 4, 8192,
+                (c, m) => Task.FromResult(new HyperVResourcesApplyResult(true, false, "", task.VmId, "Off", 2, 4096, c, m, false, 4096, 32768)),
+                _ => { saved = true; });
+            Assert(ok.Succeeded && saved && task.Options.CpuCount == 4 && task.Options.MemoryMb == 8192 && task.Options.ManualCpuConfirmed,
+                "successful Hyper-V resource commit did not update task state");
+
+            // 2. Task save failure rolls back Hyper-V to previous values and restores in-memory options.
+            var rollbackCalled = false;
+            var saveFail = await HyperVResourcesLimits.ApplyAndCommitAsync(
+                task, task.VmId, task.Options.WorkspaceId, () => activeTask, 6, 12288,
+                (c, m) =>
+                {
+                    if (c == 4 && m == 8192) rollbackCalled = true;
+                    return Task.FromResult(new HyperVResourcesApplyResult(true, false, "", task.VmId, "Off", 4, 8192, c, m, false, 4096, 32768));
+                },
+                _ => throw new IOException("disk full"));
+            Assert(!saveFail.Succeeded && saveFail.RolledBack && rollbackCalled && task.Options.CpuCount == 4 && task.Options.MemoryMb == 8192,
+                "task save failure did not roll back Hyper-V and restore task options");
+
+            // 3. Rollback failure surfaces exact actual Hyper-V readback values.
+            var rbFail = await HyperVResourcesLimits.ApplyAndCommitAsync(
+                task, task.VmId, task.Options.WorkspaceId, () => activeTask, 6, 12288,
+                (_, _) => Task.FromResult(new HyperVResourcesApplyResult(false, false, "RESOURCES_ROLLBACK_FAILED", task.VmId, "Off", 4, 8192, 6, 8192, false, 4096, 32768)),
+                _ => { });
+            Assert(!rbFail.Succeeded && !rbFail.RolledBack && rbFail.ActualCpuCount == 6 && rbFail.ActualMemoryMb == 8192 && rbFail.Message.Contains("6 核 / 8192 MB"),
+                "rollback failure did not surface actual readback values");
+
+            // 4. Stale dialog rejected before touching Hyper-V when active task switched.
+            var otherTask = new SessionState { VmId = "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee", SetupFinished = true };
+            activeTask = otherTask;
+            var applyInvoked = false;
+            var stale = await HyperVResourcesLimits.ApplyAndCommitAsync(
+                task, task.VmId, task.Options.WorkspaceId, () => activeTask, 6, 12288,
+                (_, _) => { applyInvoked = true; return Task.FromResult(new HyperVResourcesApplyResult(true, false, "", task.VmId, "Off", 4, 8192, 6, 12288, false, 4096, 32768)); },
+                _ => { });
+            Assert(!stale.Succeeded && !applyInvoked && stale.Message.Contains("已切换"),
+                "stale task window was not rejected before calling Hyper-V");
         });
     }
 }

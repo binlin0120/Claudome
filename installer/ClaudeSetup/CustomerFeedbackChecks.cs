@@ -1393,20 +1393,33 @@ public sealed partial class SetupWindow
                 ConfirmedDiskBytes = 120 * gib,
                 GuestVolumeBytes = expandedC,
                 GuestPartitionBytes = expandedC,
-                LastExpansion = new DiskExpansionCompletedRecord(vmId, diskPath, diskId, 80 * gib, 120 * gib, expandedC, "2026-12-01T12:00:00Z", preC, expandedC, fakeBackupFile, BackupCleanupEligible: true, BackupSizeBytes: 14)
+                LastExpansion = new DiskExpansionCompletedRecord(
+                    vmId, diskPath, diskId, 80 * gib, 120 * gib, expandedC, "2026-12-01T12:00:00Z", preC, expandedC, fakeBackupFile,
+                    BackupCleanupEligible: true, BackupSizeBytes: 14,
+                    RecordId: "rec0123456789abcdef0123456789abc",
+                    BackupFsVolumeSerial: "0123456789abcdef",
+                    BackupFsFileId: "0123456789abcdef0123456789abcdef",
+                    BackupHeaderSha256: new string('a', 64))
             };
             var committedDialog = BuildDiskExpansionDialog("Claude-VM", committedPreview, "fixture-secret", out _, out _, out _, directory);
             var committedTexts = string.Join(" ", LogicalDescendants<TextBlock>((DependencyObject)committedDialog.Content).Select(t => t.Text));
             var committedCleanupBtn = LogicalDescendants<Button>((DependencyObject)committedDialog.Content).FirstOrDefault(b => (string?)b.Content == "清理上次扩容离线备份…");
 
-            // Legacy path-only record (BackupCleanupEligible=false) must show path info but NOT offer one-click deletion.
+            // Legacy path-only record (BackupCleanupEligible=false or missing FileId) must show path info but NOT offer one-click deletion.
             var legacyBackupPreview = committedPreview with
             {
-                LastExpansion = committedPreview.LastExpansion! with { BackupCleanupEligible = false }
+                LastExpansion = committedPreview.LastExpansion! with { BackupCleanupEligible = false, BackupFsFileId = "" }
             };
             var legacyBackupDialog = BuildDiskExpansionDialog("Claude-VM", legacyBackupPreview, "fixture-secret", out _, out _, out _, directory);
             var legacyBackupTexts = string.Join(" ", LogicalDescendants<TextBlock>((DependencyObject)legacyBackupDialog.Content).Select(t => t.Text));
             var legacyCleanupBtn = LogicalDescendants<Button>((DependencyObject)legacyBackupDialog.Content).FirstOrDefault(b => (string?)b.Content == "清理上次扩容离线备份…");
+
+            var legacyMissingFileIdPreview = committedPreview with
+            {
+                LastExpansion = committedPreview.LastExpansion! with { BackupCleanupEligible = true, BackupFsFileId = "" }
+            };
+            var legacyMissingFileIdDialog = BuildDiskExpansionDialog("Claude-VM", legacyMissingFileIdPreview, "fixture-secret", out _, out _, out _, directory);
+            var legacyMissingFileIdBtn = LogicalDescendants<Button>((DependencyObject)legacyMissingFileIdDialog.Content).FirstOrDefault(b => (string?)b.Content == "清理上次扩容离线备份…");
 
             // Reopen after committed expansion when current probe reports EXPAND_LAYOUT: preserves history and blocks further expansion.
             var committedLayoutBlocked = committedPreview with
@@ -1442,12 +1455,44 @@ public sealed partial class SetupWindow
                 resume3Texts.Contains("待核验") && resume3Texts.Contains("80 GiB → 120 GiB") && !resume3Texts.Contains("119.71") && !resume3Texts.Contains("159.71") &&
                 committedTexts.Contains("上次已完成扩容：80 GiB → 120 GiB") && committedTexts.Contains("119.71 GiB") &&
                 committedCleanupBtn is { IsEnabled: true } &&
-                legacyCleanupBtn is null && legacyBackupTexts.Contains("未开放一键删除") &&
+                legacyCleanupBtn is null && legacyMissingFileIdBtn is null && legacyBackupTexts.Contains("未开放一键删除") &&
                 committedBlockedConfirm is { IsEnabled: false } &&
                 committedBlockedTexts.Contains("上次已完成扩容：80 GiB → 120 GiB") && committedBlockedTexts.Contains("恢复分区") &&
                 blockedConfirm is { IsEnabled: false } && blockedTexts.Contains("恢复分区");
             if (!diskExpandUiOk) failed++;
             rows.Add(new { name = "hyperv-disk-expansion-dialog-renders-all-resume-committed-and-blocker-states", passed = diskExpandUiOk });
+
+            // Hyper-V standalone "资源调整" dialog uses Hyper-V path (never VirtualBox), shows actual values, blocks non-Off, enables Off, and shows preflight + disk expansion.
+            var hvTask = new SessionState { VmId = vmId, SetupFinished = true };
+            hvTask.Options.PlatformId = "hyperv";
+            hvTask.Options.VmName = "Claude-VM";
+            hvTask.Options.CpuCount = 2;
+            hvTask.Options.MemoryMb = 4096;
+
+            var runningSnap = new HyperVResourcesSnapshot(vmId, "Running", 4, 8192, false, 4096, 32768, 2, 16, 4096, 32768);
+            var runningResDialog = BuildHyperVResourcesDialog(hvTask, runningSnap, out var runCpu, out var runMem, out var runApply, out var runStatus, hostFreeMemoryBytesOverride: 16L * gib);
+            var runResTexts = string.Join(" ", LogicalDescendants<TextBlock>((DependencyObject)runningResDialog.Content).Select(t => t.Text));
+            var runExpandBtn = LogicalDescendants<Button>((DependencyObject)runningResDialog.Content).FirstOrDefault(b => b.Name == "OpenDiskExpansionButton");
+
+            var offSnap = runningSnap with { State = "Off" };
+            var offResDialog = BuildHyperVResourcesDialog(hvTask, offSnap, out var offCpu, out var offMem, out var offApply, out var offStatus, hostFreeMemoryBytesOverride: 8L * gib);
+            var preflightText = LogicalDescendants<TextBlock>((DependencyObject)offResDialog.Content).FirstOrDefault(t => t.Name == "HyperVResourcePreflightText");
+            offMem.Text = "12288";
+            var preflightWarnUpdated = preflightText?.Text.Contains("提醒") == true && preflightText.Text.Contains("12288 MB");
+
+            var hvResourcesUiOk =
+                ReferenceEquals(runningResDialog.Background, ModalSurface) &&
+                runCpu.Text == "4" && runMem.Text == "8192" &&
+                !runApply.IsEnabled &&
+                runStatus.Text.Contains("Running") &&
+                !runResTexts.Contains("VirtualBox") &&
+                runExpandBtn is { IsEnabled: true } &&
+                offCpu.Text == "4" && offMem.Text == "12288" &&
+                offApply.IsEnabled &&
+                offStatus.Text.Contains("已关机") &&
+                preflightWarnUpdated;
+            if (!hvResourcesUiOk) failed++;
+            rows.Add(new { name = "hyperv-standalone-resources-dialog-uses-hyperv-path-handles-off-and-running", passed = hvResourcesUiOk });
             try { Directory.Delete(Path.Combine(directory, "disk-backups"), true); } catch { }
         }
 

@@ -231,23 +231,152 @@ function Guest-Session($Data,[switch]$Default) {
     if ($Default) { return New-PSSession -VMId $vm.Id -Credential $cred -ErrorAction Stop }
     New-PSSession -VMId $vm.Id -Credential $cred -ConfigurationName 'PowerShell.7' -ErrorAction Stop
 }
-function Get-TaskGpuDevice {
-    $partitions = @(Get-VMHostPartitionableGpu -ErrorAction Stop)
-    foreach ($driver in Get-CimInstance Win32_PnPSignedDriver -Filter "DeviceClass='DISPLAY'") {
-        if (!$driver.IsSigned -or $driver.DeviceID -notlike 'PCI\VEN_10DE&*') { continue }
-        $gpu = @($partitions | Where-Object {
-            ([string]$_.Name).Replace('#','\').StartsWith(('\\?\' + $driver.DeviceID + '\'), [StringComparison]::OrdinalIgnoreCase)
-        })
-        if ($gpu.Count -ne 1) { continue }
-        $serviceName = (Get-PnpDeviceProperty -InstanceId $driver.DeviceID -KeyName DEVPKEY_Device_Service -ErrorAction Stop).Data
-        if ($serviceName -ne 'nvlddmkm') { continue }
-        $service = Get-CimInstance Win32_SystemDriver -Filter "Name='nvlddmkm'" -ErrorAction Stop
-        $driverRoot = Join-Path $env:SystemRoot 'System32\DriverStore\FileRepository'
-        $sys = Assert-LocalPath ([string]$service.PathName) $driverRoot
-        $folder = Split-Path -Parent $sys
-        if ((Split-Path -Parent $folder) -ne $driverRoot -or (Split-Path -Leaf $folder) -notmatch '^nv[a-z0-9]+\.inf_amd64_[a-f0-9]+$' -or !(Test-Path -LiteralPath $sys -PathType Leaf)) { continue }
-        [pscustomobject]@{ Name=[string]$driver.DeviceName; Path=[string]$gpu[0].Name; Folder=$folder; Sys=$sys }
+function Get-TaskGpuEvaluation($Vm = $null) {
+    $vmReasons = [Collections.Generic.List[string]]::new()
+    $vmEligible = $true
+    if ($null -ne $Vm) {
+        if ($Vm.Generation -ne 2) { $vmReasons.Add('GPU_VM_NOT_GEN2') }
+        if (@(Get-VMNetworkAdapter -VM $Vm -ErrorAction Stop).Count -ne 0) { $vmReasons.Add('GPU_VM_HAS_NIC') }
+        $vmEligible = ($vmReasons.Count -eq 0)
     }
+    $hasHostCmd = [bool](Get-Command Get-VMHostPartitionableGpu -ErrorAction SilentlyContinue)
+    $hasAdapterCmd = [bool](Get-Command Get-VMGpuPartitionAdapter -ErrorAction SilentlyContinue)
+    $commandAvailable = ($hasHostCmd -and $hasAdapterCmd)
+    $eligible = [Collections.Generic.List[object]]::new()
+    $skipped = [Collections.Generic.List[hashtable]]::new()
+    $partitionableCount = 0
+    $enumeratedCount = 0
+    $nvidiaCount = 0
+    $hostQueryFailed = $false
+
+    if ($commandAvailable) {
+        $partitions = @()
+        try {
+            $partitions = @(Get-VMHostPartitionableGpu -ErrorAction Stop)
+            $partitionableCount = $partitions.Count
+        } catch {
+            $hostQueryFailed = $true
+            $skipped.Add(@{ deviceId=''; deviceName=''; code='HOST_GPU_QUERY_FAILED'; detail='枚举宿主机可分区显卡失败' })
+        }
+        if (-not $hostQueryFailed) {
+            $drivers = @()
+            try { $drivers = @(Get-CimInstance Win32_PnPSignedDriver -Filter "DeviceClass='DISPLAY'" -ErrorAction Stop) }
+            catch {
+                $hostQueryFailed = $true
+                $skipped.Add(@{ deviceId=''; deviceName=''; code='DRIVER_ENUM_FAILED'; detail='枚举宿主机显示驱动失败' })
+            }
+            $enumeratedCount = $drivers.Count
+            $driverRoot = Join-Path $env:SystemRoot 'System32\DriverStore\FileRepository'
+            foreach ($driver in $drivers) {
+                $devId = [string]$driver.DeviceID
+                $devName = if ($driver.DeviceName) { [string]$driver.DeviceName } else { $devId }
+                if ($devId -notlike 'PCI\VEN_10DE&*') {
+                    $skipped.Add(@{ deviceId=$devId; deviceName=$devName; code='NON_NVIDIA'; detail='非 NVIDIA 显卡' })
+                    continue
+                }
+                $nvidiaCount++
+                if (!$driver.IsSigned) {
+                    $skipped.Add(@{ deviceId=$devId; deviceName=$devName; code='UNSIGNED'; detail='未签名显示驱动' })
+                    continue
+                }
+                $gpu = @($partitions | Where-Object {
+                    ([string]$_.Name).Replace('#','\').StartsWith(('\\?\' + $devId + '\'), [StringComparison]::OrdinalIgnoreCase)
+                })
+                if ($gpu.Count -ne 1) {
+                    $skipped.Add(@{ deviceId=$devId; deviceName=$devName; code='NOT_PARTITIONABLE'; detail='未在 Hyper-V 可分区 GPU 列表中唯一匹配' })
+                    continue
+                }
+                $serviceName = $null
+                try {
+                    $serviceName = (Get-PnpDeviceProperty -InstanceId $devId -KeyName DEVPKEY_Device_Service -ErrorAction Stop).Data
+                } catch {
+                    $skipped.Add(@{ deviceId=$devId; deviceName=$devName; code='PNP_QUERY_FAILED'; detail='设备 PnP 属性查询失败' })
+                    continue
+                }
+                if ($serviceName -ne 'nvlddmkm') {
+                    $skipped.Add(@{ deviceId=$devId; deviceName=$devName; code='SERVICE_NOT_NVLDDMKM'; detail=("驱动服务为 {0}，非 nvlddmkm" -f [string]$serviceName) })
+                    continue
+                }
+                try {
+                    $service = Get-CimInstance Win32_SystemDriver -Filter "Name='nvlddmkm'" -ErrorAction Stop
+                    if (-not $service -or [string]::IsNullOrWhiteSpace([string]$service.PathName)) {
+                        $skipped.Add(@{ deviceId=$devId; deviceName=$devName; code='GPU_DRIVER_PATH'; detail='未找到 nvlddmkm 驱动文件路径' })
+                        continue
+                    }
+                    $sys = Assert-LocalPath ([string]$service.PathName) $driverRoot
+                    $folder = Split-Path -Parent $sys
+                    if ((Split-Path -Parent $folder) -ne $driverRoot -or
+                        (Split-Path -Leaf $folder) -notmatch '^nv[a-z0-9_]+\.inf_amd64_[a-f0-9]+$' -or
+                        !(Test-Path -LiteralPath $sys -PathType Leaf)) {
+                        $skipped.Add(@{ deviceId=$devId; deviceName=$devName; code='GPU_DRIVER_PATH'; detail='NVIDIA 驱动目录不在标准 DriverStore\FileRepository 下或缺少 nvlddmkm.sys' })
+                        continue
+                    }
+                } catch {
+                    $skipped.Add(@{ deviceId=$devId; deviceName=$devName; code='GPU_DRIVER_PATH'; detail='NVIDIA 驱动文件路径不在标准 DriverStore\FileRepository 下或核验失败' })
+                    continue
+                }
+                $eligible.Add([pscustomobject]@{ Name=$devName; Path=[string]$gpu[0].Name; Folder=$folder; Sys=$sys })
+            }
+        }
+    }
+
+    $reasonCode = ''
+    $reasonDetail = ''
+    if (-not $vmEligible) {
+        if ($vmReasons.Contains('GPU_VM_NOT_GEN2')) {
+            $reasonCode = 'GPU_VM_NOT_GEN2'
+            $reasonDetail = '当前虚拟机不是第二代（Gen2）Hyper-V 虚拟机，不支持共享 GPU。'
+        } else {
+            $reasonCode = 'GPU_VM_HAS_NIC'
+            $reasonDetail = '当前虚拟机仍存在普通虚拟网卡，共享 GPU 仅支持无普通虚拟网卡的受控 Hyper-V 虚拟机。'
+        }
+    } elseif (-not $commandAvailable) {
+        $reasonCode = 'GPU_COMMAND_UNAVAILABLE'
+        $reasonDetail = '当前宿主机缺少 Hyper-V GPU 分区管理命令（Get-VMHostPartitionableGpu / Get-VMGpuPartitionAdapter），请检查系统版本与 Hyper-V 模块。'
+    } elseif ($hostQueryFailed) {
+        $reasonCode = 'GPU_HOST_QUERY_FAILED'
+        $reasonDetail = '读取宿主机显卡或可分区 GPU 列表失败，请确认管理员权限与 Hyper-V 服务状态后刷新重试。'
+    } elseif ($eligible.Count -gt 1) {
+        $names = ($eligible | ForEach-Object { $_.Name }) -join '、'
+        $reasonCode = 'GPU_MULTIPLE_CANDIDATES'
+        $reasonDetail = "检测到 $($eligible.Count) 张满足条件的 NVIDIA 可分区显卡（$names），当前版本仅支持单张目标 NVIDIA 显卡。"
+    } elseif ($eligible.Count -eq 0) {
+        $driverPathSkips = @($skipped | Where-Object { $_.code -eq 'GPU_DRIVER_PATH' })
+        if ($driverPathSkips.Count -gt 0) {
+            $reasonCode = 'GPU_DRIVER_PATH'
+            $reasonDetail = "检测到可分区 NVIDIA 显卡，但宿主机 nvlddmkm 驱动路径未通过 DriverStore\FileRepository 核验（共检查 $enumeratedCount 个显示设备，可用候选 0 个）。请重新安装标准版 NVIDIA 官方驱动后重试。"
+        } elseif ($partitionableCount -eq 0) {
+            $reasonCode = 'GPU_NO_PARTITIONABLE'
+            $reasonDetail = "宿主机未枚举到可由 Hyper-V 分区的显卡（显示设备 $enumeratedCount 个，NVIDIA $nvidiaCount 个，可分区 0 个）。请确认宿主机显卡与驱动支持 GPU-P。"
+        } elseif ($nvidiaCount -eq 0) {
+            $reasonCode = 'GPU_NO_NVIDIA'
+            $reasonDetail = "宿主机检测到 $partitionableCount 个可分区设备，但未发现已签名的 NVIDIA 显卡（共检查 $enumeratedCount 个显示设备）。当前版本仅支持 NVIDIA 显卡。"
+        } else {
+            $nvSkips = @($skipped | Where-Object { $_.code -ne 'NON_NVIDIA' } | ForEach-Object {
+                if ($_.deviceName) { "$($_.deviceName)：$($_.detail)" } else { $_.detail }
+            })
+            $skipText = if ($nvSkips.Count -gt 0) { $nvSkips -join '；' } else { '无可用候选' }
+            $reasonCode = 'GPU_NO_ELIGIBLE_CANDIDATE'
+            $reasonDetail = "宿主机共检查 $enumeratedCount 个显示设备（NVIDIA $nvidiaCount 个，可用候选 0 个），均未通过筛选：$skipText。"
+        }
+    }
+
+    return [ordered]@{
+        vmEligible = $vmEligible
+        vmReasons = @($vmReasons)
+        commandAvailable = $commandAvailable
+        partitionableCount = $partitionableCount
+        enumeratedCount = $enumeratedCount
+        nvidiaCount = $nvidiaCount
+        eligible = @($eligible)
+        eligibleCount = $eligible.Count
+        skipped = @($skipped)
+        reasonCode = $reasonCode
+        reasonDetail = $reasonDetail
+    }
+}
+function Get-TaskGpuDevice {
+    return @((Get-TaskGpuEvaluation $null).eligible)
 }
 function Get-TaskGpuMarkerPath($Vm) {
     Assert-LocalPath (Join-Path $Vm.Path '.claudome-gpu.json') $Vm.Path
@@ -291,21 +420,24 @@ function Get-TaskGpuStatus($Vm, $Data = $null) {
         $adapters = @(Get-VMGpuPartitionAdapter -VM $Vm -ErrorAction Stop)
     }
     $record = Read-TaskGpuMarker $Vm $adapters
-    $eligible = $Vm.Generation -eq 2 -and @(Get-VMNetworkAdapter -VM $Vm -ErrorAction Stop).Count -eq 0
-    $devices = @()
-    if ($eligible -and (Get-Command Get-VMHostPartitionableGpu -ErrorAction SilentlyContinue)) {
-        try { $devices = @(Get-TaskGpuDevice) }
-        catch { if (!$record -and !$adapters.Count) { throw } }
-    }
+    $eval = Get-TaskGpuEvaluation $Vm
+    $devices = @($eval.eligible)
+    $mode = if($record -and $adapters.Count){'enabled'}elseif($record){'restore'}elseif($adapters.Count){'external'}else{'off'}
     [ordered]@{
-        supported=($eligible -and $devices.Count -eq 1)
+        supported=($eval.vmEligible -and $devices.Count -eq 1)
         model=if($record){[string]$record.model}elseif($devices.Count -eq 1){[string]$devices[0].Name}else{''}
-        mode=if($record -and $adapters.Count){'enabled'}elseif($record){'restore'}elseif($adapters.Count){'external'}else{'off'}
+        mode=$mode
         running=($Vm.State -eq 'Running')
         problemCode=if($record -and $adapters.Count -eq 1 -and $Vm.State -eq 'Running' -and $Data) {
             Read-TaskGpuDeviceProblem $Vm $Data ([string]$record.model)
         }else{$null}
-    } | ConvertTo-Json -Compress
+        reasonCode=if($mode -eq 'off' -and -not ($eval.vmEligible -and $devices.Count -eq 1)){[string]$eval.reasonCode}else{''}
+        reasonDetail=if($mode -eq 'off' -and -not ($eval.vmEligible -and $devices.Count -eq 1)){[string]$eval.reasonDetail}else{''}
+        commandAvailable=[bool]$eval.commandAvailable
+        enumeratedCount=[int]$eval.enumeratedCount
+        eligibleCount=[int]$eval.eligibleCount
+        skippedDevices=@($eval.skipped)
+    } | ConvertTo-Json -Compress -Depth 4
 }
 function Get-TaskGpuDriverAclItems([string]$Path) {
     $pending = [Collections.Generic.Stack[string]]::new()
@@ -342,7 +474,7 @@ function Install-TaskGpuDriver($Session, $Vm, $Device, [switch]$PermissionsOnly)
         ${function:Get-TaskGpuDriverAclItems} = [scriptblock]::Create($verificationFunctions[0])
         ${function:Test-TaskGpuDriverReadAccess} = [scriptblock]::Create($verificationFunctions[1])
         $id = Get-Content -LiteralPath 'C:\ProgramData\ClaudeBootstrap\identity.json' -Raw | ConvertFrom-Json
-        if ($id.vmId -ne $vmId -or $id.workspaceId -ne $workspaceId -or $package -notmatch '^nv[a-z0-9]+\.inf_amd64_[a-f0-9]+$') { throw 'VM_SCOPE' }
+        if ($id.vmId -ne $vmId -or $id.workspaceId -ne $workspaceId -or $package -notmatch '^nv[a-z0-9_]+\.inf_amd64_[a-f0-9]+$') { throw 'VM_SCOPE' }
         $root = Join-Path $env:SystemRoot 'System32\HostDriverStore\FileRepository'
         $path = Join-Path $root $package
         for ($part = $path; $part; $part = [IO.Path]::GetDirectoryName($part)) {
@@ -521,10 +653,14 @@ function Set-TaskGpuPartition($Data, [bool]$Enable, [switch]$Repair) {
         $record = Read-TaskGpuMarker $vm $adapters
         if ($Repair) {
             if (!$record -or $adapters.Count -ne 1 -or $vm.State -ne 'Running') { throw 'GPU_VM_STATE' }
+            $eval = Get-TaskGpuEvaluation $vm
+            $devices = @($eval.eligible | Where-Object { $_.Path -eq $adapters[0].InstancePath -and $_.Name -eq $record.model })
+            if ($devices.Count -ne 1) {
+                if ($eval.reasonCode -eq 'GPU_DRIVER_PATH') { throw 'GPU_DRIVER_PATH' }
+                throw 'GPU_UNSUPPORTED'
+            }
             $session = Guest-Session $Data -Default
             try {
-                $devices = @(Get-TaskGpuDevice | Where-Object { $_.Path -eq $adapters[0].InstancePath -and $_.Name -eq $record.model })
-                if ($devices.Count -ne 1) { throw 'GPU_UNSUPPORTED' }
                 $null = Install-TaskGpuDriver $session $vm $devices[0]
                 if ((Read-TaskGpuDeviceProblem $vm $Data $record.model) -eq 43) {
                     Repair-TaskGpuDesktopPairing $session $vm $record
@@ -534,8 +670,14 @@ function Set-TaskGpuPartition($Data, [bool]$Enable, [switch]$Repair) {
             Start-VM -VM $vm -ErrorAction Stop
         } elseif ($Enable) {
             if ($record -or $adapters.Count -or $vm.State -ne 'Running') { throw 'GPU_VM_STATE' }
-            $devices = @(Get-TaskGpuDevice)
-            if ($devices.Count -ne 1) { throw 'GPU_UNSUPPORTED' }
+            $eval = Get-TaskGpuEvaluation $vm
+            if (-not $eval.vmEligible) { throw 'GPU_VM_SCOPE' }
+            $devices = @($eval.eligible)
+            if ($devices.Count -gt 1) { throw 'GPU_MULTIPLE_CANDIDATES' }
+            if ($devices.Count -ne 1) {
+                if ($eval.reasonCode -eq 'GPU_DRIVER_PATH') { throw 'GPU_DRIVER_PATH' }
+                throw 'GPU_UNSUPPORTED'
+            }
             $gpu = $devices[0]
             $session = Guest-Session $Data -Default
             try { $null = Install-TaskGpuDriver $session $vm $gpu }
@@ -1081,6 +1223,15 @@ function Get-DiskExpansionReport($Target,$Data=$null) {
         if((& $isInt $le.from) -and (& $isInt $le.to) -and (& $isInt $le.volumeBytes) -and $le.diskId) {
             $cleanupEligible=$false
             $backupSize=0L
+            $backupFsVol=''
+            $backupFsId=''
+            $backupSha=''
+            if($le.Contains('backupIdentity') -and $le.backupIdentity -is [System.Collections.IDictionary]) {
+                $biMeta=$le.backupIdentity
+                if($biMeta.Contains('fsVolumeSerial')){$backupFsVol=[string]$biMeta.fsVolumeSerial}
+                if($biMeta.Contains('fsFileId')){$backupFsId=[string]$biMeta.fsFileId}
+                if($biMeta.Contains('headerSha256')){$backupSha=[string]$biMeta.headerSha256}
+            }
             if(-not $r -and [long]$le.to -eq $size -and $confirmed -eq $size -and
                 $le.Contains('backupIdentity') -and $le.backupIdentity -is [System.Collections.IDictionary]) {
                 $check=Test-DiskExpansionBackupCleanupEligible $Target $le
@@ -1088,6 +1239,7 @@ function Get-DiskExpansionReport($Target,$Data=$null) {
                 $backupSize=[long]$check.fileLength
             }
             $last=@{
+                recordId=if($le.Contains('recordId')){[string]$le.recordId}else{''}
                 vmId=if($le.Contains('vmId')){[string]$le.vmId}else{''}
                 diskPath=if($le.Contains('diskPath')){[string]$le.diskPath}else{''}
                 diskId=[string]$le.diskId
@@ -1099,6 +1251,9 @@ function Get-DiskExpansionReport($Target,$Data=$null) {
                 backupPath=if($le.Contains('backupPath')){[string]$le.backupPath}else{''}
                 backupCleanupEligible=$cleanupEligible
                 backupSizeBytes=$backupSize
+                backupFsVolumeSerial=$backupFsVol
+                backupFsFileId=$backupFsId
+                backupHeaderSha256=$backupSha
                 completedUtc=if($le.Contains('completedUtc')){[string]$le.completedUtc}else{''}
             }
         }
@@ -1213,7 +1368,7 @@ function New-DiskExpansionAutoBackup($Target,$BackupInfo,[long]$From,[long]$To) 
     }
 }
 function Ensure-DiskExpansionNativeHelper {
-    if('ClaudomeDiskExpandNative' -as [type]){ return }
+    if('ClaudomeDiskExpandNativeV2' -as [type]){ return }
     Add-Type -TypeDefinition @'
 using System;
 using System.IO;
@@ -1221,15 +1376,17 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Microsoft.Win32.SafeHandles;
 
-public sealed class ClaudomeBackupHandleInfo
+public sealed class ClaudomeBackupHandleInfoV2
 {
     public long FileLength { get; set; }
     public long CreationUtcTicks { get; set; }
     public long LastWriteUtcTicks { get; set; }
     public string HeaderSha256 { get; set; } = "";
+    public string FsVolumeSerial { get; set; } = "";
+    public string FsFileId { get; set; } = "";
 }
 
-public static class ClaudomeDiskExpandNative
+public static class ClaudomeDiskExpandNativeV2
 {
     private const uint GENERIC_READ = 0x80000000;
     private const uint DELETE = 0x00010000;
@@ -1240,6 +1397,7 @@ public static class ClaudomeDiskExpandNative
     private const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
     private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
     private const int FileDispositionInfo = 4;
+    private const int FileIdInfo = 18;
     private const int EdgeBytes = 2 * 1024 * 1024;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1272,6 +1430,9 @@ public static class ClaudomeDiskExpandNative
     private static extern bool GetFileInformationByHandle(SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
 
     [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle hFile, int FileInformationClass, IntPtr lpFileInformation, uint dwBufferSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetFilePointerEx(SafeFileHandle hFile, long liDistanceToMove, out long lpNewFilePointer, uint dwMoveMethod);
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -1281,6 +1442,25 @@ public static class ClaudomeDiskExpandNative
     private static extern bool SetFileInformationByHandle(SafeFileHandle hFile, int FileInformationClass, ref FILE_DISPOSITION_INFO lpFileInformation, uint dwBufferSize);
 
     private static long ToTicks(FILETIME ft) => DateTime.FromFileTimeUtc(((long)ft.High << 32) | ft.Low).Ticks;
+
+    private static void ReadFileIdInfo(SafeFileHandle handle, out string volumeSerial, out string fileId)
+    {
+        IntPtr buf = Marshal.AllocHGlobal(24);
+        try
+        {
+            if (!GetFileInformationByHandleEx(handle, FileIdInfo, buf, 24))
+                throw new IOException("file id failed: " + Marshal.GetLastWin32Error());
+            ulong vol = unchecked((ulong)Marshal.ReadInt64(buf, 0));
+            var idBytes = new byte[16];
+            Marshal.Copy(IntPtr.Add(buf, 8), idBytes, 0, 16);
+            volumeSerial = vol.ToString("x16");
+            fileId = Convert.ToHexString(idBytes).ToLowerInvariant();
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buf);
+        }
+    }
 
     private static void HashRegion(SafeFileHandle handle, IncrementalHash hash, long offset, long length)
     {
@@ -1297,11 +1477,12 @@ public static class ClaudomeDiskExpandNative
         }
     }
 
-    private static ClaudomeBackupHandleInfo ReadInfo(SafeFileHandle handle)
+    private static ClaudomeBackupHandleInfoV2 ReadInfo(SafeFileHandle handle)
     {
         if (!GetFileInformationByHandle(handle, out var info)) throw new IOException("stat failed");
         if ((info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
             throw new IOException("reparse or directory rejected");
+        ReadFileIdInfo(handle, out var fsVolumeSerial, out var fsFileId);
         long len = ((long)info.FileSizeHigh << 32) | info.FileSizeLow;
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         if (len <= (long)EdgeBytes * 2)
@@ -1313,31 +1494,46 @@ public static class ClaudomeDiskExpandNative
             HashRegion(handle, hash, 0, EdgeBytes);
             HashRegion(handle, hash, len - EdgeBytes, EdgeBytes);
         }
-        return new ClaudomeBackupHandleInfo
+        return new ClaudomeBackupHandleInfoV2
         {
             FileLength = len,
             CreationUtcTicks = ToTicks(info.CreationTime),
             LastWriteUtcTicks = ToTicks(info.LastWriteTime),
-            HeaderSha256 = Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant()
+            HeaderSha256 = Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant(),
+            FsVolumeSerial = fsVolumeSerial,
+            FsFileId = fsFileId
         };
     }
 
-    public static ClaudomeBackupHandleInfo InspectHandle(string path)
+    public static ClaudomeBackupHandleInfoV2 InspectHandle(string path)
     {
         using var handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
         if (handle.IsInvalid) throw new IOException("open failed: " + Marshal.GetLastWin32Error());
         return ReadInfo(handle);
     }
 
-    public static bool DeleteVerifiedHandle(string path, long expectedLen, long expectedCreationTicks, long expectedWriteTicks, string expectedHeaderSha256)
+    public static bool DeleteVerifiedHandle(
+        string path,
+        long expectedLen,
+        long expectedCreationTicks,
+        long expectedWriteTicks,
+        string expectedHeaderSha256,
+        string expectedFsVolumeSerial,
+        string expectedFsFileId)
     {
+        if (string.IsNullOrWhiteSpace(expectedHeaderSha256) ||
+            string.IsNullOrWhiteSpace(expectedFsVolumeSerial) ||
+            string.IsNullOrWhiteSpace(expectedFsFileId))
+            return false;
         using var handle = CreateFileW(path, GENERIC_READ | DELETE, FILE_SHARE_NONE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
         if (handle.IsInvalid) return false;
         var live = ReadInfo(handle);
         if (live.FileLength != expectedLen ||
             live.CreationUtcTicks != expectedCreationTicks ||
             live.LastWriteUtcTicks != expectedWriteTicks ||
-            !string.Equals(live.HeaderSha256, expectedHeaderSha256, StringComparison.OrdinalIgnoreCase))
+            !string.Equals(live.HeaderSha256, expectedHeaderSha256, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(live.FsVolumeSerial, expectedFsVolumeSerial, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(live.FsFileId, expectedFsFileId, StringComparison.OrdinalIgnoreCase))
             return false;
         var disp = new FILE_DISPOSITION_INFO { DeleteFile = true };
         return SetFileInformationByHandle(handle, FileDispositionInfo, ref disp, (uint)Marshal.SizeOf<FILE_DISPOSITION_INFO>());
@@ -1347,13 +1543,15 @@ public static class ClaudomeDiskExpandNative
 }
 function Get-DiskExpansionBackupIdentity($Target,[string]$FullPath,$BackupVhd,$BackupVolume) {
     Ensure-DiskExpansionNativeHelper
-    $h=[ClaudomeDiskExpandNative]::InspectHandle($FullPath)
+    $h=[ClaudomeDiskExpandNativeV2]::InspectHandle($FullPath)
     return @{
         schema=1
         vmId=[string]$Target.vm.Id
         diskId=[string]$Target.vhd.DiskIdentifier
         path=$FullPath
         volumeId=[string]$BackupVolume.id
+        fsVolumeSerial=[string]$h.FsVolumeSerial
+        fsFileId=[string]$h.FsFileId
         fileLength=[long]$h.FileLength
         creationUtcTicks=[long]$h.CreationUtcTicks
         lastWriteUtcTicks=[long]$h.LastWriteUtcTicks
@@ -1399,8 +1597,12 @@ function Test-DiskExpansionBackupCleanupEligible($Target,$LastEntry) {
     $bi=$LastEntry.backupIdentity
     if($bi.schema -ne 1 -or [string]$bi.vmId -ne [string]$Target.vm.Id -or [string]$bi.diskId -ne [string]$Target.vhd.DiskIdentifier -or
         [string]$LastEntry.vmId -ne [string]$Target.vm.Id -or [string]$LastEntry.diskId -ne [string]$Target.vhd.DiskIdentifier -or
+        [string]::IsNullOrWhiteSpace([string]$LastEntry.recordId) -or [string]::IsNullOrWhiteSpace([string]$LastEntry.completedUtc) -or
         -not (& $isInt $bi.fileLength) -or -not (& $isInt $bi.creationUtcTicks) -or -not (& $isInt $bi.lastWriteUtcTicks) -or -not (& $isInt $bi.vhdBytes) -or
-        [string]::IsNullOrWhiteSpace([string]$bi.path) -or [string]::IsNullOrWhiteSpace([string]$bi.volumeId) -or [string]::IsNullOrWhiteSpace([string]$bi.headerSha256)){return $no}
+        [string]::IsNullOrWhiteSpace([string]$bi.path) -or [string]::IsNullOrWhiteSpace([string]$bi.volumeId) -or
+        [string]::IsNullOrWhiteSpace([string]$bi.headerSha256) -or
+        [string]::IsNullOrWhiteSpace([string]$bi.fsVolumeSerial) -or [string]::IsNullOrWhiteSpace([string]$bi.fsFileId)){return $no}
+    if([string]$bi.fsVolumeSerial -notmatch '^[a-fA-F0-9]{16}$' -or [string]$bi.fsFileId -notmatch '^[a-fA-F0-9]{32}$'){return $no}
     $bound=Test-DiskExpansionBackupPathBoundary $Target ([string]$bi.path)
     if(-not $bound -or $bound.path -ne [string]$bi.path -or [string]$bound.volume.id -ne [string]$bi.volumeId){return @{eligible=$false;fileLength=0L;reason='EXPAND_BACKUP_CLEANUP_MISMATCH';path=[string]$bi.path}}
     if(-not [IO.File]::Exists($bound.path)){return @{eligible=$false;fileLength=0L;reason='EXPAND_BACKUP_CLEANUP_MISMATCH';path=$bound.path}}
@@ -1412,10 +1614,12 @@ function Test-DiskExpansionBackupCleanupEligible($Target,$LastEntry) {
             return @{eligible=$false;fileLength=0L;reason=if($vhdMeta.Attached){'EXPAND_BACKUP_CLEANUP_REFERENCED'}else{'EXPAND_BACKUP_CLEANUP_MISMATCH'};path=$bound.path}
         }
         Ensure-DiskExpansionNativeHelper
-        $live=[ClaudomeDiskExpandNative]::InspectHandle($bound.path)
+        $live=[ClaudomeDiskExpandNativeV2]::InspectHandle($bound.path)
         if($live.FileLength -ne [long]$bi.fileLength -or $live.CreationUtcTicks -ne [long]$bi.creationUtcTicks -or
             $live.LastWriteUtcTicks -ne [long]$bi.lastWriteUtcTicks -or
-            -not [string]::Equals($live.HeaderSha256,[string]$bi.headerSha256,[StringComparison]::OrdinalIgnoreCase)){
+            -not [string]::Equals($live.HeaderSha256,[string]$bi.headerSha256,[StringComparison]::OrdinalIgnoreCase) -or
+            -not [string]::Equals($live.FsVolumeSerial,[string]$bi.fsVolumeSerial,[StringComparison]::OrdinalIgnoreCase) -or
+            -not [string]::Equals($live.FsFileId,[string]$bi.fsFileId,[StringComparison]::OrdinalIgnoreCase)){
             return @{eligible=$false;fileLength=0L;reason='EXPAND_BACKUP_CLEANUP_MISMATCH';path=$bound.path}
         }
         return @{eligible=$true;fileLength=[long]$live.FileLength;reason='';path=$bound.path;identity=$bi}
@@ -1677,7 +1881,8 @@ function Invoke-TaskDiskExpansion($Data) {
             $finalBackupPath=if($verified.pending.Contains('backupPath')){[string]$verified.pending.backupPath}else{$effectiveBackupPath}
             $finalBackupIdentity=if($verified.pending.Contains('backupIdentity')){$verified.pending.backupIdentity}else{$effectiveBackupIdentity}
             $verified.checkpoint['confirmedDiskBytes']=$to
-            $lastRecord=@{schema=1;vmId=[string]$id;diskPath=$verified.disk;diskId=[string]$verified.vhd.DiskIdentifier;from=$from;to=$to;prePartitionBytes=[long]$verified.pending.partitionBytes;partitionBytes=[long]$guest.partitionBytes;volumeBytes=[long]$guest.volumeBytes;backupPath=$finalBackupPath;completedUtc=[datetime]::UtcNow.ToString('o')}
+            $recordId=[guid]::NewGuid().ToString('N')
+            $lastRecord=@{schema=1;recordId=$recordId;vmId=[string]$id;diskPath=$verified.disk;diskId=[string]$verified.vhd.DiskIdentifier;from=$from;to=$to;prePartitionBytes=[long]$verified.pending.partitionBytes;partitionBytes=[long]$guest.partitionBytes;volumeBytes=[long]$guest.volumeBytes;backupPath=$finalBackupPath;completedUtc=[datetime]::UtcNow.ToString('o')}
             if($null -ne $finalBackupIdentity){$lastRecord['backupIdentity']=$finalBackupIdentity}
             $verified.checkpoint['lastDiskExpansion']=$lastRecord
             $null=$verified.checkpoint.Remove('diskExpansion')
@@ -1707,12 +1912,40 @@ function Invoke-TaskDiskExpansionDeleteBackup($Data) {
         $check=Test-DiskExpansionBackupCleanupEligible $target $le
         if(-not $check.eligible){throw $check.reason}
         $bi=$check.identity
-        if(-not [string]::IsNullOrWhiteSpace([string]$Data.backupPath)){
-            $reqPath=[IO.Path]::GetFullPath([string]$Data.backupPath)
-            if(-not $reqPath.Equals([string]$bi.path,[StringComparison]::OrdinalIgnoreCase)){throw 'EXPAND_BACKUP_CLEANUP_MISMATCH'}
+        # Require explicit record + file identity binding from the confirmed UI request.
+        $reqBackupPath=[string]$Data.backupPath
+        $reqRecordId=[string]$Data.expectedRecordId
+        $reqDiskId=[string]$Data.expectedDiskId
+        $reqCompletedUtc=[string]$Data.expectedCompletedUtc
+        $reqFsVol=[string]$Data.expectedFsVolumeSerial
+        $reqFsId=[string]$Data.expectedFsFileId
+        $reqSha=[string]$Data.expectedHeaderSha256
+        $reqFrom=if($null -ne $Data.expectedFrom -and (& $isInt $Data.expectedFrom)){[long]$Data.expectedFrom}else{-1L}
+        $reqTo=if($null -ne $Data.expectedTo -and (& $isInt $Data.expectedTo)){[long]$Data.expectedTo}else{-1L}
+        if([string]::IsNullOrWhiteSpace($reqBackupPath) -or
+            [string]::IsNullOrWhiteSpace($reqRecordId) -or
+            [string]::IsNullOrWhiteSpace($reqDiskId) -or
+            [string]::IsNullOrWhiteSpace($reqCompletedUtc) -or
+            [string]::IsNullOrWhiteSpace($reqFsVol) -or
+            [string]::IsNullOrWhiteSpace($reqFsId) -or
+            [string]::IsNullOrWhiteSpace($reqSha) -or
+            $reqFrom -le 0 -or $reqTo -le $reqFrom){
+            throw 'EXPAND_BACKUP_CLEANUP_BLOCKED'
+        }
+        $reqPath=[IO.Path]::GetFullPath($reqBackupPath)
+        if(-not $reqPath.Equals([string]$bi.path,[StringComparison]::OrdinalIgnoreCase) -or
+            -not [string]::Equals($reqRecordId,[string]$le.recordId,[StringComparison]::OrdinalIgnoreCase) -or
+            -not [string]::Equals($reqDiskId,[string]$le.diskId,[StringComparison]::OrdinalIgnoreCase) -or
+            $reqFrom -ne [long]$le.from -or
+            $reqTo -ne [long]$le.to -or
+            -not [string]::Equals($reqCompletedUtc,[string]$le.completedUtc,[StringComparison]::Ordinal) -or
+            -not [string]::Equals($reqFsVol,[string]$bi.fsVolumeSerial,[StringComparison]::OrdinalIgnoreCase) -or
+            -not [string]::Equals($reqFsId,[string]$bi.fsFileId,[StringComparison]::OrdinalIgnoreCase) -or
+            -not [string]::Equals($reqSha,[string]$bi.headerSha256,[StringComparison]::OrdinalIgnoreCase)){
+            throw 'EXPAND_BACKUP_CLEANUP_MISMATCH'
         }
         Ensure-DiskExpansionNativeHelper
-        $deleted=[ClaudomeDiskExpandNative]::DeleteVerifiedHandle([string]$bi.path,[long]$bi.fileLength,[long]$bi.creationUtcTicks,[long]$bi.lastWriteUtcTicks,[string]$bi.headerSha256)
+        $deleted=[ClaudomeDiskExpandNativeV2]::DeleteVerifiedHandle([string]$bi.path,[long]$bi.fileLength,[long]$bi.creationUtcTicks,[long]$bi.lastWriteUtcTicks,[string]$bi.headerSha256,[string]$bi.fsVolumeSerial,[string]$bi.fsFileId)
         if(-not $deleted){throw 'EXPAND_BACKUP_CLEANUP_MISMATCH'}
         try {
             $parentDir=Split-Path -Parent ([string]$bi.path)
@@ -1724,6 +1957,129 @@ function Invoke-TaskDiskExpansionDeleteBackup($Data) {
         $le['backupCleanedUtc']=[datetime]::UtcNow.ToString('o')
         Save-DiskExpansionCheckpoint $target
         return @{deletedPath=[string]$bi.path;freedBytes=[long]$bi.fileLength}
+    } finally { if($locked){$lock.ReleaseMutex()};$lock.Dispose() }
+}
+function Get-TaskHyperVResources($Data) {
+    $vm = Target-VM $Data
+    $proc = Get-VMProcessor -VM $vm -ErrorAction Stop
+    $mem = Get-VMMemory -VM $vm -ErrorAction Stop
+    $maxCpu = [Math]::Max(2, [int][Environment]::ProcessorCount)
+    return @{
+        vmId=[string]$vm.Id
+        state=[string]$vm.State
+        cpuCount=[int]$proc.Count
+        memoryMb=[int][Math]::Floor([long]$mem.StartupBytes / 1MB)
+        dynamicMemoryEnabled=[bool]$mem.DynamicMemoryEnabled
+        minimumMemoryMb=[int][Math]::Ceiling([long]$mem.MinimumBytes / 1MB)
+        maximumMemoryMb=[int][Math]::Floor([long]$mem.MaximumBytes / 1MB)
+        minCpu=2
+        maxCpu=$maxCpu
+        minMemoryMb=4096
+        maxMemoryMb=32768
+    }
+}
+function Set-TaskHyperVResources($Data) {
+    $id=[guid]$Data.vmId
+    if($id -eq [guid]::Empty){throw 'VM_SCOPE'}
+    $lock=[Threading.Mutex]::new($false,('Global\Claudome.DiskExpand.'+$id.ToString('N')))
+    $locked=$false
+    try {
+        try { $locked=$lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
+        if(-not $locked){throw 'RESOURCES_BUSY'}
+        $vm = Target-VM $Data
+        if([string]$vm.Id -ne $id.ToString('D')){throw 'VM_SCOPE'}
+        if([string]$vm.State -ne 'Off'){throw 'RESOURCES_VM_NOT_OFF'}
+        $isInt={param($v) $v -is [long] -or $v -is [int]}
+        if(-not (& $isInt $Data.cpuCount) -or -not (& $isInt $Data.memoryMb)){throw 'RESOURCES_INVALID_RANGE'}
+        $targetCpu = [int]$Data.cpuCount
+        $targetMemoryMb = [int]$Data.memoryMb
+        $maxCpu = [Math]::Max(2, [int][Environment]::ProcessorCount)
+        if($targetCpu -lt 2 -or $targetCpu -gt $maxCpu -or $targetMemoryMb -lt 4096 -or $targetMemoryMb -gt 32768){
+            throw 'RESOURCES_INVALID_RANGE'
+        }
+        $oldProc = Get-VMProcessor -VM $vm -ErrorAction Stop
+        $oldMem = Get-VMMemory -VM $vm -ErrorAction Stop
+        $oldCpu = [int]$oldProc.Count
+        $oldStartupBytes = [long]$oldMem.StartupBytes
+        $oldMemoryMb = [int][Math]::Floor($oldStartupBytes / 1MB)
+        $oldDyn = [bool]$oldMem.DynamicMemoryEnabled
+        $oldMinBytes = [long]$oldMem.MinimumBytes
+        $oldMaxBytes = [long]$oldMem.MaximumBytes
+        $targetBytes = [long]$targetMemoryMb * 1MB
+        if($oldDyn -and ($targetBytes -lt $oldMinBytes -or $targetBytes -gt $oldMaxBytes)){
+            throw 'RESOURCES_DYNAMIC_RANGE'
+        }
+        $cpuWritten = $false
+        $memWritten = $false
+        try {
+            if($oldCpu -ne $targetCpu){
+                Set-VMProcessor -VM $vm -Count $targetCpu -ErrorAction Stop
+                $cpuWritten = $true
+            }
+            if($oldStartupBytes -ne $targetBytes){
+                Set-VMMemory -VM $vm -StartupBytes $targetBytes -ErrorAction Stop
+                $memWritten = $true
+            }
+            $rbVm = Get-VM -Id $vm.Id -ErrorAction Stop
+            $rbProc = Get-VMProcessor -VM $rbVm -ErrorAction Stop
+            $rbMem = Get-VMMemory -VM $rbVm -ErrorAction Stop
+            if([int]$rbProc.Count -ne $targetCpu -or [long]$rbMem.StartupBytes -ne $targetBytes -or [bool]$rbMem.DynamicMemoryEnabled -ne $oldDyn){
+                throw 'RESOURCES_READBACK_MISMATCH'
+            }
+            return @{
+                applied=$true
+                rolledBack=$false
+                errorCode=''
+                vmId=[string]$rbVm.Id
+                state=[string]$rbVm.State
+                previousCpuCount=$oldCpu
+                previousMemoryMb=$oldMemoryMb
+                cpuCount=[int]$rbProc.Count
+                memoryMb=[int][Math]::Floor([long]$rbMem.StartupBytes / 1MB)
+                dynamicMemoryEnabled=[bool]$rbMem.DynamicMemoryEnabled
+                minimumMemoryMb=[int][Math]::Ceiling([long]$rbMem.MinimumBytes / 1MB)
+                maximumMemoryMb=[int][Math]::Floor([long]$rbMem.MaximumBytes / 1MB)
+            }
+        } catch {
+            $errCode = if($_.Exception.Message -eq 'RESOURCES_READBACK_MISMATCH'){'RESOURCES_READBACK_MISMATCH'}else{'RESOURCES_WRITE_FAILED'}
+            try { if($memWritten){ Set-VMMemory -VM $vm -StartupBytes $oldStartupBytes -ErrorAction Stop } } catch {}
+            try { if($cpuWritten){ Set-VMProcessor -VM $vm -Count $oldCpu -ErrorAction Stop } } catch {}
+            $actualCpu = $oldCpu
+            $actualMemoryMb = $oldMemoryMb
+            $actualDyn = $oldDyn
+            $actualMinMb = [int][Math]::Ceiling($oldMinBytes / 1MB)
+            $actualMaxMb = [int][Math]::Floor($oldMaxBytes / 1MB)
+            $actualState = [string]$vm.State
+            $rbOk = $false
+            try {
+                $rbVm = Get-VM -Id $vm.Id -ErrorAction Stop
+                $actualState = [string]$rbVm.State
+                $rbProc = Get-VMProcessor -VM $rbVm -ErrorAction Stop
+                $rbMem = Get-VMMemory -VM $rbVm -ErrorAction Stop
+                $actualCpu = [int]$rbProc.Count
+                $actualMemoryMb = [int][Math]::Floor([long]$rbMem.StartupBytes / 1MB)
+                $actualDyn = [bool]$rbMem.DynamicMemoryEnabled
+                $actualMinMb = [int][Math]::Ceiling([long]$rbMem.MinimumBytes / 1MB)
+                $actualMaxMb = [int][Math]::Floor([long]$rbMem.MaximumBytes / 1MB)
+                $rbOk = ($actualCpu -eq $oldCpu -and [long]$rbMem.StartupBytes -eq $oldStartupBytes -and $actualDyn -eq $oldDyn)
+            } catch {
+                $rbOk = $false
+            }
+            return @{
+                applied=$false
+                rolledBack=$rbOk
+                errorCode=if($rbOk){$errCode}else{'RESOURCES_ROLLBACK_FAILED'}
+                vmId=[string]$vm.Id
+                state=$actualState
+                previousCpuCount=$oldCpu
+                previousMemoryMb=$oldMemoryMb
+                cpuCount=$actualCpu
+                memoryMb=$actualMemoryMb
+                dynamicMemoryEnabled=$actualDyn
+                minimumMemoryMb=$actualMinMb
+                maximumMemoryMb=$actualMaxMb
+            }
+        }
     } finally { if($locked){$lock.ReleaseMutex()};$lock.Dispose() }
 }
 function Reset-HyperVRequestDiagnostics {
@@ -1753,7 +2109,7 @@ function Save-HyperVErrorContext($ErrorRecord) {
 }
 function Format-HyperVErrorResponse($Request, $ErrorRecord) {
     $code = $ErrorRecord.Exception.Message
-    if ($code -notmatch '^(EXPAND_(OWNERSHIP|CHECKPOINT|ENCRYPTED|HOST_SPACE|BACKUP|SHARED_DISK|LAYOUT|GUEST_CHANNEL|GUEST_READBACK|VHD|POWER|BUSY|CHANGED)|GUEST_BRIDGE_(2[0-9]|3[01])|GUEST_COPY_(INVALID|DIRECTORY|DISK_FULL|HASH|SOURCE)|GPU_(REPAIR_NOT_REQUIRED|REPAIR_FLAGS|CHANGE_IN_PROGRESS|MARKER_MISMATCH|VM_STATE|VM_SCOPE|VM_SHUTDOWN|UNSUPPORTED|NOT_MANAGED|GUEST_DRIVER_CONFLICT|GUEST_DISK_FULL|DRIVER_VERIFY_FAILED|DRIVER_PATH)|HYPERV_(MODULE_UNAVAILABLE|VMMS_MISSING|VMMS_DISABLED|VMMS_STOPPED|FEATURE_NOT_FOUND|FEATURE_QUERY_FAILED))$' -and $code -notin @('HYPERV_RESTART','HYPERV_EDITION','HYPERV_SWITCH','HYPERV_NOT_READY','VM_SCOPE','VM_COLLISION','DISK_SCOPE','HYPERV_DISK_RECOVERY','HYPERV_DISK_MOUNTED','WINDOWS_MEDIA_UNSUPPORTED','WINDOWS_IMAGE_APPLY_FAILED','WINDOWS_BOOT_FILES_FAILED','GUEST_COMMAND_FAILED','GUEST_SHUTDOWN_PENDING','BOUNDARY_NICS','BOUNDARY_SERVICE','BOUNDARY_METADATA','HYPERV_CONSOLE_CONSENT','HYPERV_CONSOLE_SHUTDOWN','HYPERV_CONSOLE_POLICY','GUEST_LOGIN_REQUIRED','VM_SECURITY','VM_KEY_PROTECTOR_READ_FAILED','VM_KEY_PROTECTOR_SETUP_FAILED','VM_TPM_ENABLE_FAILED','UNSUPPORTED_OPERATION')) { $code = 'HYPERV_STEP_FAILED' }
+    if ($code -notmatch '^(EXPAND_(OWNERSHIP|CHECKPOINT|ENCRYPTED|HOST_SPACE|BACKUP|BACKUP_CLEANUP_BLOCKED|BACKUP_CLEANUP_REFERENCED|BACKUP_CLEANUP_MISMATCH|SHARED_DISK|LAYOUT|GUEST_CHANNEL|GUEST_READBACK|VHD|POWER|BUSY|CHANGED)|RESOURCES_(BUSY|VM_NOT_OFF|INVALID_RANGE|DYNAMIC_RANGE|WRITE_FAILED|READBACK_MISMATCH|ROLLBACK_FAILED)|GUEST_BRIDGE_(2[0-9]|3[01])|GUEST_COPY_(INVALID|DIRECTORY|DISK_FULL|HASH|SOURCE)|GPU_(REPAIR_NOT_REQUIRED|REPAIR_FLAGS|CHANGE_IN_PROGRESS|MARKER_MISMATCH|VM_STATE|VM_SCOPE|VM_SHUTDOWN|UNSUPPORTED|MULTIPLE_CANDIDATES|NOT_MANAGED|GUEST_DRIVER_CONFLICT|GUEST_DISK_FULL|DRIVER_VERIFY_FAILED|DRIVER_PATH|DRIVER_PERMISSIONS)|HYPERV_(MODULE_UNAVAILABLE|VMMS_MISSING|VMMS_DISABLED|VMMS_STOPPED|FEATURE_NOT_FOUND|FEATURE_QUERY_FAILED))$' -and $code -notin @('HYPERV_RESTART','HYPERV_EDITION','HYPERV_SWITCH','HYPERV_NOT_READY','VM_SCOPE','VM_COLLISION','DISK_SCOPE','HYPERV_DISK_RECOVERY','HYPERV_DISK_MOUNTED','WINDOWS_MEDIA_UNSUPPORTED','WINDOWS_IMAGE_APPLY_FAILED','WINDOWS_BOOT_FILES_FAILED','GUEST_COMMAND_FAILED','GUEST_SHUTDOWN_PENDING','BOUNDARY_NICS','BOUNDARY_SERVICE','BOUNDARY_METADATA','HYPERV_CONSOLE_CONSENT','HYPERV_CONSOLE_SHUTDOWN','HYPERV_CONSOLE_POLICY','GUEST_LOGIN_REQUIRED','VM_SECURITY','VM_KEY_PROTECTOR_READ_FAILED','VM_KEY_PROTECTOR_SETUP_FAILED','VM_TPM_ENABLE_FAILED','UNSUPPORTED_OPERATION')) { $code = 'HYPERV_STEP_FAILED' }
     $resp = @{ ok = $false; value = ''; code = $code }
     $cause = $ErrorRecord.Exception.GetBaseException()
     $resp.errorOperation = [string]$Request.operation
@@ -2148,6 +2504,8 @@ try {
                         'disk-expansion-inspect' { $value=(Get-DiskExpansionReport (Get-DiskExpansionTarget $d) $d) | ConvertTo-Json -Compress }
                         'disk-expansion-apply' { $value=(Invoke-TaskDiskExpansion $d) | ConvertTo-Json -Compress }
                         'disk-expansion-delete-backup' { $value=(Invoke-TaskDiskExpansionDeleteBackup $d) | ConvertTo-Json -Compress }
+                        'hyperv-resources-inspect' { $value=(Get-TaskHyperVResources $d) | ConvertTo-Json -Compress }
+                        'hyperv-resources-apply' { $value=(Set-TaskHyperVResources $d) | ConvertTo-Json -Compress }
                         'ensure-checkpoint-policy' {
                             $vm=Target-VM $d
                             $value=Disable-TaskVmAutomaticCheckpoints $vm
