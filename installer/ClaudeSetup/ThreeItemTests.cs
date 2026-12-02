@@ -84,6 +84,33 @@ internal static class ThreeItemTests
             Assert(File.ReadAllText(external)=="sentinel","external file changed");
             return Task.CompletedTask;
         });
+        await check("shared-drive-reports-distinct-stable-file-ids-and-volume-serial",()=>
+        {
+            var dir=Path.Combine(root,"shared-drive-fileids");Directory.CreateDirectory(dir);
+            using var files=new SharedDriveFiles(dir);
+            var vol=files.Execute(new("volume"));
+            Assert(vol.Error==0&&vol.VolumeSerial!=0,"volume reply missing non-zero VolumeSerial");
+            var rootStat=files.Execute(new("stat",Path:"\\"));
+            Assert(rootStat.Error==0&&rootStat.Entry is {IndexNumber:>0},"root directory missing non-zero IndexNumber");
+            var mkDir=files.Execute(new("create",Path:"\\lo_video",Access:0x120089,Options:1));
+            Assert(mkDir.Error==0&&mkDir.Entry is {IndexNumber:>0},$"subdirectory create/IndexNumber failed (error={mkDir.Error}, id={mkDir.Entry?.IndexNumber})");
+            var dirId=mkDir.Entry!.IndexNumber;
+            Assert(dirId!=rootStat.Entry!.IndexNumber,"subdirectory IndexNumber collided with root");
+            var f1=files.Execute(new("create",Path:"\\lo_video\\a.txt",Access:0x1f01ff));
+            var f2=files.Execute(new("create",Path:"\\lo_video\\b.txt",Access:0x1f01ff));
+            Assert(f1.Error==0&&f1.Entry is {IndexNumber:>0}&&f2.Error==0&&f2.Entry is {IndexNumber:>0},"files missing non-zero IndexNumber");
+            var id1=f1.Entry!.IndexNumber;
+            var id2=f2.Entry!.IndexNumber;
+            Assert(new[]{rootStat.Entry.IndexNumber,dirId,id1,id2}.Distinct().Count()==4,"distinct entries did not report distinct IndexNumbers");
+            Assert(files.Execute(new("info",f1.Handle)).Entry!.IndexNumber==id1,"info IndexNumber differed from create");
+            Assert(files.Execute(new("stat",Path:"\\lo_video\\a.txt")).Entry!.IndexNumber==id1,"stat IndexNumber differed from create");
+            var listed=files.Execute(new("list",mkDir.Handle,Path:""));
+            Assert(listed.Error==0&&listed.Entries!.Single(e=>e.Name=="a.txt").IndexNumber==id1&&listed.Entries!.Single(e=>e.Name=="b.txt").IndexNumber==id2,"directory listing IndexNumbers did not match handle info");
+            Assert(files.Execute(new("rename",f1.Handle,Destination:"\\lo_video\\a-renamed.txt")).Error==0,"rename failed");
+            Assert(files.Execute(new("info",f1.Handle)).Entry!.IndexNumber==id1,"IndexNumber changed across rename");
+            Assert(files.Execute(new("close",f1.Handle)).Error==0&&files.Execute(new("close",f2.Handle)).Error==0&&files.Execute(new("close",mkDir.Handle)).Error==0,"close failed");
+            return Task.CompletedTask;
+        });
         await check("shared-drive-creates-an-empty-child-without-adopting-existing-directories",()=>
         {
             var workspace=Path.Combine(root,"share-task-A");Directory.CreateDirectory(workspace);

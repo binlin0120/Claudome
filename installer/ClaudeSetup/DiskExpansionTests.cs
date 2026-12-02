@@ -398,5 +398,94 @@ internal static class DiskExpansionTests
             Assert(!stale.Succeeded && !applyInvoked && stale.Message.Contains("已切换"),
                 "stale task window was not rejected before calling Hyper-V");
         });
+
+        await check("hyperv-resources-two-windows-same-workspace-stale-window-blocked-without-writes", async () =>
+        {
+            var root = Path.Combine(Path.GetTempPath(), "claudome-res-twowin-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(root);
+                const string vmId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+                var initial = new SessionState { VmId = vmId, SetupFinished = true, Stage = "初始完成" };
+                initial.Options.Root = root;
+                initial.Options.VmName = "Claude-VM";
+                initial.Options.PlatformId = "hyperv";
+                initial.Options.CpuCount = 2;
+                initial.Options.MemoryMb = 4096;
+                initial.Save();
+
+                // Both Window A and Window B load the same workspace checkpoint from disk.
+                var windowA = TaskCheckpointStore.Read(initial.Options.StatePath);
+                var windowB = TaskCheckpointStore.Read(initial.Options.StatePath);
+
+                // Track lock span to verify WorkspaceLock wraps: readDiskCheckpoint -> applyHyperV -> saveTask.
+                var trace = new List<string>();
+                IDisposable TrackLock(SessionState s)
+                {
+                    var realLock = WorkspaceLock.Acquire(s);
+                    trace.Add("lock-acquired");
+                    return new ActionDisposable(() => { trace.Add("lock-released"); realLock.Dispose(); });
+                }
+
+                // Window B applies and saves first (4 CPU / 8192 MB + stage update).
+                var windowBApplyCalls = 0;
+                var outcomeB = await HyperVResourcesLimits.ApplyAndCommitAsync(
+                    windowB, windowB.VmId, windowB.Options.WorkspaceId, () => windowB, 4, 8192,
+                    (c, m) =>
+                    {
+                        windowBApplyCalls++;
+                        trace.Add("apply");
+                        return Task.FromResult(new HyperVResourcesApplyResult(true, false, "", vmId, "Off", 2, 4096, c, m, false, 4096, 32768));
+                    },
+                    s =>
+                    {
+                        trace.Add("save");
+                        s.Stage = "窗口B已更新";
+                        s.Save();
+                    },
+                    acquireWorkspaceLock: () => TrackLock(windowB),
+                    readDiskCheckpoint: () =>
+                    {
+                        trace.Add("read-disk");
+                        return TaskCheckpointStore.Read(windowB.Options.StatePath);
+                    },
+                    requireCurrentCheckpoint: SetupWindow.RequireCurrentCheckpoint);
+
+                Assert(outcomeB.Succeeded && windowBApplyCalls == 1, "Window B apply failed");
+                Assert(string.Join(">", trace) == "lock-acquired>read-disk>apply>save>lock-released",
+                    "WorkspaceLock did not cover full read->apply->save sequence: " + string.Join(">", trace));
+
+                // Stale Window A (still holding older UpdatedUtc) attempts to write 6 CPU / 12288 MB.
+                var windowAApplyCalls = 0;
+                var outcomeA = await HyperVResourcesLimits.ApplyAndCommitAsync(
+                    windowA, windowA.VmId, windowA.Options.WorkspaceId, () => windowA, 6, 12288,
+                    (c, m) =>
+                    {
+                        windowAApplyCalls++;
+                        return Task.FromResult(new HyperVResourcesApplyResult(true, false, "", vmId, "Off", 4, 8192, c, m, false, 4096, 32768));
+                    },
+                    s => s.Save(),
+                    acquireWorkspaceLock: () => WorkspaceLock.Acquire(windowA),
+                    readDiskCheckpoint: () => TaskCheckpointStore.Read(windowA.Options.StatePath),
+                    requireCurrentCheckpoint: SetupWindow.RequireCurrentCheckpoint);
+
+                Assert(!outcomeA.Succeeded && windowAApplyCalls == 0 && outcomeA.Message.Contains("重新载入"),
+                    "stale Window A was not rejected before Hyper-V write");
+
+                // Disk checkpoint must still contain Window B's newer record intact.
+                var onDisk = TaskCheckpointStore.Read(initial.Options.StatePath);
+                Assert(onDisk.Options.CpuCount == 4 && onDisk.Options.MemoryMb == 8192 && onDisk.Stage == "窗口B已更新",
+                    "stale Window A overwrote Window B's saved checkpoint on disk");
+            }
+            finally
+            {
+                if (Directory.Exists(root)) try { Directory.Delete(root, true); } catch { }
+            }
+        });
+    }
+
+    private sealed class ActionDisposable(Action onDispose) : IDisposable
+    {
+        public void Dispose() => onDispose();
     }
 }

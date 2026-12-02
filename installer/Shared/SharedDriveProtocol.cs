@@ -6,9 +6,9 @@ using System.Text.Json;
 namespace Claudome.Transport;
 
 public sealed record SharedDriveGrant(string VmId,string WorkspaceId,string ServiceId,string Key,string Generation);
-public sealed record ShareEntry(string Name,uint Attributes,long Size,long Creation,long Access,long Write);
+public sealed record ShareEntry(string Name,uint Attributes,long Size,long Creation,long Access,long Write,ulong IndexNumber=0);
 public sealed record ShareRequest(string Op,long Handle=0,string Path="",string Destination="",long Offset=0,int Count=0,byte[]? Data=null,uint Access=0,uint Options=0,bool Flag=false,ShareEntry? Metadata=null);
-public sealed record ShareReply(int Error=0,long Handle=0,ShareEntry? Entry=null,ShareEntry[]? Entries=null,byte[]? Data=null,int Count=0,long Total=0,long Free=0);
+public sealed record ShareReply(int Error=0,long Handle=0,ShareEntry? Entry=null,ShareEntry[]? Entries=null,byte[]? Data=null,int Count=0,long Total=0,long Free=0,uint VolumeSerial=0);
 public static class SharedDriveProtocol
 {
     public const int BlockSize=64*1024,MaximumFrame=2*1024*1024;

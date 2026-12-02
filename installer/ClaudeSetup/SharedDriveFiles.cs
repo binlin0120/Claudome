@@ -158,7 +158,9 @@ internal sealed class SharedDriveFiles : IDisposable
     }
     private static long Time(System.Runtime.InteropServices.ComTypes.FILETIME value)=>(long)((ulong)(uint)value.dwHighDateTime<<32|(uint)value.dwLowDateTime);
     private static ShareEntry Entry(OpenFile file,string name="") {
-        var i=Info(file.Handle);return new(name,i.Attributes,(long)((ulong)i.SizeHigh<<32|i.SizeLow),Time(i.Creation),Time(i.Access),Time(i.Write));
+        var i=Info(file.Handle);
+        ulong indexNumber=((ulong)i.IndexHigh<<32)|i.IndexLow;
+        return new(name,i.Attributes,(long)((ulong)i.SizeHigh<<32|i.SizeLow),Time(i.Creation),Time(i.Access),Time(i.Write),indexNumber);
     }
     private OpenFile Get(long id)=>handles.TryGetValue(id,out var file)?file:throw new Win32Exception(6);
     public ShareReply Execute(ShareRequest r) {
@@ -166,7 +168,7 @@ internal sealed class SharedDriveFiles : IDisposable
         try {
             if(DateTime.UtcNow>=nextRootCheck){ValidateLocalRoot(root);nextRootCheck=DateTime.UtcNow.AddSeconds(1);}
             if(r.Op=="ping")return new();
-            if(r.Op=="volume"){var drive=new DriveInfo(Path.GetPathRoot(root)!);return new(Total:drive.TotalSize,Free:drive.AvailableFreeSpace);}
+            if(r.Op=="volume"){var drive=new DriveInfo(Path.GetPathRoot(root)!);return new(Total:drive.TotalSize,Free:drive.AvailableFreeSpace,VolumeSerial:Info(rootPins[^1]).Volume);}
             if(r.Count<0||r.Count>SharedDriveProtocol.BlockSize||r.Offset<0||r.Data?.Length>SharedDriveProtocol.BlockSize)throw new Win32Exception(87);
             if(r.Op=="stat"){
                 var name=Parts(r.Path);bool directory=r.Path=="\\"||r.Path=="";

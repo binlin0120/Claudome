@@ -125,7 +125,10 @@ internal static class HyperVResourcesLimits
         int targetCpu,
         int targetMemoryMb,
         Func<int, int, Task<HyperVResourcesApplyResult>> applyHyperV,
-        Action<SessionState> saveTask)
+        Action<SessionState> saveTask,
+        Func<IDisposable>? acquireWorkspaceLock = null,
+        Func<SessionState>? readDiskCheckpoint = null,
+        Action<SessionState, SessionState>? requireCurrentCheckpoint = null)
     {
         bool IsBoundActive()
         {
@@ -137,6 +140,25 @@ internal static class HyperVResourcesLimits
 
         if (!IsBoundActive())
             return new(false, false, boundTask.Options.CpuCount, boundTask.Options.MemoryMb, "当前窗口绑定的任务已切换，已取消应用。请重新打开「资源调整」。");
+
+        using var workspaceLock = acquireWorkspaceLock?.Invoke();
+
+        if (!IsBoundActive())
+            return new(false, false, boundTask.Options.CpuCount, boundTask.Options.MemoryMb, "当前窗口绑定的任务已切换，已取消应用。请重新打开「资源调整」。");
+
+        if (readDiskCheckpoint is not null)
+        {
+            var checkCheckpoint = requireCurrentCheckpoint ?? SetupWindow.RequireCurrentCheckpoint;
+            try
+            {
+                var disk = readDiskCheckpoint();
+                checkCheckpoint(boundTask, disk);
+            }
+            catch (Exception ex)
+            {
+                return new(false, false, boundTask.Options.CpuCount, boundTask.Options.MemoryMb, Redaction.SafeError(ex));
+            }
+        }
 
         var result = await applyHyperV(targetCpu, targetMemoryMb);
         if (!result.Applied)
@@ -175,7 +197,8 @@ internal static class HyperVResourcesLimits
             boundTask.Options.CpuCount = result.CpuCount;
             boundTask.Options.MemoryMb = result.MemoryMb;
             boundTask.Options.ManualCpuConfirmed = true;
-            boundTask.UpdatedUtc = DateTime.UtcNow;
+            var nextUtc = DateTime.UtcNow;
+            boundTask.UpdatedUtc = nextUtc > oldUpdated ? nextUtc : oldUpdated.AddTicks(1);
             saveTask(boundTask);
             return new(true, false, result.CpuCount, result.MemoryMb,
                 $"已回读确认新的 Hyper-V CPU 和内存：{result.CpuCount} 核 / {result.MemoryMb} MB，原磁盘与网络边界未改动。");
@@ -552,11 +575,12 @@ public sealed partial class SetupWindow
             applyHyperV: async (targetCpu, targetMemoryMb) =>
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-                using var workspaceLock = WorkspaceLock.Acquire(original);
                 await using var backend = new HyperV();
                 return await backend.ApplyHyperVResources(original, targetCpu, targetMemoryMb, timeout.Token);
             },
             saveTask: t => t.Save(),
+            acquireWorkspaceLock: () => WorkspaceLock.Acquire(original),
+            readDiskCheckpoint: () => TaskCheckpointStore.Read(original.Options.StatePath),
             onOpenDiskExpansion: () => { openDiskExpansion = true; });
         ShowDecisionDialog(dialog);
         if (openDiskExpansion && ReferenceEquals(state, original) && !closeAfterPause)
@@ -572,6 +596,8 @@ public sealed partial class SetupWindow
         out TextBlock statusText,
         Func<int, int, Task<HyperVResourcesApplyResult>>? applyHyperV = null,
         Action<SessionState>? saveTask = null,
+        Func<IDisposable>? acquireWorkspaceLock = null,
+        Func<SessionState>? readDiskCheckpoint = null,
         Action? onOpenDiskExpansion = null,
         Func<SessionState>? getCurrentTask = null,
         long? hostFreeMemoryBytesOverride = null)
@@ -696,7 +722,10 @@ public sealed partial class SetupWindow
                     targetCpu,
                     targetMem,
                     applyHyperV,
-                    saveTask ?? (t => t.Save()));
+                    saveTask ?? (t => t.Save()),
+                    acquireWorkspaceLock,
+                    readDiskCheckpoint,
+                    RequireCurrentCheckpoint);
                 if (outcome.Succeeded)
                 {
                     if (ReferenceEquals(state, boundTask))

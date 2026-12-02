@@ -685,7 +685,7 @@ public sealed partial class SetupWindow
     }
 
     private static T Clone<T>(T value) => JsonSerializer.Deserialize<T>(JsonSerializer.Serialize(value, JsonFile.Format), JsonFile.Format)!;
-    private static void RequireCurrentCheckpoint(SessionState current, SessionState disk)
+    internal static void RequireCurrentCheckpoint(SessionState current, SessionState disk)
     {
         if (disk.VmId != current.VmId || disk.Options.WorkspaceId != current.Options.WorkspaceId || disk.UpdatedUtc > current.UpdatedUtc)
             throw new SetupException("任务已被另一窗口更新，请重新载入原任务。");

@@ -35,7 +35,8 @@ internal sealed class DriveFs(Rpc rpc) : FileSystemBase
     private static FsInfo Info(ShareEntry? entry) {
         if(entry is null)throw new IOException("share_info_missing");
         return new FsInfo {FileAttributes=entry.Attributes,FileSize=(ulong)entry.Size,AllocationSize=((ulong)entry.Size+4095)&~4095UL,
-            CreationTime=(ulong)entry.Creation,LastAccessTime=(ulong)entry.Access,LastWriteTime=(ulong)entry.Write,ChangeTime=(ulong)entry.Write};
+            CreationTime=(ulong)entry.Creation,LastAccessTime=(ulong)entry.Access,LastWriteTime=(ulong)entry.Write,ChangeTime=(ulong)entry.Write,
+            IndexNumber=entry.IndexNumber};
     }
     private static long Id(object node)=>((Node)node).Id;
     private int Error(Exception ex)=>ex is Win32Exception w?NtStatusFromWin32((uint)w.NativeErrorCode):unchecked((int)0xC000009D);
@@ -108,12 +109,18 @@ internal static class Program
                 using var socket=new Socket((System.Net.Sockets.AddressFamily)34,SocketType.Stream,(ProtocolType)1);
                 using(var connectTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(8))){using var cancel=connectTimeout.Token.Register(socket.Dispose);await Task.Run(()=>socket.Connect(new HyperVEndPoint(HypervisorSockets.Parent,Guid.Parse(grant.ServiceId))));}
                 using var stream=new NetworkStream(socket,false);await SharedDriveProtocol.Authenticate(stream,grant,false,shutdown.Token);
-                using var rpc=new Rpc(stream);using var host=new FileSystemHost(new DriveFs(rpc)){
+                using var rpc=new Rpc(stream);
+                var vol=rpc.Call(new("volume"));
+                uint volumeSerial=vol.VolumeSerial;
+                if(volumeSerial==0&&grant.WorkspaceId.Length>=8&&uint.TryParse(grant.WorkspaceId[..8],System.Globalization.NumberStyles.HexNumber,null,out var derived))volumeSerial=derived;
+                if(volumeSerial==0)volumeSerial=0x434C444Du;
+                using var host=new FileSystemHost(new DriveFs(rpc)){
                     SectorSize=512,SectorsPerAllocationUnit=8,MaxComponentLength=255,FileInfoTimeout=0,DirInfoTimeout=0,
-                    CaseSensitiveSearch=false,CasePreservedNames=true,UnicodeOnDisk=true,PersistentAcls=false,NamedStreams=false,ReparsePoints=false,FileSystemName="Claudome"};
+                    CaseSensitiveSearch=false,CasePreservedNames=true,UnicodeOnDisk=true,PersistentAcls=false,NamedStreams=false,ReparsePoints=false,
+                    VolumeSerialNumber=volumeSerial,FileSystemName="Claudome"};
                 string? mount=DriveInfo.GetDrives().Any(d=>d.Name.StartsWith("S:",StringComparison.OrdinalIgnoreCase))?null:"S:";
                 int status=host.Mount(mount,Synchronized:true);if(status<0)throw new IOException("mount_failed_"+status.ToString("X8"));
-                File.WriteAllText(Path.Combine(Path.GetDirectoryName(path)!,"status.json"),JsonSerializer.Serialize(new{state="mounted",drive=host.MountPoint(),utc=DateTime.UtcNow}));
+                File.WriteAllText(Path.Combine(Path.GetDirectoryName(path)!,"status.json"),JsonSerializer.Serialize(new{state="mounted",drive=host.MountPoint(),volumeSerial,distinctFileIds=true,utc=DateTime.UtcNow}));
                 while(!rpc.Failed){await Task.Delay(3000);rpc.Call(new("ping"));}
             }catch(Exception ex){
                 File.WriteAllText(Path.Combine(Path.GetDirectoryName(path)!,"status.json"),JsonSerializer.Serialize(new{state="disconnected",error=ex.GetType().Name,detail=ex.GetBaseException().GetType().Name,hresult=ex.GetBaseException().HResult,utc=DateTime.UtcNow}));

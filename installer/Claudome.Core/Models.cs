@@ -157,7 +157,8 @@ public sealed class SessionState
     public void Save()
     {
         if (DeferCheckpoint) return;
-        UpdatedUtc = DateTime.UtcNow;
+        var now = DateTime.UtcNow;
+        UpdatedUtc = now > UpdatedUtc ? now : UpdatedUtc.AddTicks(1);
         TaskCheckpointStore.Write(this);
     }
 }
