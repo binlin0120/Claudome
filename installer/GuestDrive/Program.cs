@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text.Json;
 using Claudome.Transport;
 using Fsp;
@@ -27,11 +28,11 @@ internal sealed class Rpc(NetworkStream stream) : IDisposable
     }
     public void Dispose(){Failed=true;stream.Dispose();}
 }
-internal sealed class DriveFs(Rpc rpc) : FileSystemBase
+internal sealed class DriveFs(Rpc rpc, string? allowedUserSid = null) : FileSystemBase
 {
     private sealed record Node(long Id);
-    private readonly byte[] security=Security();
-    private static byte[] Security(){var sd=new RawSecurityDescriptor("O:BAG:BAD:P(A;;FA;;;WD)");var data=new byte[sd.BinaryLength];sd.GetBinaryForm(data,0);return data;}
+    private readonly byte[] security=Security(allowedUserSid);
+    private static byte[] Security(string? allowedUserSid){var sd=new RawSecurityDescriptor(SharedDriveMountPolicy.BuildVolumeSecuritySddl(allowedUserSid));var data=new byte[sd.BinaryLength];sd.GetBinaryForm(data,0);return data;}
     private static FsInfo Info(ShareEntry? entry) {
         if(entry is null)throw new IOException("share_info_missing");
         return new FsInfo {FileAttributes=entry.Attributes,FileSize=(ulong)entry.Size,AllocationSize=((ulong)entry.Size+4095)&~4095UL,
@@ -96,14 +97,33 @@ internal sealed class DriveFs(Rpc rpc) : FileSystemBase
 }
 internal static class Program
 {
+    private static void WriteStatus(string primaryDir,string? mirrorStatusPath,object payload) {
+        var json=JsonSerializer.Serialize(payload);
+        WriteAtomic(Path.Combine(primaryDir,"status.json"),json);
+        if(!string.IsNullOrWhiteSpace(mirrorStatusPath) && !SharedDriveMountPolicy.HasReparsePointInHierarchy(mirrorStatusPath)) {
+            var mirrorDir=Path.GetDirectoryName(mirrorStatusPath);
+            if(!string.IsNullOrEmpty(mirrorDir) && Directory.Exists(mirrorDir)) WriteAtomic(mirrorStatusPath,json);
+        }
+    }
+    private static void WriteAtomic(string destination,string content) {
+        var tmp=destination+".new";
+        File.WriteAllText(tmp,content);
+        File.Move(tmp,destination,true);
+    }
     public static async Task<int> Main(string[] args){
-        if(args.Length!=1)return 2;
+        if(args.Length is < 1 or > 3)return 2;
         var path=Path.GetFullPath(args[0]);
-        if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0||new FileInfo(path).Length>8192)return 2;
+        if(!File.Exists(path) || SharedDriveMountPolicy.HasReparsePointInHierarchy(path) || new FileInfo(path).Length>8192)return 2;
+        string? mirrorStatusPath=args.Length>=2 && !string.IsNullOrWhiteSpace(args[1]) ? Path.GetFullPath(args[1]) : null;
+        if(mirrorStatusPath is not null && !string.Equals(Path.GetFileName(mirrorStatusPath),"status.json",StringComparison.OrdinalIgnoreCase))return 2;
+        string? allowedUserSid=args.Length>=3 && !string.IsNullOrWhiteSpace(args[2]) ? new SecurityIdentifier(args[2].Trim()).Value : null;
+        var primaryDir=Path.GetDirectoryName(path)!;
         var grant=JsonSerializer.Deserialize<SharedDriveGrant>(File.ReadAllBytes(path))!;
         if(!Guid.TryParse(grant.VmId,out _)||!Guid.TryParse(grant.ServiceId,out _)||Convert.FromBase64String(grant.Key).Length!=32)return 2;
-        using var singleton=new Mutex(true,"Local\\ClaudomeSharedDrive-"+grant.WorkspaceId,out bool owner);if(!owner)return 0;
+        using var singleton=new Mutex(true,"Global\\ClaudomeSharedDrive-"+grant.WorkspaceId,out bool owner);if(!owner)return 0;
         using var shutdown=new CancellationTokenSource();
+        Console.CancelKeyPress+=(_,e)=>{e.Cancel=true;shutdown.Cancel();};
+        AppDomain.CurrentDomain.ProcessExit+=(_,_)=>shutdown.Cancel();
         while(!shutdown.IsCancellationRequested){
             try{
                 using var socket=new Socket((System.Net.Sockets.AddressFamily)34,SocketType.Stream,(ProtocolType)1);
@@ -114,18 +134,18 @@ internal static class Program
                 uint volumeSerial=vol.VolumeSerial;
                 if(volumeSerial==0&&grant.WorkspaceId.Length>=8&&uint.TryParse(grant.WorkspaceId[..8],System.Globalization.NumberStyles.HexNumber,null,out var derived))volumeSerial=derived;
                 if(volumeSerial==0)volumeSerial=0x434C444Du;
-                using var host=new FileSystemHost(new DriveFs(rpc)){
+                using var host=new FileSystemHost(new DriveFs(rpc,allowedUserSid)){
                     SectorSize=512,SectorsPerAllocationUnit=8,MaxComponentLength=255,FileInfoTimeout=0,DirInfoTimeout=0,
-                    CaseSensitiveSearch=false,CasePreservedNames=true,UnicodeOnDisk=true,PersistentAcls=false,NamedStreams=false,ReparsePoints=false,
+                    CaseSensitiveSearch=false,CasePreservedNames=true,UnicodeOnDisk=true,PersistentAcls=true,NamedStreams=false,ReparsePoints=false,
                     VolumeSerialNumber=volumeSerial,FileSystemName="Claudome"};
-                string? mount=DriveInfo.GetDrives().Any(d=>d.Name.StartsWith("S:",StringComparison.OrdinalIgnoreCase))?null:"S:";
+                string? mount=SharedDriveMountPolicy.SelectMountPoint(DriveInfo.GetDrives().Select(d=>d.Name));
                 int status=host.Mount(mount,Synchronized:true);if(status<0)throw new IOException("mount_failed_"+status.ToString("X8"));
-                File.WriteAllText(Path.Combine(Path.GetDirectoryName(path)!,"status.json"),JsonSerializer.Serialize(new{state="mounted",drive=host.MountPoint(),volumeSerial,distinctFileIds=true,utc=DateTime.UtcNow}));
-                while(!rpc.Failed){await Task.Delay(3000);rpc.Call(new("ping"));}
-            }catch(Exception ex){
-                File.WriteAllText(Path.Combine(Path.GetDirectoryName(path)!,"status.json"),JsonSerializer.Serialize(new{state="disconnected",error=ex.GetType().Name,detail=ex.GetBaseException().GetType().Name,hresult=ex.GetBaseException().HResult,utc=DateTime.UtcNow}));
+                WriteStatus(primaryDir,mirrorStatusPath,new{state="mounted",drive=SharedDriveMountPolicy.NormalizeReportedDrive(host.MountPoint()),volumeSerial,distinctFileIds=true,mountMode="mountmgr",utc=DateTime.UtcNow});
+                while(!rpc.Failed && !shutdown.IsCancellationRequested){await Task.Delay(3000,shutdown.Token);rpc.Call(new("ping"));}
+            }catch(OperationCanceledException) when (shutdown.IsCancellationRequested){break;}catch(Exception ex){
+                WriteStatus(primaryDir,mirrorStatusPath,new{state="disconnected",error=ex.GetType().Name,detail=ex.GetBaseException().GetType().Name,hresult=ex.GetBaseException().HResult,utc=DateTime.UtcNow});
             }
-            await Task.Delay(5000);
+            if(!shutdown.IsCancellationRequested)try{await Task.Delay(5000,shutdown.Token);}catch(OperationCanceledException){}
         }
         return 0;
     }

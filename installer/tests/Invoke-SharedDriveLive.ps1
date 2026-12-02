@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 param([Parameter(Mandatory)][string]$TestRoot,[switch]$VerifyRevoke,[switch]$VerifyTaskFolder,[switch]$ProductUi)
 $ErrorActionPreference='Stop'
 $repo=Split-Path (Split-Path $PSScriptRoot)
@@ -35,8 +35,9 @@ try{
    $task=Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
    if($task -and $task.State -eq 'Running'){ $task|Stop-ScheduledTask }
    $exe=Join-Path $dir 'ClaudomeGuestDrive.exe'
+   $runtimeExe="C:\ProgramData\ClaudomeSharedDrive\$workspace\ClaudomeGuestDrive.exe"
    $deadline=[datetime]::UtcNow.AddSeconds(15)
-   while(Get-CimInstance Win32_Process -Filter "Name='ClaudomeGuestDrive.exe'"|Where-Object ExecutablePath -eq $exe){
+   while(Get-CimInstance Win32_Process -Filter "Name='ClaudomeGuestDrive.exe'"|Where-Object { $_.ExecutablePath -in @($exe,$runtimeExe) }){
     if([datetime]::UtcNow -gt $deadline){throw 'TEST_GUEST_AGENT_STILL_RUNNING'}
     Start-Sleep -Milliseconds 250
    }

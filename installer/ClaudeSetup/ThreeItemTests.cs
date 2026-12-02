@@ -181,5 +181,34 @@ internal static class ThreeItemTests
             finally{Environment.SetEnvironmentVariable("OneDrive",original);}
             return Task.CompletedTask;
         });
+        await check("shared-drive-mountmgr-policy-and-drive-normalization",()=>
+        {
+            Assert(SharedDriveMountPolicy.SelectMountPoint([@"C:\"])==@"\\.\S:","did not select MountMgr S: when free");
+            Assert(SharedDriveMountPolicy.SelectMountPoint([@"C:\",@"S:\"])==@"\\.\Z:","did not fall back to MountMgr Z: when S: busy");
+            Assert(SharedDriveMountPolicy.SelectMountPoint([@"C:\",@"\\.\S:",@"Z:\"])==@"\\.\Y:","did not avoid occupied MountMgr S:/Z:");
+            Assert(SharedDriveMountPolicy.NormalizeReportedDrive(@"\\.\S:")=="S:","MountMgr S: not normalized");
+            Assert(SharedDriveMountPolicy.NormalizeReportedDrive("Z:")=="Z:","plain drive altered");
+            return Task.CompletedTask;
+        });
+        await check("shared-drive-volume-security-and-reparse-guard",()=>
+        {
+            var scoped=SharedDriveMountPolicy.BuildVolumeSecuritySddl("S-1-5-21-1000-2000-3000-1001");
+            Assert(scoped=="O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-21-1000-2000-3000-1001)" && !scoped.Contains("WD"),"scoped volume SDDL invalid: "+scoped);
+            Assert(SharedDriveMountPolicy.BuildVolumeSecuritySddl("S-1-5-18")=="O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)","SYSTEM SID duplicated");
+            Assert(SharedDriveMountPolicy.BuildVolumeSecuritySddl(null)=="O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)","null SID SDDL invalid");
+            var invalid=false;try{SharedDriveMountPolicy.BuildVolumeSecuritySddl("not-a-sid");}catch(Exception){invalid=true;}
+            Assert(invalid,"malformed SID accepted");
+
+            var junctionBase=Path.Combine(root,"share-junction-base");
+            var realTarget=Path.Combine(junctionBase,"target");
+            var linkDir=Path.Combine(junctionBase,"link");
+            Directory.CreateDirectory(realTarget);
+            var mk=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe",$"/c mklink /J \"{linkDir}\" \"{realTarget}\""){CreateNoWindow=true,UseShellExecute=false})!;
+            mk.WaitForExit(5000);
+            Assert(mk.ExitCode==0,"mklink junction failed");
+            Assert(!SharedDriveMountPolicy.HasReparsePointInHierarchy(Path.Combine(realTarget,"status.json")),"clean path flagged as reparse");
+            Assert(SharedDriveMountPolicy.HasReparsePointInHierarchy(Path.Combine(linkDir,"status.json")),"junction child not blocked");
+            return Task.CompletedTask;
+        });
     }
 }
