@@ -1959,19 +1959,35 @@ function Invoke-TaskDiskExpansionDeleteBackup($Data) {
         return @{deletedPath=[string]$bi.path;freedBytes=[long]$bi.fileLength}
     } finally { if($locked){$lock.ReleaseMutex()};$lock.Dispose() }
 }
+function Read-TaskHyperVMemoryLayout($Mem) {
+    if ($null -eq $Mem) { throw 'RESOURCES_READBACK_MISMATCH' }
+    $startupProp = $Mem.PSObject.Properties['Startup']
+    $minProp = $Mem.PSObject.Properties['Minimum']
+    $maxProp = $Mem.PSObject.Properties['Maximum']
+    $startupBytes = if ($null -ne $startupProp -and $null -ne $startupProp.Value) { [long]$startupProp.Value } else { 0L }
+    $minBytes = if ($null -ne $minProp -and $null -ne $minProp.Value) { [long]$minProp.Value } else { 0L }
+    $maxBytes = if ($null -ne $maxProp -and $null -ne $maxProp.Value) { [long]$maxProp.Value } else { 0L }
+    if ($startupBytes -le 0) { throw 'RESOURCES_READBACK_MISMATCH' }
+    return @{
+        startupBytes = $startupBytes
+        minimumBytes = $minBytes
+        maximumBytes = $maxBytes
+        dynamicMemoryEnabled = [bool]$Mem.DynamicMemoryEnabled
+    }
+}
 function Get-TaskHyperVResources($Data) {
     $vm = Target-VM $Data
     $proc = Get-VMProcessor -VM $vm -ErrorAction Stop
-    $mem = Get-VMMemory -VM $vm -ErrorAction Stop
+    $mem = Read-TaskHyperVMemoryLayout (Get-VMMemory -VM $vm -ErrorAction Stop)
     $maxCpu = [Math]::Max(2, [int][Environment]::ProcessorCount)
     return @{
         vmId=[string]$vm.Id
         state=[string]$vm.State
         cpuCount=[int]$proc.Count
-        memoryMb=[int][Math]::Floor([long]$mem.StartupBytes / 1MB)
-        dynamicMemoryEnabled=[bool]$mem.DynamicMemoryEnabled
-        minimumMemoryMb=[int][Math]::Ceiling([long]$mem.MinimumBytes / 1MB)
-        maximumMemoryMb=[int][Math]::Floor([long]$mem.MaximumBytes / 1MB)
+        memoryMb=[int][Math]::Floor($mem.startupBytes / 1MB)
+        dynamicMemoryEnabled=[bool]$mem.dynamicMemoryEnabled
+        minimumMemoryMb=[int][Math]::Ceiling($mem.minimumBytes / 1MB)
+        maximumMemoryMb=[int][Math]::Floor($mem.maximumBytes / 1MB)
         minCpu=2
         maxCpu=$maxCpu
         minMemoryMb=4096
@@ -1998,13 +2014,13 @@ function Set-TaskHyperVResources($Data) {
             throw 'RESOURCES_INVALID_RANGE'
         }
         $oldProc = Get-VMProcessor -VM $vm -ErrorAction Stop
-        $oldMem = Get-VMMemory -VM $vm -ErrorAction Stop
+        $oldMem = Read-TaskHyperVMemoryLayout (Get-VMMemory -VM $vm -ErrorAction Stop)
         $oldCpu = [int]$oldProc.Count
-        $oldStartupBytes = [long]$oldMem.StartupBytes
+        $oldStartupBytes = [long]$oldMem.startupBytes
         $oldMemoryMb = [int][Math]::Floor($oldStartupBytes / 1MB)
-        $oldDyn = [bool]$oldMem.DynamicMemoryEnabled
-        $oldMinBytes = [long]$oldMem.MinimumBytes
-        $oldMaxBytes = [long]$oldMem.MaximumBytes
+        $oldDyn = [bool]$oldMem.dynamicMemoryEnabled
+        $oldMinBytes = [long]$oldMem.minimumBytes
+        $oldMaxBytes = [long]$oldMem.maximumBytes
         $targetBytes = [long]$targetMemoryMb * 1MB
         if($oldDyn -and ($targetBytes -lt $oldMinBytes -or $targetBytes -gt $oldMaxBytes)){
             throw 'RESOURCES_DYNAMIC_RANGE'
@@ -2022,8 +2038,8 @@ function Set-TaskHyperVResources($Data) {
             }
             $rbVm = Get-VM -Id $vm.Id -ErrorAction Stop
             $rbProc = Get-VMProcessor -VM $rbVm -ErrorAction Stop
-            $rbMem = Get-VMMemory -VM $rbVm -ErrorAction Stop
-            if([int]$rbProc.Count -ne $targetCpu -or [long]$rbMem.StartupBytes -ne $targetBytes -or [bool]$rbMem.DynamicMemoryEnabled -ne $oldDyn){
+            $rbMem = Read-TaskHyperVMemoryLayout (Get-VMMemory -VM $rbVm -ErrorAction Stop)
+            if([int]$rbProc.Count -ne $targetCpu -or [long]$rbMem.startupBytes -ne $targetBytes -or [bool]$rbMem.dynamicMemoryEnabled -ne $oldDyn){
                 throw 'RESOURCES_READBACK_MISMATCH'
             }
             return @{
@@ -2035,10 +2051,10 @@ function Set-TaskHyperVResources($Data) {
                 previousCpuCount=$oldCpu
                 previousMemoryMb=$oldMemoryMb
                 cpuCount=[int]$rbProc.Count
-                memoryMb=[int][Math]::Floor([long]$rbMem.StartupBytes / 1MB)
-                dynamicMemoryEnabled=[bool]$rbMem.DynamicMemoryEnabled
-                minimumMemoryMb=[int][Math]::Ceiling([long]$rbMem.MinimumBytes / 1MB)
-                maximumMemoryMb=[int][Math]::Floor([long]$rbMem.MaximumBytes / 1MB)
+                memoryMb=[int][Math]::Floor($rbMem.startupBytes / 1MB)
+                dynamicMemoryEnabled=[bool]$rbMem.dynamicMemoryEnabled
+                minimumMemoryMb=[int][Math]::Ceiling($rbMem.minimumBytes / 1MB)
+                maximumMemoryMb=[int][Math]::Floor($rbMem.maximumBytes / 1MB)
             }
         } catch {
             $errCode = if($_.Exception.Message -eq 'RESOURCES_READBACK_MISMATCH'){'RESOURCES_READBACK_MISMATCH'}else{'RESOURCES_WRITE_FAILED'}
@@ -2055,13 +2071,13 @@ function Set-TaskHyperVResources($Data) {
                 $rbVm = Get-VM -Id $vm.Id -ErrorAction Stop
                 $actualState = [string]$rbVm.State
                 $rbProc = Get-VMProcessor -VM $rbVm -ErrorAction Stop
-                $rbMem = Get-VMMemory -VM $rbVm -ErrorAction Stop
+                $rbMem = Read-TaskHyperVMemoryLayout (Get-VMMemory -VM $rbVm -ErrorAction Stop)
                 $actualCpu = [int]$rbProc.Count
-                $actualMemoryMb = [int][Math]::Floor([long]$rbMem.StartupBytes / 1MB)
-                $actualDyn = [bool]$rbMem.DynamicMemoryEnabled
-                $actualMinMb = [int][Math]::Ceiling([long]$rbMem.MinimumBytes / 1MB)
-                $actualMaxMb = [int][Math]::Floor([long]$rbMem.MaximumBytes / 1MB)
-                $rbOk = ($actualCpu -eq $oldCpu -and [long]$rbMem.StartupBytes -eq $oldStartupBytes -and $actualDyn -eq $oldDyn)
+                $actualMemoryMb = [int][Math]::Floor($rbMem.startupBytes / 1MB)
+                $actualDyn = [bool]$rbMem.dynamicMemoryEnabled
+                $actualMinMb = [int][Math]::Ceiling($rbMem.minimumBytes / 1MB)
+                $actualMaxMb = [int][Math]::Floor($rbMem.maximumBytes / 1MB)
+                $rbOk = ($actualCpu -eq $oldCpu -and [long]$rbMem.startupBytes -eq $oldStartupBytes -and $actualDyn -eq $oldDyn)
             } catch {
                 $rbOk = $false
             }

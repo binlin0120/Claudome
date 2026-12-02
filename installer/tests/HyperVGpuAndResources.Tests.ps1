@@ -7,7 +7,7 @@ if ($errors.Count) { throw "HyperVWorker.ps1 parse errors: $($errors | Out-Strin
 $fnNames = @(
     'Assert-LocalPath', 'Target-VM', 'Get-TaskGpuEvaluation', 'Get-TaskGpuDevice',
     'Get-TaskGpuMarkerPath', 'Read-TaskGpuMarker', 'Get-TaskGpuStatus', 'Set-TaskGpuPartition',
-    'Get-TaskHyperVResources', 'Set-TaskHyperVResources', 'Format-HyperVErrorResponse'
+    'Read-TaskHyperVMemoryLayout', 'Get-TaskHyperVResources', 'Set-TaskHyperVResources', 'Format-HyperVErrorResponse'
 )
 foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $fnNames }, $true)) {
     . ([scriptblock]::Create($fn.Extent.Text))
@@ -103,12 +103,13 @@ try {
     }
     function Get-VMMemory {
         param($VM, $ErrorAction)
+        # Match real Hyper-V VMMemory property names: Startup / Minimum / Maximum (NOT StartupBytes!).
         $bytes = if ($script:readbackWrongMem -and $script:setMemCalls -eq 1) { 12288MB } else { $script:startupBytes }
         return [pscustomobject]@{
-            StartupBytes = $bytes
+            Startup = $bytes
             DynamicMemoryEnabled = $script:dynEnabled
-            MinimumBytes = $script:minBytes
-            MaximumBytes = $script:maxBytes
+            Minimum = $script:minBytes
+            Maximum = $script:maxBytes
         }
     }
     function Set-VMProcessor {
@@ -236,6 +237,9 @@ try {
         $script:vm.State = 'Off'; $script:cpuCount = 4; $script:startupBytes = 8192MB; $script:dynEnabled = $true; $script:minBytes = 4096MB; $script:maxBytes = 16384MB
         $res = Get-TaskHyperVResources $script:d
         Assert ($res.vmId -eq [string]$script:vm.Id -and $res.state -eq 'Off' -and $res.cpuCount -eq 4 -and $res.memoryMb -eq 8192 -and $res.dynamicMemoryEnabled -and $res.minimumMemoryMb -eq 4096 -and $res.maximumMemoryMb -eq 16384 -and $res.minCpu -eq 2 -and $res.minMemoryMb -eq 4096 -and $res.maxMemoryMb -eq 32768) 'inspect returned mismatched Hyper-V resources'
+        # Missing/zero Startup property must reject with RESOURCES_READBACK_MISMATCH (never silently return 0 MB!).
+        $script:startupBytes = 0L
+        Reject 'RESOURCES_READBACK_MISMATCH' { Get-TaskHyperVResources $script:d }
     }
 
     Check 'resources-non-off-blocks-write-for-running-and-saved' {
