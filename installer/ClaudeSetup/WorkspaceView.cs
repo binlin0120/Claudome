@@ -538,7 +538,7 @@ public sealed partial class SetupWindow
             };
             hyperVRdpHost.Disconnected += (expected, code, desc) =>
             {
-                if (expected || closingDesktop || shuttingDownVm) return;
+                if (expected || closingDesktop || shuttingDownVm || changingAudioRedirection) return;
                 if (hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp)
                 {
                     var droppedEnhanced = hyperVRdpHost.LastDisconnectedWasEnhanced;
@@ -602,7 +602,7 @@ public sealed partial class SetupWindow
                 };
                 desktopTimer.Tick += async (_, _) => {
                     UpdateDesktopGuide();
-                    if (shuttingDownVm || changingGpuSharing || diskExpansionActive) return;
+                    if (shuttingDownVm || changingGpuSharing || diskExpansionActive || changingAudioRedirection || handlingEnhancedDrop) return;
                     if (hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp && hyperVRdpHost?.IsConnected == true)
                         return;
                     if (hyperVDesktopMode == HyperVDesktopMode.StandaloneRdp && standaloneRdpWindow?.IsVisible == true)
@@ -1119,7 +1119,7 @@ public sealed partial class SetupWindow
 
     private async Task ConnectDesktop(bool requested = false, bool renewHyperVRdp = false, bool allowEnhancedAudio = true)
     {
-        if(!taskSavingEnabled||closingDesktop||shuttingDownVm||changingGpuSharing||diskExpansionActive||connectingConsole||desktopConnectionPolicy.Suspended||(!requested&&(taskFaulted||enteringWorkspace))||section!=7)return;
+        if(!taskSavingEnabled||closingDesktop||shuttingDownVm||changingGpuSharing||diskExpansionActive||connectingConsole||desktopConnectionPolicy.Suspended||(!requested&&(taskFaulted||enteringWorkspace||changingAudioRedirection||handlingEnhancedDrop))||section!=7)return;
         if(consoleHost is null||string.IsNullOrEmpty(state.VmId))return;
         if (!renewHyperVRdp && hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp && hyperVRdpHost?.IsConnected == true &&
             string.Equals(hyperVRdpHost.ConnectedVmId, state.VmId, StringComparison.OrdinalIgnoreCase))
@@ -2893,6 +2893,7 @@ public sealed partial class SetupWindow
         {
             var credentials = GpuCredentialsFor(original);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            var wasEmbedded = surface == HyperVAudioSessionSurface.EmbeddedRdp;
             var wasStandalone = surface == HyperVAudioSessionSurface.StandaloneRdp;
             var hadActiveEnhanced =
                 (hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp && hyperVRdpHost?.IsEnhancedAudioActive == true) ||
@@ -2902,7 +2903,7 @@ public sealed partial class SetupWindow
 
             async Task<bool> DisconnectActiveSessionAsync()
             {
-                if (hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp && hyperVRdpHost is not null)
+                if ((wasEmbedded || hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp) && hyperVRdpHost is not null)
                     return await hyperVRdpHost.DisconnectAndWaitAsync(TimeSpan.FromSeconds(3));
                 if (hyperVDesktopMode == HyperVDesktopMode.StandaloneRdp && standaloneRdpWindow is { } standalone)
                 {
@@ -2920,7 +2921,7 @@ public sealed partial class SetupWindow
             async Task<AudioReconnectOutcome> ReconnectWithTargetAsync(bool targetAudio, bool targetMic)
             {
                 PersistHyperVAudioState(original, targetAudio, targetMic, pendingSync: original.AudioPolicyPendingSync);
-                if (hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp && hyperVRdpHost is not null)
+                if ((wasEmbedded || hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp) && hyperVRdpHost is not null)
                 {
                     SetDesktopConnectionStatus("正在重连桌面以应用音频/麦克风设置…");
                     await ConnectDesktop(requested: true, renewHyperVRdp: true);
@@ -2966,6 +2967,8 @@ public sealed partial class SetupWindow
         finally
         {
             changingAudioRedirection = false;
+            if (hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp && hyperVRdpHost?.IsConnected != true)
+                hyperVDesktopMode = HyperVDesktopMode.None;
             UpdateHyperVAudioControls();
             UpdateDesktopActivity();
         }
