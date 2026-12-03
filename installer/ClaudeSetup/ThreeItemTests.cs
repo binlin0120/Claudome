@@ -236,8 +236,22 @@ internal static class ThreeItemTests
             {
                 calls.Add((attempt, to, wake));
                 return Task.FromResult(attempt >= 1 ? HyperVGuestStatus.Ready : HyperVGuestStatus.SessionUnavailable);
-            }, null, TimeSpan.FromSeconds(5), CancellationToken.None, TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(1));
-            Assert(calls.Count == 2 && calls[0] == (0, 5000, false) && calls[1] == (1, 12000, true), "unexpected wake progression");
+            }, null, TimeSpan.FromSeconds(5), CancellationToken.None, TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(1), TimeSpan.Zero);
+            Assert(calls.Count == 2 && calls[0] == (0, 10000, false) && calls[1] == (1, 12000, true), "unexpected wake progression");
+
+            // Fast-skip probes (<fastSkipThreshold, simulating Heartbeat=NoContact) must NOT trigger premature WinRM wake.
+            var skipCalls = new List<(int Attempt, int TimeoutMs, bool WakeWinRm)>();
+            await Deployment.WaitForHyperVGuestReadyAsync(async (attempt, to, wake, ct) =>
+            {
+                skipCalls.Add((attempt, to, wake));
+                if (attempt == 2) await Task.Delay(35, ct);
+                return attempt >= 3 ? HyperVGuestStatus.Ready : HyperVGuestStatus.SessionUnavailable;
+            }, null, TimeSpan.FromSeconds(5), CancellationToken.None, TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(25));
+            Assert(skipCalls.Count == 4 &&
+                   skipCalls[0] == (0, 10000, false) &&
+                   skipCalls[1] == (1, 10000, false) &&
+                   skipCalls[2] == (2, 10000, false) &&
+                   skipCalls[3] == (3, 12000, true), "fast-skip Heartbeat probes prematurely triggered WinRM wake");
 
             var authFailed = false;
             try
@@ -272,10 +286,11 @@ internal static class ThreeItemTests
         {
             var attempts = 0;
             var loginCallbacks = 0;
+            var loginHandoff = new UserAction("先登录虚拟机 Windows 桌面", ["登录虚拟机后继续"], "guest-login");
             var result = await Deployment.WaitForHyperVLoginAsync(() =>
             {
                 attempts++;
-                if (attempts < 2) throw new SetupException("需要登录来宾系统（GUEST_LOGIN_REQUIRED）");
+                if (attempts < 2) throw new HandoffException(loginHandoff);
                 return Task.FromResult("ok");
             }, () => { loginCallbacks++; return Task.CompletedTask; }, TimeSpan.FromSeconds(2), CancellationToken.None, TimeSpan.FromMilliseconds(1));
             Assert(result == "ok" && attempts == 2 && loginCallbacks == 1, "unlogged-in login wait did not retry cleanly");
@@ -287,7 +302,7 @@ internal static class ThreeItemTests
                 await Deployment.WaitForHyperVLoginAsync(() =>
                 {
                     cts.Cancel();
-                    throw new SetupException("GUEST_LOGIN_REQUIRED");
+                    throw new HandoffException(loginHandoff);
                 }, () => Task.CompletedTask, TimeSpan.FromSeconds(5), cts.Token, TimeSpan.FromMilliseconds(1));
             }
             catch (OperationCanceledException) { cancelCaught = true; }
@@ -314,6 +329,64 @@ internal static class ThreeItemTests
             var init = Catalog.EmbeddedText("HyperVInitialize.ps1");
             Assert(init.Contains("DelayedAutoStart") && init.Contains("sc.exe config WinRM start= auto") &&
                    init.Contains("IP:127.0.0.1") && init.Contains("IP:::1"), "WinRM loopback or non-delayed startup missing");
+            return Task.CompletedTask;
+        });
+        await check("hyperv-audio-mic-profiles-defaults-and-16by9-geometry", () =>
+        {
+            var opts = new SetupOptions { PlatformId = "hyperv" };
+            Assert(!opts.AutoLogonGuest && !opts.AudioPlaybackEnabled && !opts.MicrophoneEnabled && !opts.NeedsHyperVEnhancedAudioSession,
+                "new autologon/audio/mic options must default off with Basic Session default");
+
+            var vmId = "355f1237-3035-4b66-ae62-d1366ee17f56";
+            var basic = HyperVRdpConnectionProfile.CreateVerifiedBasic(vmId);
+            Assert(!basic.EnhancedMode && basic.Pcb == vmId && basic.AudioRedirectionMode == 2 && !basic.AudioCaptureRedirectionMode,
+                "Basic profile altered");
+
+            var playbackOnly = HyperVRdpConnectionProfile.CreateVerifiedEnhancedAudio(vmId, audioPlayback: true, audioCapture: false);
+            Assert(playbackOnly.EnhancedMode && playbackOnly.Pcb == vmId + ";EnhancedMode=1" &&
+                   playbackOnly.AudioRedirectionMode == 0 && !playbackOnly.AudioCaptureRedirectionMode &&
+                   !playbackOnly.RedirectDrives && !playbackOnly.RedirectPrinters && !playbackOnly.RedirectPorts &&
+                   !playbackOnly.RedirectSmartCards && !playbackOnly.RedirectPosDevices && !playbackOnly.RedirectDevices &&
+                   !playbackOnly.RedirectDynamicDevices && !playbackOnly.RedirectDynamicDrives && !playbackOnly.RedirectClipboard &&
+                   playbackOnly.DisableCredentialsDelegation && playbackOnly.SmartSizing,
+                "Playback-only Enhanced Audio profile leaked non-audio redirection");
+
+            var micOnly = HyperVRdpConnectionProfile.CreateVerifiedEnhancedAudio(vmId, audioPlayback: false, audioCapture: true);
+            Assert(micOnly.EnhancedMode && micOnly.AudioRedirectionMode == 2 && micOnly.AudioCaptureRedirectionMode && !micOnly.RedirectDrives,
+                "Mic-only profile did not keep playback independent");
+
+            var bothOff = HyperVRdpConnectionProfile.CreateVerifiedEnhancedAudio(vmId, audioPlayback: false, audioCapture: false);
+            Assert(!bothOff.EnhancedMode && bothOff.Pcb == vmId && bothOff.AudioRedirectionMode == 2 && !bothOff.AudioCaptureRedirectionMode,
+                "Disabling both audio and mic did not fall back to Basic profile");
+
+            var fit = HyperVRdpDisplayGeometry.ComputeForSource(1280, 720, 1920, 1080);
+            Assert(fit.IsSource16By9 && Math.Abs(fit.Bounds.Width / fit.Bounds.Height - 16.0 / 9.0) < 0.02, "16:9 scaling broken");
+
+            var ext17Msg = HyperVRdpConsoleHost.DescribeEnhancedAudioFallback(3, "ext=17:session ended");
+            Assert(ext17Msg.Contains("ext=17") && ext17Msg.Contains("共享 GPU"), "ext=17 GPU-P conflict diagnostic missing");
+            var genericMsg = HyperVRdpConsoleHost.DescribeEnhancedAudioFallback(2308, "ext=7:closed");
+            Assert(genericMsg.Contains("已自动回退基础会话") && !genericMsg.Contains("ext=17"), "generic fallback message wrong");
+            return Task.CompletedTask;
+        });
+        await check("hyperv-admx-audio-policy-and-lsa-autologon-invariants", () =>
+        {
+            var clipPolicy = Catalog.EmbeddedText("HyperVClipboardPolicy.ps1");
+            Assert(clipPolicy.Contains("AllowAudioPlayback") && clipPolicy.Contains("AllowAudioCapture") &&
+                   clipPolicy.Contains("fDisableCam = [int](-not $AllowAudioPlayback)") &&
+                   clipPolicy.Contains("fDisableAudioCapture = [int](-not $AllowAudioCapture)") &&
+                   clipPolicy.Contains("fDisableCameraRedir = 1") && clipPolicy.Contains("fDisableCdm = 1"),
+                "HyperVClipboardPolicy.ps1 missing unified TerminalServer.admx keys");
+
+            var integrations = Catalog.EmbeddedText("Integrations.ps1");
+            Assert(integrations.Contains("AllowAudioPlayback") && integrations.Contains("AllowAudioCapture") &&
+                   integrations.Contains("fDisableCam=") && integrations.Contains("fDisableCameraRedir=1"),
+                "Integrations.ps1 missing unified redirection policy");
+
+            var worker = Catalog.EmbeddedText("HyperVWorker.ps1");
+            Assert(worker.Contains("'set-audio-policy'") && worker.Contains("fDisableCameraRedir=1") &&
+                   worker.Contains("'set-autologon'") && worker.Contains("LsaStorePrivateData") &&
+                   worker.Contains("Remove-ItemProperty -Path $winlogon -Name DefaultPassword"),
+                "HyperVWorker.ps1 missing audio policy or LSA autologon guarantees");
             return Task.CompletedTask;
         });
     }

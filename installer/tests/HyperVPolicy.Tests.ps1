@@ -7,7 +7,7 @@ $ErrorActionPreference='Stop'
 $worker=Join-Path $PSScriptRoot '..\ClaudeSetup\Guest\HyperVWorker.ps1'
 $tokens=$null;$errors=$null;$ast=[Management.Automation.Language.Parser]::ParseFile($worker,[ref]$tokens,[ref]$errors)
 if($errors.Count){throw 'PRODUCTION_PARSE_FAILED'}
-$names=@('Invoke-ConsolePolicyLock','Console-Owner','Use-BasicConsolePolicy','Guard-Console','Verify-Console','Restore-Console','Assert-NoNetworkAdapter','Disable-HostMetadata','Bus-ServicePath','Verify-BusService','Test-VMKeyProtectorPresent','Enable-TaskVirtualTpm','Assert-LocalPath','Test-OwnedVmMarker','Save-OwnedVmMarker','Resolve-OrCreateTaskVm','Assert-InstallDiskPath','Assert-InstallDrives','Test-WindowsDiskCapacity','Confirm-WindowsDisk','Resolve-AttachedVhdChain','Get-WindowsInstallDiagnostics','Get-WindowsInstallProbe','Disable-TaskVmAutomaticCheckpoints','New-HyperVUnattendXml','Reset-HyperVRequestDiagnostics','Save-HyperVErrorContext','Format-HyperVErrorResponse')
+$names=@('Invoke-ConsolePolicyLock','Console-Owner','Use-BasicConsolePolicy','Get-ConsoleAggregatedEnhancedTarget','Guard-Console','Verify-Console','Restore-Console','Assert-NoNetworkAdapter','Disable-HostMetadata','Bus-ServicePath','Verify-BusService','Test-VMKeyProtectorPresent','Enable-TaskVirtualTpm','Assert-LocalPath','Test-OwnedVmMarker','Save-OwnedVmMarker','Resolve-OrCreateTaskVm','Assert-InstallDiskPath','Assert-InstallDrives','Test-WindowsDiskCapacity','Confirm-WindowsDisk','Resolve-AttachedVhdChain','Get-WindowsInstallDiagnostics','Get-WindowsInstallProbe','Disable-TaskVmAutomaticCheckpoints','New-HyperVUnattendXml','Reset-HyperVRequestDiagnostics','Save-HyperVErrorContext','Format-HyperVErrorResponse')
 foreach($name in $names){$definition=$ast.FindAll({param($a)$a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name},$true) | Select-Object -First 1;if(-not $definition){throw 'FUNCTION_MISSING'};Invoke-Expression -Command $definition.Extent.Text}
 $script:store=@{};$script:policyEnabled=$true;$script:nicCount=0;$script:metadataEnabled=$true;$script:changes=0
 $script:o=[pscustomobject]@{WorkspaceId='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';HyperVBasicConsoleConfirmed=$false}
@@ -70,6 +70,55 @@ Check 'shared-clipboard-mode-allows-enhanced-session-without-consent-stop' {
     } finally {
         $script:o=$savedO
         $script:policyEnabled=$true
+    }
+}
+Check 'two-vm-interleaving-audio-and-basic-aggregates-and-restores-original' {
+    $savedO=$script:o
+    try {
+        $script:policyEnabled=$false
+        $script:store.Clear()
+        # VM1 enables Audio Playback (needs Enhanced Session)
+        $script:o=[pscustomobject]@{WorkspaceId='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';HyperVBasicConsoleConfirmed=$false;SharedClipboardEnabled=$false;AudioPlaybackEnabled=$true;MicrophoneEnabled=$false}
+        Guard-Console $first
+        Verify-Console $first
+        Assert-Case ($script:policyEnabled)
+        # VM2 uses Basic Session (no peripherals) while VM1 is still active: host Enhanced Session MUST remain true for VM1
+        $script:o=[pscustomobject]@{WorkspaceId='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';HyperVBasicConsoleConfirmed=$true;SharedClipboardEnabled=$false;AudioPlaybackEnabled=$false;MicrophoneEnabled=$false}
+        Guard-Console $second
+        Verify-Console $second
+        Assert-Case ($script:policyEnabled)
+        # VM1 shuts down & restores console: remaining VM2 only needs Basic, so host tightens to false while keeping policy root
+        $script:o=[pscustomobject]@{WorkspaceId='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';HyperVBasicConsoleConfirmed=$false;SharedClipboardEnabled=$false;AudioPlaybackEnabled=$true;MicrophoneEnabled=$false}
+        $r1=Restore-Console $first
+        Assert-Case ($r1 -eq 'kept-for-other-environments' -and -not $script:policyEnabled)
+        # VM2 verifies under Basic and then shuts down, restoring recorded OriginalEnabled (false) and deleting policy root
+        $script:o=[pscustomobject]@{WorkspaceId='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';HyperVBasicConsoleConfirmed=$true;SharedClipboardEnabled=$false;AudioPlaybackEnabled=$false;MicrophoneEnabled=$false}
+        Verify-Console $second
+        $r2=Restore-Console $second
+        Assert-Case ($r2 -eq 'restored' -and -not $script:policyEnabled -and -not $script:store.ContainsKey('HKLM:\SOFTWARE\Claudome\HyperVConsolePolicy'))
+    } finally {
+        $script:o=$savedO
+        $script:policyEnabled=$true
+        $script:store.Clear()
+    }
+}
+Check 'two-vm-last-enhanced-consumer-restores-original-true' {
+    $savedO=$script:o
+    try {
+        $script:policyEnabled=$true
+        $script:store.Clear()
+        $script:o=[pscustomobject]@{WorkspaceId='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';HyperVBasicConsoleConfirmed=$false;SharedClipboardEnabled=$false;AudioPlaybackEnabled=$true;MicrophoneEnabled=$false}
+        Guard-Console $first
+        $script:o=[pscustomobject]@{WorkspaceId='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';HyperVBasicConsoleConfirmed=$false;SharedClipboardEnabled=$false;AudioPlaybackEnabled=$false;MicrophoneEnabled=$true}
+        Guard-Console $second
+        $script:o=[pscustomobject]@{WorkspaceId='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';HyperVBasicConsoleConfirmed=$false;SharedClipboardEnabled=$false;AudioPlaybackEnabled=$true;MicrophoneEnabled=$false}
+        Assert-Case ((Restore-Console $first) -eq 'kept-for-other-environments' -and $script:policyEnabled)
+        $script:o=[pscustomobject]@{WorkspaceId='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';HyperVBasicConsoleConfirmed=$false;SharedClipboardEnabled=$false;AudioPlaybackEnabled=$false;MicrophoneEnabled=$true}
+        Assert-Case ((Restore-Console $second) -eq 'restored' -and $script:policyEnabled -and -not $script:store.ContainsKey('HKLM:\SOFTWARE\Claudome\HyperVConsolePolicy'))
+    } finally {
+        $script:o=$savedO
+        $script:policyEnabled=$true
+        $script:store.Clear()
     }
 }
 Check 'zero-nic-rejects-any-additional-adapter' {
@@ -246,11 +295,12 @@ Check 'clipboard-worker-returns-host-readback-from-inside-lock' {
     $savedO = $script:o
     $script:o = [pscustomobject]@{WorkspaceId='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';HyperVBasicConsoleConfirmed=$false;SharedClipboardEnabled=$true}
     $script:policyEnabled = $false
-    $script:transportType = 'VMBus'
+    $script:transportType = 'HvSocket'
     $script:shutdownTarget = $first
     function Get-VM([guid]$Id) { Assert-Case ($Id -eq $first.Id); [pscustomobject]@{EnhancedSessionTransportType=$script:transportType} }
     function Set-VM($VM, [string]$EnhancedSessionTransportType) {
-        Assert-Case ($VM.Id -eq $first.Id -and $EnhancedSessionTransportType -eq 'HvSocket')
+        # Windows 10/11 guests require VMBus Enhanced Session transport so EnhancedSessionModeState reaches Available (2).
+        Assert-Case ($VM.Id -eq $first.Id -and $EnhancedSessionTransportType -eq 'VMBus')
         $script:transportType = $EnhancedSessionTransportType
     }
     try {
@@ -270,12 +320,13 @@ Check 'clipboard-guest-script-stops-sync-and-verifies-policy-with-read-only-refr
     $script:clipboardFixtureRunning = $true
     $script:clipboardFixturePolicy = @{}
     function Test-Path([string]$LiteralPath) { $true }
-    function New-ItemProperty([string]$LiteralPath,[string]$Name,[string]$PropertyType,$Value,[switch]$Force) {
+    function New-ItemProperty([Alias('Path')][string]$LiteralPath,[string]$Name,[string]$PropertyType,$Value,[switch]$Force) {
         Assert-Case ($LiteralPath -like 'HKLM:\*\Terminal Services' -and $PropertyType -eq 'DWord')
         $script:clipboardFixturePolicy[$Name] = $Value
         $script:clipboardFixtureWrites++
     }
     function Get-ItemProperty([string]$LiteralPath) { [pscustomobject]$script:clipboardFixturePolicy }
+    function Get-Service([string]$Name,$ErrorAction) { [pscustomobject]@{Name=$Name;Status='Running'} }
     function Get-Process([string]$Name,$ErrorAction) {
         Assert-Case ($Name -eq 'rdpclip')
         if ($script:clipboardFixtureRunning) { [pscustomobject]@{Name=$Name} }
@@ -286,14 +337,18 @@ Check 'clipboard-guest-script-stops-sync-and-verifies-policy-with-read-only-refr
     }
 
     Assert-Case ((& $guestScript -Mode Disable) -ceq 'CLIP_POLICY_OK')
-    Assert-Case ($script:clipboardFixturePolicy.fDisableClip -eq 1 -and -not $script:clipboardFixtureRunning)
+    Assert-Case ($script:clipboardFixturePolicy.fDisableClip -eq 1 -and $script:clipboardFixturePolicy.fDisableCam -eq 1 -and $script:clipboardFixturePolicy.fDisableAudioCapture -eq 1 -and $script:clipboardFixturePolicy.fDisableCameraRedir -eq 1 -and -not $script:clipboardFixtureRunning)
     Assert-Case ((& $guestScript -Mode ReadEnabled) -ceq 'CLIP_POLICY_MISMATCH')
-    Assert-Case ($script:clipboardFixtureWrites -eq 8)
+    Assert-Case ($script:clipboardFixtureWrites -eq 9)
     Assert-Case ((& $guestScript -Mode Enable) -ceq 'CLIP_POLICY_OK')
     Assert-Case ((& $guestScript -Mode ReadEnabled) -ceq 'CLIP_POLICY_OK')
     $script:clipboardFixturePolicy['fDisableCdm'] = 0
     Assert-Case ((& $guestScript -Mode ReadEnabled) -ceq 'CLIP_POLICY_MISMATCH')
-    Assert-Case ($script:clipboardFixtureWrites -eq 16)
+    Assert-Case ($script:clipboardFixtureWrites -eq 18)
+    Assert-Case ((& $guestScript -Mode Enable -AllowAudioPlayback) -ceq 'CLIP_POLICY_OK')
+    Assert-Case ($script:clipboardFixturePolicy.fDisableCam -eq 0 -and $script:clipboardFixturePolicy.fDisableAudioCapture -eq 1 -and $script:clipboardFixturePolicy.fDisableCameraRedir -eq 1 -and $script:clipboardFixturePolicy.fDisableCdm -eq 1)
+    Assert-Case ((& $guestScript -Mode Enable -AllowAudioPlayback -AllowAudioCapture) -ceq 'CLIP_POLICY_OK')
+    Assert-Case ($script:clipboardFixturePolicy.fDisableCam -eq 0 -and $script:clipboardFixturePolicy.fDisableAudioCapture -eq 0 -and $script:clipboardFixturePolicy.fDisableCameraRedir -eq 1)
 }
 Check 'hyperv-windows-install-probe-distinguishes-empty-ready-and-needs-recovery' {
     $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('hv-probe-' + [guid]::NewGuid().ToString('N'))

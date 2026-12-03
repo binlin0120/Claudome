@@ -168,10 +168,14 @@ public sealed partial class SetupWindow
             {
                 desktopConnectionPolicy.ResumeExplicitly();
                 autoConnectDesktop = true;
-                await ConnectDesktop(requested: true);
+                var needEnhancedAudioUpgrade = state.Options.NeedsHyperVEnhancedAudioSession &&
+                    hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp &&
+                    hyperVRdpHost?.IsEnhancedAudioActive != true;
+                await ConnectDesktop(requested: true, renewHyperVRdp: needEnhancedAudioUpgrade);
                 if (hyperVDesktopMode is HyperVDesktopMode.EmbeddedRdp or HyperVDesktopMode.StandaloneRdp &&
                     !string.IsNullOrEmpty(state.VmId))
                     StartHyperVDirectClipboardSync(state.VmId);
+                UpdateHyperVAudioControls();
                 if (!string.IsNullOrEmpty(dailyNetworkError))
                 {
                     SetDesktopConnectionStatus(dailyNetworkError);
@@ -196,7 +200,7 @@ public sealed partial class SetupWindow
     {
         token.ThrowIfCancellationRequested();
         return state.Options.PlatformId == "hyperv" && state.Completed.Contains("guest-ready")
-            ? ConnectDesktop(requested: true) : Task.CompletedTask;
+            ? ConnectDesktop(requested: true, allowEnhancedAudio: false) : Task.CompletedTask;
     }
 
     private string DailyReadyMessage(bool browserOpened) =>
@@ -296,26 +300,33 @@ public sealed partial class Deployment
         TimeSpan timeout,
         CancellationToken token,
         TimeSpan? fastDelay = null,
-        TimeSpan? normalDelay = null)
+        TimeSpan? normalDelay = null,
+        TimeSpan? fastSkipThreshold = null)
     {
         var deadline = DateTime.UtcNow + timeout;
         var shortWait = fastDelay ?? TimeSpan.FromMilliseconds(500);
         var stdWait = normalDelay ?? TimeSpan.FromSeconds(1);
+        var skipThreshold = fastSkipThreshold ?? TimeSpan.FromMilliseconds(800);
+        var realProbeAttempts = 0;
         for (var attempt = 0; ; attempt++)
         {
             token.ThrowIfCancellationRequested();
-            var probeTimeoutMs = attempt == 0 ? 5000 : attempt == 1 ? 12000 : 8000;
-            var wakeWinRm = attempt == 1 || (attempt > 1 && attempt % 2 == 1);
+            // Do not count <800ms Heartbeat=NoContact fast-skips toward WinRM wake scheduling:
+            // always give PowerShell.7 one direct shot after Heartbeat turns Ok, then wake on the 2nd real probe.
+            var probeTimeoutMs = realProbeAttempts == 0 ? 10000 : realProbeAttempts == 1 ? 12000 : 8000;
+            var wakeWinRm = realProbeAttempts == 1 || (realProbeAttempts > 1 && realProbeAttempts % 2 == 1);
             var callSw = System.Diagnostics.Stopwatch.StartNew();
             var guest = await probe(attempt, probeTimeoutMs, wakeWinRm, token);
             if (guest == HyperVGuestStatus.Ready) return;
             progress?.Invoke("受控通道已建立 · " + HyperV.DescribeGuestStatus(guest));
             if (guest is HyperVGuestStatus.CredentialsRejected or HyperVGuestStatus.AccessDenied)
                 throw new SetupException(HyperV.DescribeGuestStatus(guest));
+            var elapsed = callSw.Elapsed;
+            if (elapsed >= skipThreshold) realProbeAttempts++;
             var remaining = deadline - DateTime.UtcNow;
-            if (remaining <= TimeSpan.Zero || attempt >= 30)
+            if (remaining <= TimeSpan.Zero || attempt >= 120)
                 throw new SetupException("来宾未登录或工具尚未就绪。进入桌面后点「一键连接网络」。");
-            var delay = callSw.ElapsedMilliseconds < 1500 ? shortWait : stdWait;
+            var delay = elapsed.TotalMilliseconds < 1500 ? shortWait : stdWait;
             if (delay > remaining) delay = remaining;
             await Task.Delay(delay, token);
         }
@@ -428,6 +439,34 @@ public sealed partial class Deployment
                 if (!ready) throw new SetupException("来宾未登录或工具尚未就绪。进入桌面后点「一键连接网络」。");
             }
             BootTimingLog.Record(state.Options, "guest_ready_total", readySw.ElapsedMilliseconds, "ready=True");
+            if (backend is HyperV hvPost)
+            {
+                if (state.AutoLogonPendingSync)
+                {
+                    try
+                    {
+                        var autoRes = await BootTimingLog.MeasureAsync(state.Options, "reconcile_autologon",
+                            () => hvPost.SetGuestAutoLogonAsync(state, secrets, state.Options.AutoLogonGuest, token), r => r);
+                        if (autoRes is "autologon-enabled" or "autologon-disabled")
+                        {
+                            state.AutoLogonPendingSync = false;
+                            state.Save();
+                        }
+                    }
+                    catch { }
+                }
+                if (state.Options.AudioPlaybackEnabled || state.Options.MicrophoneEnabled)
+                {
+                    try
+                    {
+                        await BootTimingLog.MeasureAsync(state.Options, "reconcile_audio_policy",
+                            () => hvPost.SetAudioRedirectionPolicyAsync(state, secrets, state.Options.AudioPlaybackEnabled,
+                                state.Options.MicrophoneEnabled, state.Options.SharedClipboardEnabled, token),
+                            r => $"host={r.HostEnhanced};guest={r.GuestApplied}");
+                    }
+                    catch { }
+                }
+            }
             progress?.Invoke("虚拟机已就绪，正在核验来宾出口…");
             bool opened;
             try { opened = await BootTimingLog.MeasureAsync(state.Options, "read_daily_guest", () => ReadDailyGuest(backend, state, secrets, token, networkOnly, loginPending), b => $"browser={b}"); }

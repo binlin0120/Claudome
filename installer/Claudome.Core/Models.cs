@@ -76,6 +76,10 @@ public sealed class SetupOptions
     public bool HyperVBasicConsoleConfirmed { get; set; }
     public bool SharedClipboardEnabled { get; set; } = true;
     public bool DirectClipboardDisabled { get; set; }
+    public bool AutoLogonGuest { get; set; }
+    public bool AudioPlaybackEnabled { get; set; }
+    public bool MicrophoneEnabled { get; set; }
+    public bool NeedsHyperVEnhancedAudioSession => PlatformId == "hyperv" && (AudioPlaybackEnabled || MicrophoneEnabled);
 
     public static bool ShouldForceManualAdsPower(bool isHyperVStandalone, string platformId, string? vmId) =>
         isHyperVStandalone && platformId == "hyperv" && string.IsNullOrEmpty(vmId);
@@ -147,6 +151,7 @@ public sealed class SessionState
     public bool BrowserReopenPassed { get; set; }
     public bool TranslationPassed { get; set; }
     public bool RestartPassed { get; set; }
+    public bool AutoLogonPendingSync { get; set; }
     public List<UserAction> PendingActions { get; set; } = [];
     public void RequireResumeIdentity(SetupOptions requested)
     {

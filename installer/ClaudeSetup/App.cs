@@ -995,6 +995,9 @@ public sealed partial class SetupWindow : Window
         o.HyperVBasicConsoleConfirmed = state.Options.HyperVBasicConsoleConfirmed;
         o.SharedClipboardEnabled = state.Options.SharedClipboardEnabled;
         o.DirectClipboardDisabled = state.Options.DirectClipboardDisabled;
+        o.AutoLogonGuest = state.Options.AutoLogonGuest;
+        o.AudioPlaybackEnabled = state.Options.AudioPlaybackEnabled;
+        o.MicrophoneEnabled = state.Options.MicrophoneEnabled;
         o.ManualCpuConfirmed = !string.IsNullOrEmpty(state.VmId)
             ? state.Options.ManualCpuConfirmed
             : (useCustomVmConfig.IsChecked == true || o.CpuCount != SetupOptions.RecommendedCpuCount(o.PlatformId));

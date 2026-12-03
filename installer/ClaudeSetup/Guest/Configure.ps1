@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 param([Parameter(Mandatory)][string]$PayloadPath)
 $ErrorActionPreference='Stop'
 $progressPreference='SilentlyContinue'
@@ -103,7 +103,9 @@ try {
     . (Join-Path (Split-Path $PayloadPath) 'NetworkAudit.ps1')
     if($payload.platformId -eq 'hyperv'){
         $allowHyperVClipboard=if($null -ne $payload.PSObject.Properties['sharedClipboardEnabled']){[bool]$payload.sharedClipboardEnabled}else{$true}
-        Set-HyperVGuestRedirectionPolicy -AllowClipboard:$allowHyperVClipboard
+        $allowAudioPlayback=if($null -ne $payload.PSObject.Properties['audioPlaybackEnabled']){[bool]$payload.audioPlaybackEnabled}else{$false}
+        $allowAudioCapture=if($null -ne $payload.PSObject.Properties['microphoneEnabled']){[bool]$payload.microphoneEnabled}else{$false}
+        Set-HyperVGuestRedirectionPolicy -AllowClipboard:$allowHyperVClipboard -AllowAudioPlayback:$allowAudioPlayback -AllowAudioCapture:$allowAudioCapture
         $prefW=if($null -ne $payload.PSObject.Properties['preferredDesktopWidth']){[int]$payload.preferredDesktopWidth}else{0}
         $prefH=if($null -ne $payload.PSObject.Properties['preferredDesktopHeight']){[int]$payload.preferredDesktopHeight}else{0}
         $displayInfo=Sync-HyperVGuestDisplayMode $prefW $prefH

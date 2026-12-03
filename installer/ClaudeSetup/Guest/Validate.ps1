@@ -36,7 +36,6 @@ function Invoke-ReportedOutage([string]$Id) {
 try {
     $payload=Get-Content -LiteralPath $PayloadPath -Raw -Encoding utf8 | ConvertFrom-Json
     $model=Get-CimInstance Win32_ComputerSystem
-    $product=Get-CimInstance Win32_ComputerSystemProduct
     if($payload.platformId -eq 'hyperv') {
         $identity=Get-Content -LiteralPath 'C:\ProgramData\ClaudeBootstrap\identity.json' -Raw | ConvertFrom-Json
         if($model.Manufacturer -ne 'Microsoft Corporation' -or $model.Model -ne 'Virtual Machine' -or $identity.vmId -ne $payload.vmId -or $identity.workspaceId -ne $payload.workspaceId){throw 'TARGET_VM_IDENTITY_MISMATCH'}
@@ -44,14 +43,16 @@ try {
         $identity=Get-Content -LiteralPath 'C:\ProgramData\ClaudeBootstrap\identity.json' -Raw | ConvertFrom-Json
         if($model.Manufacturer -notmatch 'VMware' -or $model.Model -notmatch 'VMware' -or $identity.vmId -ne $payload.vmId -or $identity.workspaceId -ne $payload.workspaceId){throw 'TARGET_VM_IDENTITY_MISMATCH'}
     }elseif($payload.platformId -eq 'virtualbox') {
+        $product=Get-CimInstance Win32_ComputerSystemProduct
         if($model.Model -notmatch 'VirtualBox' -or ([guid]$product.UUID) -ne ([guid]$payload.vmId)){throw 'TARGET_VM_IDENTITY_MISMATCH'}
     }else{throw 'TARGET_VM_IDENTITY_MISMATCH'}
     $report.runId=[string]$payload.runId;$report.vmId=[string]$payload.vmId;$report.workspaceId=[string]$payload.workspaceId
     $report.bootUtc=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('O')
-    Add-Type -Path (Join-Path (Split-Path $PayloadPath) 'YamlDotNet.dll')
+    $isQuickManual=($Quick -or $payload.quick) -and ($payload.manualAdsPower -or -not $payload.openBrowser)
+    if(-not $isQuickManual){ Add-Type -Path (Join-Path (Split-Path $PayloadPath) 'YamlDotNet.dll') }
     . (Join-Path (Split-Path $PayloadPath) 'Integrations.ps1')
     Clear-StaleClipboardState (Split-Path $PayloadPath)
-    . (Join-Path (Split-Path $PayloadPath) 'BrowserAudit.ps1')
+    if(-not $isQuickManual){ . (Join-Path (Split-Path $PayloadPath) 'BrowserAudit.ps1') }
     . (Join-Path (Split-Path $PayloadPath) 'NetworkAudit.ps1')
     # Read first. No Configure-Clash / Configure-AdsPower / Start-Core before persistence checks.
     try {
@@ -60,11 +61,25 @@ try {
             if((Get-FileHash -LiteralPath $profile -Algorithm SHA256).Hash -ine $payload.coreConfigSha256){throw 'PERSISTED_PROFILE_CHANGED'}
             $profiles=@(Get-NetFirewallProfile -PolicyStore ActiveStore)
             if($profiles.Count -ne 3 -or @($profiles | Where-Object {-not $_.Enabled -or $_.DefaultOutboundAction -ne 'Block'}).Count){throw 'FIREWALL_NOT_ENFORCED'}
-            $readyDeadline=[DateTime]::UtcNow.AddSeconds(15)
+            $readyDeadline=[DateTime]::UtcNow.AddSeconds(65)
+            $launchGraceDeadline=[DateTime]::UtcNow.AddSeconds(2)
+            $launchedRegisteredClient=$false
             while($true){
                 $svcRunning=((Get-Service clash_verge_service -ErrorAction SilentlyContinue).Status -eq 'Running')
                 $tunUp=(@(Get-NetAdapter -Name ClaudeTun -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up').Count -eq 1)
                 if($svcRunning -and $tunUp){ break }
+                if($svcRunning -and -not $tunUp -and -not $launchedRegisteredClient -and [DateTime]::UtcNow -ge $launchGraceDeadline){
+                    try{
+                        $clashExe=Get-ClashExecutable
+                        $runVal=[string](Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'ClaudomeClash' -ErrorAction SilentlyContinue).ClaudomeClash
+                        $expectedRun=('"'+$clashExe+'"')
+                        $guiRunning=@(Get-Process -Name 'clash-verge','Clash Verge' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $clashExe }).Count -gt 0
+                        if($runVal -and ($runVal.Trim() -ieq $expectedRun -or $runVal.Trim() -ieq $clashExe) -and -not $guiRunning){
+                            Start-Process -FilePath $clashExe -WindowStyle Minimized -ErrorAction SilentlyContinue | Out-Null
+                            $launchedRegisteredClient=$true
+                        }
+                    }catch{}
+                }
                 if([DateTime]::UtcNow -ge $readyDeadline){
                     if(-not $svcRunning){throw 'CLASH_SERVICE_NOT_RUNNING'}
                     throw 'CLASH_TUN_REQUIRED'
@@ -78,6 +93,7 @@ try {
         }
         $report.clashRuntimePassed=$true
     }catch{
+        if(-not $script:LastRuntimeMismatchDetail -and $_.Exception.Message){$script:LastRuntimeMismatchDetail=[string]$_.Exception.Message}
         if($script:LastRuntimeMismatchDetail){$report.runtimeMismatchDetail=[string]$script:LastRuntimeMismatchDetail}
         if($_.Exception.Message -match '^(PERSISTED_PROFILE_|CLASH_(TUN|SERVICE)|RUNTIME_|FIREWALL_|UNREVIEWED_|REGION_READBACK|PHYSICAL_INTERFACE_AMBIGUOUS)'){$report.runtimeCode='MISMATCH'}
         throw

@@ -71,7 +71,7 @@ try{
         }
         if((Get-ScheduledTask -TaskName $task).State -eq 'Running'){$started=$true}
         if(-not $started -and [datetime]::UtcNow -gt $end.AddSeconds(-$timeout+10)){throw 'GUEST_LOGIN_REQUIRED'}
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Milliseconds 200
     }
     throw 'GUEST_COMMAND_FAILED'
 }finally{

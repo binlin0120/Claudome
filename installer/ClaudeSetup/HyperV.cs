@@ -977,7 +977,7 @@ public sealed class HyperV : IVmBackend
             return result.RootElement.GetProperty("value").GetString() ?? "";
     }
     internal static bool IsPendingGuestCopySession(string operation, string? code, JsonElement response) =>
-        operation == "copy-to" && code == "HYPERV_STEP_FAILED" &&
+        operation is "copy-to" or "sync-validation-bundle" or "guest" && code == "HYPERV_STEP_FAILED" &&
         response.TryGetProperty("copyErrorStage", out var stage) && stage.ValueKind == JsonValueKind.String && stage.ValueEquals("session") &&
         response.TryGetProperty("copyErrorCategory", out var category) && category.ValueKind == JsonValueKind.String && category.ValueEquals("OpenError") &&
         response.TryGetProperty("copyErrorHResult", out var error) && error.ValueKind == JsonValueKind.Number &&
@@ -1143,6 +1143,40 @@ public sealed class HyperV : IVmBackend
     internal async Task<HyperVClipboardHostStatus> SetEnhancedSessionClipboard(SessionState s, bool enabled, CancellationToken token) =>
         ParseClipboardHostStatus(await Call(s.Options, "set-clipboard", new { vmId = s.VmId, enabled }, token));
 
+    internal sealed record HyperVAudioHostStatus(bool HostEnhanced, bool HvSocket, bool GuestApplied, bool AudioPlayback, bool Microphone, bool Valid = false);
+
+    internal static HyperVAudioHostStatus ParseAudioHostStatus(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return new(false, false, false, false, false);
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return new(false, false, false, false, false);
+            var hostEnhanced = root.TryGetProperty("hostEnhanced", out var he) && he.ValueKind == JsonValueKind.True;
+            var hvSocket = root.TryGetProperty("hvSocket", out var hv) && hv.ValueKind == JsonValueKind.True;
+            var guestApplied = root.TryGetProperty("guestApplied", out var ga) && ga.ValueKind == JsonValueKind.True;
+            var audio = root.TryGetProperty("audioPlayback", out var ap) && ap.ValueKind == JsonValueKind.True;
+            var mic = root.TryGetProperty("microphone", out var mc) && mc.ValueKind == JsonValueKind.True;
+            return new(hostEnhanced, hvSocket, guestApplied, audio, mic, Valid: true);
+        }
+        catch (JsonException) { return new(false, false, false, false, false); }
+    }
+
+    internal async Task<HyperVAudioHostStatus> SetAudioRedirectionPolicyAsync(SessionState s, Secrets? secrets,
+        bool audioPlayback, bool microphone, bool sharedClipboard, CancellationToken token) =>
+        ParseAudioHostStatus(await Call(s.Options, "set-audio-policy", new
+        {
+            vmId = s.VmId,
+            audioPlayback,
+            microphone,
+            sharedClipboard,
+            password = secrets?.VmPassword ?? ""
+        }, token));
+
+    internal Task<string> SetGuestAutoLogonAsync(SessionState s, Secrets secrets, bool enabled, CancellationToken token) =>
+        Call(s.Options, "set-autologon", new { vmId = s.VmId, password = secrets.VmPassword, enabled }, token);
+
     internal async Task<HyperVClipboardHostStatus> ReadClipboardHostStatus(SessionState s, CancellationToken token) =>
         HasManagementConnection
             ? ParseClipboardHostStatus(await Call(s.Options, "clipboard-status", new { vmId = s.VmId }, token))
@@ -1285,10 +1319,18 @@ public sealed class HyperV : IVmBackend
     public async Task<RecoveryCleanupResult> CleanupRecovery(SessionState s, Secrets secrets, CancellationToken token) =>
         JsonSerializer.Deserialize<RecoveryCleanupResult>(await Call(s.Options, "cleanup-recovery", Context(s,secrets), token), JsonFile.Format) ?? throw new SetupException("旧盘清理结果缺失。");
     public Task CleanupWindowsMedia(SessionState s, CancellationToken token) => Call(s.Options, "cleanup", Context(s), token);
-    public Task<string> GuestRun(SessionState s, Secrets secrets, string executable, IEnumerable<string> args, CancellationToken token, int seconds = 300)
+    public async Task<string> GuestRun(SessionState s, Secrets secrets, string executable, IEnumerable<string> args, CancellationToken token, int seconds = 300)
     {
         var arguments=args.ToArray(); var interactive=arguments.Any(a=>new[]{"Configure.ps1","BridgeInstall.ps1","Rollback.ps1","Validate.ps1"}.Contains(Path.GetFileName(a)));
-        return Call(s.Options,"guest",new{vmId=s.VmId,password=secrets.VmPassword,executable,arguments,interactiveScript=interactive?Catalog.EmbeddedText("InteractiveRun.ps1"):null,seconds=Math.Clamp(seconds,30,1800)},token);
+        var request = new{vmId=s.VmId,password=secrets.VmPassword,executable,arguments,interactiveScript=interactive?Catalog.EmbeddedText("InteractiveRun.ps1"):null,seconds=Math.Clamp(seconds,30,1800)};
+        for (var attempt = 1; ; attempt++)
+        {
+            try { return await Call(s.Options, "guest", request, token); }
+            catch (GuestCopySessionPendingException) when (attempt < 4)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(attempt), token);
+            }
+        }
     }
     internal static async Task<HyperVDisplaySyncResult?> SyncLocalFullscreenDisplayAsync(SessionState state,
         Secrets secrets, int width, int height, CancellationToken token, bool allowElevation = false)

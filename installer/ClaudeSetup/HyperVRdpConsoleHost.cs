@@ -68,6 +68,20 @@ internal readonly record struct HyperVRdpConnectionProfile(
             AudioCaptureRedirectionMode: false,
             RedirectClipboard: false);
     }
+
+    internal bool EnhancedMode => Pcb.EndsWith(";EnhancedMode=1", StringComparison.OrdinalIgnoreCase);
+
+    internal static HyperVRdpConnectionProfile CreateVerifiedEnhancedAudio(string vmId, bool audioPlayback, bool audioCapture)
+    {
+        var basic = CreateVerifiedBasic(vmId);
+        if (!audioPlayback && !audioCapture) return basic;
+        return basic with
+        {
+            Pcb = basic.VmId + ";EnhancedMode=1",
+            AudioRedirectionMode = audioPlayback ? 0 : 2,
+            AudioCaptureRedirectionMode = audioCapture
+        };
+    }
 }
 
 internal readonly record struct HyperVRdpFrameLayout(
@@ -239,7 +253,9 @@ internal sealed class HyperVRdpConsoleHost : IDisposable
     private readonly WindowsFormsHost host = new();
     private HyperVRdpAxControl? control;
     private TaskCompletionSource<bool>? pendingConnect;
+    private TaskCompletionSource<bool>? pendingEnhancedStability;
     private TaskCompletionSource<bool>? pendingDisconnect;
+    private bool loginCompleted;
     private long sessionGeneration;
     private bool intentionalDisconnect;
     private bool disposed;
@@ -288,7 +304,16 @@ internal sealed class HyperVRdpConsoleHost : IDisposable
                     }
                     break;
                 case "OnConnected":
+                    if (!IsConnected)
+                    {
+                        IsConnected = true;
+                        pendingConnect?.TrySetResult(true);
+                        Connected?.Invoke(ConnectedVmId);
+                    }
+                    break;
                 case "OnLoginComplete":
+                    loginCompleted = true;
+                    pendingEnhancedStability?.TrySetResult(true);
                     if (!IsConnected)
                     {
                         IsConnected = true;
@@ -307,17 +332,23 @@ internal sealed class HyperVRdpConsoleHost : IDisposable
                         {
                             dynamic ocx = control.Ocx;
                             int extReason = (int)ocx.ExtendedDisconnectReason;
-                            desc = (string)ocx.GetErrorDescription((uint)arg1, (uint)extReason);
+                            desc = $"ext={extReason}:{(string)ocx.GetErrorDescription((uint)arg1, (uint)extReason)}";
                         }
                     }
                     catch { }
+                    LastDisconnectCode = arg1;
+                    LastDisconnectDesc = desc;
                     pendingConnect?.TrySetResult(false);
+                    pendingEnhancedStability?.TrySetResult(false);
                     pendingDisconnect?.TrySetResult(true);
                     Disconnected?.Invoke(expected, arg1, desc);
                     break;
                 case "OnFatalError":
                     IsConnected = false;
+                    LastDisconnectCode = arg1;
+                    LastDisconnectDesc = $"FatalError({arg1})";
                     pendingConnect?.TrySetResult(false);
+                    pendingEnhancedStability?.TrySetResult(false);
                     pendingDisconnect?.TrySetResult(true);
                     Disconnected?.Invoke(false, arg1, $"RDP 控件致命错误 ({arg1})");
                     break;
@@ -325,9 +356,43 @@ internal sealed class HyperVRdpConsoleHost : IDisposable
         });
     }
 
-    public async Task<bool> ConnectAsync(string vmId, CancellationToken token)
+    public HyperVRdpConnectionProfile? ActiveProfile { get; private set; }
+    public bool EnhancedFallbackOccurred { get; private set; }
+    public int LastDisconnectCode { get; private set; }
+    public string LastDisconnectDesc { get; private set; } = "";
+    public int EnhancedDisconnectCode { get; private set; }
+    public string EnhancedDisconnectDesc { get; private set; } = "";
+    public string EnhancedFailureDetail { get; private set; } = "";
+    public bool IsEnhancedAudioActive => IsConnected && ActiveProfile?.EnhancedMode == true;
+
+    internal static string DescribeEnhancedAudioFallback(int disconnectCode, string disconnectDesc) =>
+        disconnectCode == 3 && !string.IsNullOrEmpty(disconnectDesc) &&
+        disconnectDesc.Contains("ext=17", StringComparison.OrdinalIgnoreCase)
+            ? "增强音频会话被来宾显示驱动中止（ext=17，常见于已启用「共享 GPU / GPU-P」时与 Hyper-V 增强会话冲突），已自动回退基础会话。如需开启声音/麦克风，请先在「更多 ▾ → 共享 GPU」关闭共享 GPU 并重启虚拟机。"
+            : "增强音频会话暂不可用（请确认来宾已登录桌面且未开启冲突的共享 GPU），已自动回退基础会话。";
+
+    public async Task<bool> ConnectAsync(string vmId, CancellationToken token, bool audioPlayback = false, bool audioCapture = false)
     {
-        var profile = HyperVRdpConnectionProfile.CreateVerifiedBasic(vmId);
+        EnhancedFallbackOccurred = false;
+        EnhancedDisconnectCode = 0;
+        EnhancedDisconnectDesc = "";
+        EnhancedFailureDetail = "";
+        if (audioPlayback || audioCapture)
+        {
+            var enhanced = HyperVRdpConnectionProfile.CreateVerifiedEnhancedAudio(vmId, audioPlayback, audioCapture);
+            if (await ConnectProfileAsync(enhanced, token))
+                return true;
+            token.ThrowIfCancellationRequested();
+            EnhancedDisconnectCode = LastDisconnectCode;
+            EnhancedDisconnectDesc = LastDisconnectDesc;
+            EnhancedFailureDetail = $"code={EnhancedDisconnectCode};desc={EnhancedDisconnectDesc}";
+            EnhancedFallbackOccurred = true;
+        }
+        return await ConnectProfileAsync(HyperVRdpConnectionProfile.CreateVerifiedBasic(vmId), token);
+    }
+
+    private async Task<bool> ConnectProfileAsync(HyperVRdpConnectionProfile profile, CancellationToken token)
+    {
         if (!await DisconnectAndWaitAsync(TimeSpan.FromSeconds(3)))
             throw new SetupException("未能确认上一个 B 路线桌面会话断开，已阻止重复连接以避免会话冲突。");
         token.ThrowIfCancellationRequested();
@@ -349,23 +414,50 @@ internal sealed class HyperVRdpConsoleHost : IDisposable
         SourceWidth = 0;
         SourceHeight = 0;
         ConnectedVmId = profile.VmId;
+        ActiveProfile = profile;
         intentionalDisconnect = false;
+        loginCompleted = false;
+        LastDisconnectCode = 0;
+        LastDisconnectDesc = "";
         pendingConnect = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        pendingEnhancedStability = profile.EnhancedMode
+            ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
+            : null;
 
         ApplyProfile(control.Ocx, profile);
         dynamic ocx = control.Ocx;
         ocx.Connect();
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(12));
+        timeout.CancelAfter(profile.EnhancedMode ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(12));
         try
         {
             var ok = await pendingConnect.Task.WaitAsync(timeout.Token);
-            if (!ok) await DisconnectAndWaitAsync(TimeSpan.FromSeconds(2));
+            if (ok && profile.EnhancedMode && !loginCompleted && pendingEnhancedStability is { } stability)
+            {
+                // Enhanced Session (VMBus) can fire OnConnected and then drop ~1-1.5s later with code=3 / ext=17
+                // (ERRINFO_CLOSE_STACK_ON_DRIVER_FAILURE, e.g. GPU-P + RDPIDD conflict). Confirm stability before accepting.
+                using var stableCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                stableCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
+                try
+                {
+                    ok = await stability.Task.WaitAsync(stableCts.Token);
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                {
+                    ok = IsConnected && IsOcxStillConnected();
+                }
+            }
+            if (!ok)
+            {
+                ActiveProfile = null;
+                await DisconnectAndWaitAsync(TimeSpan.FromSeconds(2));
+            }
             return ok;
         }
         catch (OperationCanceledException)
         {
+            ActiveProfile = null;
             await DisconnectAndWaitAsync(TimeSpan.FromSeconds(2));
             if (token.IsCancellationRequested) throw;
             return false;
@@ -373,6 +465,7 @@ internal sealed class HyperVRdpConsoleHost : IDisposable
         finally
         {
             pendingConnect = null;
+            pendingEnhancedStability = null;
         }
     }
 
@@ -543,6 +636,8 @@ internal sealed class HyperVStandaloneRdpWindow : Window
     private readonly Func<int, int, CancellationToken, Task<FullscreenAdaptationResult?>> adaptResolution;
     private readonly FullscreenResolutionRequest displayRequest = new();
     private readonly string vmId;
+    private readonly bool audioPlayback;
+    private readonly bool audioCapture;
     private bool isFullscreen;
     private WindowStyle savedStyle = WindowStyle.SingleBorderWindow;
     private WindowState savedState = WindowState.Normal;
@@ -550,9 +645,12 @@ internal sealed class HyperVStandaloneRdpWindow : Window
     private bool returning;
 
     public HyperVStandaloneRdpWindow(string vmName, string vmId, Func<Task> onReturnToEmbedded,
-        Func<int, int, CancellationToken, Task<FullscreenAdaptationResult?>> adaptResolution)
+        Func<int, int, CancellationToken, Task<FullscreenAdaptationResult?>> adaptResolution,
+        bool audioPlayback = false, bool audioCapture = false)
     {
         this.vmId = vmId;
+        this.audioPlayback = audioPlayback;
+        this.audioCapture = audioCapture;
         this.onReturnToEmbedded = onReturnToEmbedded;
         this.adaptResolution = adaptResolution;
         Title = $"Claudome 独立桌面 · {vmName}";
@@ -642,8 +740,9 @@ internal sealed class HyperVStandaloneRdpWindow : Window
             UpdateFrame();
             try
             {
-                var ok = await rdpHost.ConnectAsync(this.vmId, CancellationToken.None);
+                var ok = await rdpHost.ConnectAsync(this.vmId, CancellationToken.None, this.audioPlayback, this.audioCapture);
                 if (!ok) statusText.Text = "未能连接到独立桌面，可点击「返回内嵌桌面」或回退原生控制台。";
+                else if (rdpHost.EnhancedFallbackOccurred) statusText.Text = "增强音频会话暂不可用，已自动回退基础会话。";
             }
             catch (Exception ex) { statusText.Text = Redaction.SafeError(ex); }
         };

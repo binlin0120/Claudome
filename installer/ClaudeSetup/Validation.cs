@@ -137,7 +137,9 @@ public sealed partial class Deployment
                 : await RunValidationInGuest();
         }
         catch(HandoffException){throw;}catch(SetupException ex){ guestRunFailure = ex; /* Only a fresh identity-bound report is accepted below. */ }
-        BootTimingLog.Record(o, "validation_guest_run", guestRunSw.ElapsedMilliseconds, guestRunFailure is null ? "ok" : "error:" + guestRunFailure.GetType().Name);
+        var guestRunDetail = guestRunFailure is null ? "ok" : "error:" + guestRunFailure.GetType().Name + ":" + Redaction.SafeError(guestRunFailure);
+        if (guestRunDetail.Length > 320) guestRunDetail = guestRunDetail[..320];
+        BootTimingLog.Record(o, "validation_guest_run", guestRunSw.ElapsedMilliseconds, guestRunDetail);
         var path=Paths.Under(o.Private,"validation-result.json");if(File.Exists(path))File.Delete(path);
         var readbackSw = System.Diagnostics.Stopwatch.StartNew();
         try { await box.CopyFrom(state,secrets,guestRoot+@"\validation-result.json",path,token); }

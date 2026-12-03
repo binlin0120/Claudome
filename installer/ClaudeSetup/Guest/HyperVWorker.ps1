@@ -1077,9 +1077,29 @@ function Disable-HostMetadata($Vm) {
 }
 function Console-Owner($Vm){return 'HKLM:\SOFTWARE\Claudome\HyperVConsolePolicy\Owners\'+[string]$Vm.Id}
 function Use-BasicConsolePolicy {
+    if(($null -ne $o.PSObject.Properties['AudioPlaybackEnabled'] -and [bool]$o.AudioPlaybackEnabled) -or
+       ($null -ne $o.PSObject.Properties['MicrophoneEnabled'] -and [bool]$o.MicrophoneEnabled)){
+        return $false
+    }
     if([bool]$o.HyperVBasicConsoleConfirmed){return $true}
     if($null -ne $o.PSObject.Properties['SharedClipboardEnabled']){return -not [bool]$o.SharedClipboardEnabled}
     return $true
+}
+function Get-ConsoleAggregatedEnhancedTarget([string]$Root,[string]$CurrentVmId,[bool]$CurrentVmNeedsEnhanced){
+    if($CurrentVmNeedsEnhanced){return $true}
+    $ownersPath=Join-Path $Root 'Owners'
+    $children=@(Get-ChildItem -LiteralPath $ownersPath -ErrorAction SilentlyContinue)
+    foreach($child in $children){
+        $childPath=[string]$child.PSPath
+        if([string]::IsNullOrEmpty($childPath)){continue}
+        $leaf=Split-Path -Leaf $childPath
+        if($CurrentVmId -and $leaf -ieq $CurrentVmId){continue}
+        try{
+            $need=Get-ItemPropertyValue -LiteralPath $childPath -Name NeedsEnhanced -ErrorAction Stop
+            if([int]$need -ne 0){return $true}
+        }catch{}
+    }
+    return $false
 }
 function Invoke-ConsolePolicyLock([scriptblock]$Action){
     $mutex=[Threading.Mutex]::new($false,'Global\Claudome-HyperVConsolePolicy');$held=$false
@@ -1093,22 +1113,33 @@ function Guard-Console($Vm){
     Invoke-ConsolePolicyLock {
     $root='HKLM:\SOFTWARE\Claudome\HyperVConsolePolicy';$current=[bool](Get-VMHost).EnableEnhancedSessionMode
     $original=$current;if(Test-Path -LiteralPath $root){$original=[bool](Get-ItemPropertyValue -LiteralPath $root -Name OriginalEnabled)}
-    $basic=Use-BasicConsolePolicy
+    $vmNeedsEnhanced=(-not (Use-BasicConsolePolicy))
+    $target=if(Get-Command Get-ConsoleAggregatedEnhancedTarget -ErrorAction SilentlyContinue){
+        Get-ConsoleAggregatedEnhancedTarget $root ([string]$Vm.Id) $vmNeedsEnhanced
+    }else{$vmNeedsEnhanced}
+    $basic=(-not $target)
     if($basic -and $original -and -not $o.HyperVBasicConsoleConfirmed){throw 'HYPERV_CONSOLE_CONSENT'}
     if($basic -and $current -and $Vm.State -ne 'Off'){throw 'HYPERV_CONSOLE_SHUTDOWN'}
     if(-not(Test-Path -LiteralPath $root)){New-Item -Path $root -Force | Out-Null;New-ItemProperty -LiteralPath $root -Name OriginalEnabled -PropertyType DWord -Value ([int]$current) | Out-Null}
     $owner=Console-Owner $Vm
     if(Test-Path -LiteralPath $owner){if((Get-ItemPropertyValue -LiteralPath $owner -Name WorkspaceId) -ne $o.WorkspaceId){throw 'VM_SCOPE'}}
     else{New-Item -Path $owner -Force | Out-Null;New-ItemProperty -LiteralPath $owner -Name WorkspaceId -Value ([string]$o.WorkspaceId) -PropertyType String | Out-Null}
-    $target=(-not $basic)
+    New-ItemProperty -LiteralPath $owner -Name NeedsEnhanced -PropertyType DWord -Value ([int]$vmNeedsEnhanced) -Force | Out-Null
     if($current -ne $target){Set-VMHost -EnableEnhancedSessionMode $target}
     if([bool](Get-VMHost).EnableEnhancedSessionMode -ne $target){throw 'HYPERV_CONSOLE_POLICY'}
-    if($target -and (Get-Command Set-VM -ErrorAction SilentlyContinue)){Set-VM -VM $Vm -EnhancedSessionTransportType HvSocket}
+    if($vmNeedsEnhanced -and (Get-Command Set-VM -ErrorAction SilentlyContinue)){
+        # Windows 10/11 guests require VMBus Enhanced Session transport (HvSocket leaves Windows guests at EnhancedSessionModeState=6).
+        Set-VM -VM $Vm -EnhancedSessionTransportType VMBus
+    }
     }
 }
 function Verify-Console($Vm){
+    $root='HKLM:\SOFTWARE\Claudome\HyperVConsolePolicy'
     $owner=Console-Owner $Vm
-    $target=(-not (Use-BasicConsolePolicy))
+    $vmNeedsEnhanced=(-not (Use-BasicConsolePolicy))
+    $target=if(Get-Command Get-ConsoleAggregatedEnhancedTarget -ErrorAction SilentlyContinue){
+        Get-ConsoleAggregatedEnhancedTarget $root ([string]$Vm.Id) $vmNeedsEnhanced
+    }else{$vmNeedsEnhanced}
     if([bool](Get-VMHost).EnableEnhancedSessionMode -ne $target -or -not(Test-Path -LiteralPath $owner) -or (Get-ItemPropertyValue -LiteralPath $owner -Name WorkspaceId) -ne $o.WorkspaceId){throw 'HYPERV_CONSOLE_POLICY'}
 }
 function Restore-Console($Vm){
@@ -1118,7 +1149,16 @@ function Restore-Console($Vm){
     if(-not(Test-Path -LiteralPath $root)){return 'nothing-to-restore'}
     if(Test-Path -LiteralPath $owner){if((Get-ItemPropertyValue -LiteralPath $owner -Name WorkspaceId) -ne $o.WorkspaceId){throw 'VM_SCOPE'};Remove-Item -LiteralPath $owner}
     $others=@(Get-ChildItem -LiteralPath (Join-Path $root 'Owners') -ErrorAction SilentlyContinue)
-    if($others.Count){return 'kept-for-other-environments'}
+    if($others.Count){
+        if(Get-Command Get-ConsoleAggregatedEnhancedTarget -ErrorAction SilentlyContinue){
+            $remainingNeed=Get-ConsoleAggregatedEnhancedTarget $root '' $false
+            if([bool](Get-VMHost).EnableEnhancedSessionMode -ne $remainingNeed){
+                Set-VMHost -EnableEnhancedSessionMode $remainingNeed
+                if([bool](Get-VMHost).EnableEnhancedSessionMode -ne $remainingNeed){throw 'HYPERV_CONSOLE_POLICY'}
+            }
+        }
+        return 'kept-for-other-environments'
+    }
     $original=[bool](Get-ItemPropertyValue -LiteralPath $root -Name OriginalEnabled);Set-VMHost -EnableEnhancedSessionMode $original
     if([bool](Get-VMHost).EnableEnhancedSessionMode -ne $original){throw 'HYPERV_CONSOLE_POLICY'}
     if(Test-Path -LiteralPath (Join-Path $root 'Owners')){Remove-Item -LiteralPath (Join-Path $root 'Owners')}
@@ -2295,7 +2335,7 @@ function Format-HyperVErrorResponse($Request, $ErrorRecord) {
     } elseif ($ErrorRecord.CategoryInfo -and $ErrorRecord.CategoryInfo.Category) {
         $resp.errorCategory = [string]$ErrorRecord.CategoryInfo.Category
     }
-    if ($code -eq 'HYPERV_STEP_FAILED' -and $Request.operation -in @('copy-to','copy-from')) {
+    if ($code -eq 'HYPERV_STEP_FAILED' -and $Request.operation -in @('copy-to','copy-from','sync-validation-bundle','guest')) {
         $resp.copyErrorStage = $script:copyStage
         $resp.copyErrorCategory = [string]$ErrorRecord.CategoryInfo.Category
         $resp.copyErrorHResult = [int]$cause.HResult
@@ -2693,7 +2733,7 @@ try {
                             $script:hypervSubstage='set-vm-options'
                             Set-VM -VM $vm -AutomaticStartAction Nothing -AutomaticStopAction ShutDown -AutomaticCheckpointsEnabled $false
                             if((Get-VM -Id $vm.Id).AutomaticCheckpointsEnabled){throw 'VM_CHECKPOINT_POLICY'}
-                            try{Set-VM -VM $vm -EnhancedSessionTransportType HvSocket -ErrorAction SilentlyContinue}catch{}
+                            try{Set-VM -VM $vm -EnhancedSessionTransportType VMBus -ErrorAction SilentlyContinue}catch{}
                             $value='configured'
                         }
                         'launch-verifier' {
@@ -2789,27 +2829,209 @@ try {
                             $want=[bool]$d.enabled
                             if($null -eq $o.PSObject.Properties['SharedClipboardEnabled']){Add-Member -InputObject $o -MemberType NoteProperty -Name SharedClipboardEnabled -Value $want -Force}
                             else{$o.SharedClipboardEnabled=$want}
-                            $o.HyperVBasicConsoleConfirmed=(-not $want)
+                            $audioNeeds=($null -ne $o.PSObject.Properties['AudioPlaybackEnabled'] -and [bool]$o.AudioPlaybackEnabled) -or ($null -ne $o.PSObject.Properties['MicrophoneEnabled'] -and [bool]$o.MicrophoneEnabled)
+                            $o.HyperVBasicConsoleConfirmed=(-not $want -and -not $audioNeeds)
                             $value=Invoke-ConsolePolicyLock {
                                 $root='HKLM:\SOFTWARE\Claudome\HyperVConsolePolicy';$current=[bool](Get-VMHost).EnableEnhancedSessionMode
                                 if(-not(Test-Path -LiteralPath $root)){New-Item -Path $root -Force | Out-Null;New-ItemProperty -Path $root -Name OriginalEnabled -PropertyType DWord -Value ([int]$current) | Out-Null}
                                 $owner=Console-Owner $vm
                                 if(Test-Path -LiteralPath $owner){if((Get-ItemPropertyValue -LiteralPath $owner -Name WorkspaceId) -ne $o.WorkspaceId){throw 'VM_SCOPE'}}
                                 else{New-Item -Path $owner -Force | Out-Null;New-ItemProperty -Path $owner -Name WorkspaceId -Value ([string]$o.WorkspaceId) -PropertyType String | Out-Null}
-                                if($want){Set-VM -VM $vm -EnhancedSessionTransportType HvSocket}
+                                $vmNeedsEnhanced=($want -or $audioNeeds)
+                                New-ItemProperty -LiteralPath $owner -Name NeedsEnhanced -PropertyType DWord -Value ([int]$vmNeedsEnhanced) -Force | Out-Null
+                                $target=Get-ConsoleAggregatedEnhancedTarget $root ([string]$vm.Id) $vmNeedsEnhanced
+                                if($vmNeedsEnhanced){Set-VM -VM $vm -EnhancedSessionTransportType VMBus}
                                 $vmRead=Get-VM -Id $vm.Id
-                                $hvSocket=([string]$vmRead.EnhancedSessionTransportType -eq 'HvSocket')
-                                if($want -and -not $hvSocket){throw 'HYPERV_CONSOLE_POLICY'}
-                                if($current -ne $want){Set-VMHost -EnableEnhancedSessionMode $want}
+                                $hvSocket=([string]$vmRead.EnhancedSessionTransportType -eq 'VMBus')
+                                if($vmNeedsEnhanced -and -not $hvSocket){throw 'HYPERV_CONSOLE_POLICY'}
+                                if($current -ne $target){Set-VMHost -EnableEnhancedSessionMode $target}
                                 $hostEnhanced=[bool](Get-VMHost).EnableEnhancedSessionMode
-                                if($hostEnhanced -ne $want){throw 'HYPERV_CONSOLE_POLICY'}
+                                if($hostEnhanced -ne $target){throw 'HYPERV_CONSOLE_POLICY'}
                                 @{hostEnhanced=$hostEnhanced;hvSocket=$hvSocket} | ConvertTo-Json -Compress
                             }
+                        }
+                        'set-audio-policy' {
+                            $vm=Target-VM $d
+                            $wantAudio=[bool]$d.audioPlayback
+                            $wantMic=[bool]$d.microphone
+                            $wantClip=if($null -ne $d.PSObject.Properties['sharedClipboard']){[bool]$d.sharedClipboard}elseif($null -ne $o.PSObject.Properties['SharedClipboardEnabled']){[bool]$o.SharedClipboardEnabled}else{$true}
+                            foreach($pair in @(@('AudioPlaybackEnabled',$wantAudio),@('MicrophoneEnabled',$wantMic),@('SharedClipboardEnabled',$wantClip))){
+                                if($null -eq $o.PSObject.Properties[$pair[0]]){Add-Member -InputObject $o -MemberType NoteProperty -Name $pair[0] -Value $pair[1] -Force}
+                                else{$o.($pair[0])=$pair[1]}
+                            }
+                            $vmNeedsEnhanced=($wantAudio -or $wantMic -or $wantClip)
+                            $o.HyperVBasicConsoleConfirmed=(-not $vmNeedsEnhanced)
+                            $hostState=Invoke-ConsolePolicyLock {
+                                $root='HKLM:\SOFTWARE\Claudome\HyperVConsolePolicy';$current=[bool](Get-VMHost).EnableEnhancedSessionMode
+                                if(-not(Test-Path -LiteralPath $root)){New-Item -Path $root -Force | Out-Null;New-ItemProperty -Path $root -Name OriginalEnabled -PropertyType DWord -Value ([int]$current) | Out-Null}
+                                $owner=Console-Owner $vm
+                                if(Test-Path -LiteralPath $owner){if((Get-ItemPropertyValue -LiteralPath $owner -Name WorkspaceId) -ne $o.WorkspaceId){throw 'VM_SCOPE'}}
+                                else{New-Item -Path $owner -Force | Out-Null;New-ItemProperty -Path $owner -Name WorkspaceId -Value ([string]$o.WorkspaceId) -PropertyType String | Out-Null}
+                                New-ItemProperty -LiteralPath $owner -Name NeedsEnhanced -PropertyType DWord -Value ([int]$vmNeedsEnhanced) -Force | Out-Null
+                                $target=Get-ConsoleAggregatedEnhancedTarget $root ([string]$vm.Id) $vmNeedsEnhanced
+                                if($vmNeedsEnhanced){Set-VM -VM $vm -EnhancedSessionTransportType VMBus}
+                                $vmRead=Get-VM -Id $vm.Id
+                                $transportOk=([string]$vmRead.EnhancedSessionTransportType -eq 'VMBus')
+                                if($vmNeedsEnhanced -and -not $transportOk){throw 'HYPERV_CONSOLE_POLICY'}
+                                if($current -ne $target){Set-VMHost -EnableEnhancedSessionMode $target}
+                                $hostEnhanced=[bool](Get-VMHost).EnableEnhancedSessionMode
+                                if($hostEnhanced -ne $target){throw 'HYPERV_CONSOLE_POLICY'}
+                                @{hostEnhanced=$hostEnhanced;hvSocket=$transportOk;transport=[string]$vmRead.EnhancedSessionTransportType}
+                            }
+                            $guestApplied=$false
+                            if($vm.State -eq 'Running' -and $d.PSObject.Properties['password'] -and -not [string]::IsNullOrEmpty([string]$d.password)){
+                                $session=$null
+                                try{
+                                    $session=Guest-Session $d
+                                    $guestApplied=[bool](Invoke-Command -Session $session -ScriptBlock {
+                                        param($vmId,$workspaceId,$allowClip,$allowAudio,$allowMic)
+                                        $ErrorActionPreference='Stop'
+                                        $sys=Get-CimInstance Win32_ComputerSystem
+                                        $id=Get-Content -LiteralPath 'C:\ProgramData\ClaudeBootstrap\identity.json' -Raw | ConvertFrom-Json
+                                        if($sys.Manufacturer -ne 'Microsoft Corporation' -or $sys.Model -ne 'Virtual Machine' -or $id.vmId -ne $vmId -or $id.workspaceId -ne $workspaceId){throw 'VM_SCOPE'}
+                                        $policy='HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+                                        if(-not(Test-Path -LiteralPath $policy)){New-Item -Path $policy -Force | Out-Null}
+                                        $expected=@{
+                                            fDisableClip=[int](-not $allowClip)
+                                            fDisableCdm=1
+                                            fDisableLPT=1
+                                            fDisableCam=[int](-not $allowAudio)
+                                            fDisablePNPRedir=1
+                                            fDisableAudio=[int](-not $allowAudio)
+                                            fDisableAudioCapture=[int](-not $allowMic)
+                                            fDisableCameraRedir=1
+                                            fDisableCcm=1
+                                        }
+                                        foreach($entry in $expected.GetEnumerator()){
+                                            New-ItemProperty -Path $policy -Name $entry.Key -PropertyType DWord -Value ([int]$entry.Value) -Force | Out-Null
+                                        }
+                                        if($allowAudio -or $allowMic){
+                                            foreach($svcName in @('AudioEndpointBuilder','Audiosrv')){
+                                                $svc=Get-Service -Name $svcName -ErrorAction SilentlyContinue
+                                                if($svc -and $svc.Status -ne 'Running'){Start-Service -Name $svcName -ErrorAction SilentlyContinue}
+                                            }
+                                        }
+                                        $vals=Get-ItemProperty -LiteralPath $policy
+                                        foreach($entry in $expected.GetEnumerator()){
+                                            $p=$vals.PSObject.Properties[$entry.Key]
+                                            if($null -eq $p -or [int]$p.Value -ne [int]$entry.Value){return $false}
+                                        }
+                                        return $true
+                                    } -ArgumentList ([string]$vm.Id),([string]$o.WorkspaceId),$wantClip,$wantAudio,$wantMic)
+                                }finally{if($session){Remove-PSSession $session}}
+                            }
+                            $value=@{hostEnhanced=$hostState.hostEnhanced;hvSocket=$hostState.hvSocket;guestApplied=$guestApplied;audioPlayback=$wantAudio;microphone=$wantMic} | ConvertTo-Json -Compress
+                        }
+                        'set-autologon' {
+                            $vm=Target-VM $d
+                            $enable=[bool]$d.enabled
+                            $session=$null
+                            try{
+                                $session=Guest-Session $d
+                                $value=[string](Invoke-Command -Session $session -ScriptBlock {
+                                    param($vmId,$workspaceId,$userName,$secret,$enable)
+                                    $ErrorActionPreference='Stop'
+                                    $sys=Get-CimInstance Win32_ComputerSystem
+                                    $id=Get-Content -LiteralPath 'C:\ProgramData\ClaudeBootstrap\identity.json' -Raw | ConvertFrom-Json
+                                    if($sys.Manufacturer -ne 'Microsoft Corporation' -or $sys.Model -ne 'Virtual Machine' -or $id.vmId -ne $vmId -or $id.workspaceId -ne $workspaceId){throw 'VM_SCOPE'}
+                                    if(-not ('ClaudomeGuestLsaAutoLogon' -as [type])){
+                                        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ClaudomeGuestLsaAutoLogon
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LSA_UNICODE_STRING { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LSA_OBJECT_ATTRIBUTES { public int Length; public IntPtr RootDirectory; public IntPtr ObjectName; public uint Attributes; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService; }
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint LsaOpenPolicy(IntPtr SystemName, ref LSA_OBJECT_ATTRIBUTES ObjectAttributes, uint DesiredAccess, out IntPtr PolicyHandle);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint LsaStorePrivateData(IntPtr PolicyHandle, ref LSA_UNICODE_STRING KeyName, IntPtr PrivateData);
+    [DllImport("advapi32.dll")]
+    private static extern uint LsaClose(IntPtr ObjectHandle);
+
+    private const uint POLICY_CREATE_SECRET = 0x00000020;
+
+    public static void SetDefaultPassword(string passwordOrNull)
+    {
+        var oa = new LSA_OBJECT_ATTRIBUTES();
+        oa.Length = Marshal.SizeOf<LSA_OBJECT_ATTRIBUTES>();
+        uint st = LsaOpenPolicy(IntPtr.Zero, ref oa, POLICY_CREATE_SECRET, out var handle);
+        if (st != 0) throw new InvalidOperationException("LSA_OPEN_FAILED:" + st.ToString("X8"));
+        IntPtr keyBuf = IntPtr.Zero, dataBuf = IntPtr.Zero, dataStructPtr = IntPtr.Zero;
+        try
+        {
+            const string keyName = "DefaultPassword";
+            keyBuf = Marshal.StringToHGlobalUni(keyName);
+            var keyUs = new LSA_UNICODE_STRING
+            {
+                Length = (ushort)(keyName.Length * 2),
+                MaximumLength = (ushort)((keyName.Length + 1) * 2),
+                Buffer = keyBuf
+            };
+            if (passwordOrNull != null)
+            {
+                dataBuf = Marshal.StringToHGlobalUni(passwordOrNull);
+                var dataUs = new LSA_UNICODE_STRING
+                {
+                    Length = (ushort)(passwordOrNull.Length * 2),
+                    MaximumLength = (ushort)((passwordOrNull.Length + 1) * 2),
+                    Buffer = dataBuf
+                };
+                dataStructPtr = Marshal.AllocHGlobal(Marshal.SizeOf<LSA_UNICODE_STRING>());
+                Marshal.StructureToPtr(dataUs, dataStructPtr, false);
+            }
+            st = LsaStorePrivateData(handle, ref keyUs, dataStructPtr);
+            if (st != 0 && !(passwordOrNull == null && st == 0xC0000034))
+                throw new InvalidOperationException("LSA_STORE_FAILED:" + st.ToString("X8"));
+        }
+        finally
+        {
+            if (dataStructPtr != IntPtr.Zero) Marshal.FreeHGlobal(dataStructPtr);
+            if (dataBuf != IntPtr.Zero)
+            {
+                if (passwordOrNull != null)
+                {
+                    for (int i = 0; i < passwordOrNull.Length * 2; i++) Marshal.WriteByte(dataBuf, i, 0);
+                }
+                Marshal.FreeHGlobal(dataBuf);
+            }
+            if (keyBuf != IntPtr.Zero) Marshal.FreeHGlobal(keyBuf);
+            LsaClose(handle);
+        }
+    }
+}
+'@
+                                    }
+                                    $winlogon='HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+                                    # Always delete any plaintext DefaultPassword and stale AutoLogonCount from registry.
+                                    Remove-ItemProperty -Path $winlogon -Name DefaultPassword -ErrorAction SilentlyContinue
+                                    Remove-ItemProperty -Path $winlogon -Name AutoLogonCount -ErrorAction SilentlyContinue
+                                    if($enable){
+                                        if([string]::IsNullOrEmpty($secret) -or [string]::IsNullOrWhiteSpace($userName)){throw 'AUTOLOGON_INPUT_INVALID'}
+                                        [ClaudomeGuestLsaAutoLogon]::SetDefaultPassword($secret)
+                                        New-ItemProperty -Path $winlogon -Name AutoAdminLogon -PropertyType String -Value '1' -Force | Out-Null
+                                        New-ItemProperty -Path $winlogon -Name DefaultUserName -PropertyType String -Value $userName -Force | Out-Null
+                                        New-ItemProperty -Path $winlogon -Name DefaultDomainName -PropertyType String -Value $env:COMPUTERNAME -Force | Out-Null
+                                        Remove-ItemProperty -Path $winlogon -Name DefaultPassword -ErrorAction SilentlyContinue
+                                        $check=Get-ItemProperty -Path $winlogon
+                                        if([string]$check.AutoAdminLogon -ne '1' -or $null -ne $check.PSObject.Properties['DefaultPassword']){throw 'AUTOLOGON_VERIFY_FAILED'}
+                                        return 'autologon-enabled'
+                                    }else{
+                                        [ClaudomeGuestLsaAutoLogon]::SetDefaultPassword($null)
+                                        New-ItemProperty -Path $winlogon -Name AutoAdminLogon -PropertyType String -Value '0' -Force | Out-Null
+                                        Remove-ItemProperty -Path $winlogon -Name DefaultUserName -ErrorAction SilentlyContinue
+                                        Remove-ItemProperty -Path $winlogon -Name DefaultDomainName -ErrorAction SilentlyContinue
+                                        return 'autologon-disabled'
+                                    }
+                                } -ArgumentList ([string]$vm.Id),([string]$o.WorkspaceId),([string]$o.UserName),([string]$d.password),$enable)
+                            }finally{if($session){Remove-PSSession $session}}
                         }
                         'clipboard-status' {
                             $vm=Target-VM $d
                             $hostEnhanced=[bool](Get-VMHost).EnableEnhancedSessionMode
-                            $hvSocket=([string]$vm.EnhancedSessionTransportType -eq 'HvSocket')
+                            $hvSocket=([string]$vm.EnhancedSessionTransportType -in @('VMBus','HvSocket'))
                             $value=@{'hostEnhanced'=$hostEnhanced;'hvSocket'=$hvSocket} | ConvertTo-Json -Compress
                         }
                         'set-display-limit' {
@@ -2995,8 +3217,12 @@ $json=$report | ConvertTo-Json -Compress
                         'sync-validation-bundle' {
                             $vm = Target-VM $d
                             $session = $null
+                            $script:copyStage = 'session'
+                            $script:hypervSubstage = 'guest-session'
                             try {
                                 $session = Guest-Session $d
+                                $script:copyStage = 'transfer'
+                                $script:hypervSubstage = 'sync-bundle'
                                 $value = [string](Invoke-Command -Session $session -ScriptBlock {
                                     param($user, $vmId, $workspaceId, $scripts, $inputBase64, $inputSha)
                                     $ErrorActionPreference = 'Stop'
@@ -3076,6 +3302,7 @@ $json=$report | ConvertTo-Json -Compress
                         {$_ -in @('guest','copy-to','copy-from','file-exists')} {
                             $session=$null
                             $script:copyStage = 'session'
+                            $script:hypervSubstage = 'guest-session'
                             try {
                                 if ($_ -eq 'copy-to' -and $d.sha256) {
                                     $script:copyStage = 'source'
@@ -3087,12 +3314,15 @@ $json=$report | ConvertTo-Json -Compress
                                 }
                                 $session=Guest-Session $d
                                 if($_ -eq 'file-exists'){
+                                    $script:hypervSubstage = 'guest-file-exists'
                                     $value=[string](Invoke-Command -Session $session -ScriptBlock {
                                         param($path)
                                         Test-Path -LiteralPath $path -PathType Leaf
                                     } -ArgumentList ([string]$d.file))
                                 }
                                 elseif($_ -eq 'guest') {
+                                    $script:copyStage = 'execute'
+                                    $script:hypervSubstage = 'guest-exec'
                                     $result=Invoke-Command -Session $session -ScriptBlock {
                                         param($exe,$arguments,$interactiveScript,$user,$vmId,$workspaceId,$seconds)
                                         if($interactiveScript){& ([scriptblock]::Create($interactiveScript)) -Executable $exe -Arguments $arguments -UserName $user -VmId $vmId -WorkspaceId $workspaceId -TimeoutSeconds $seconds;return 'completed'}

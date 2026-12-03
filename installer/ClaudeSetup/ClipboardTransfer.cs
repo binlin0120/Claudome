@@ -512,7 +512,10 @@ public sealed partial class SetupWindow
             }
             if (!HasLogin() || !await hv.IsRunning(target, token)) return false;
             var script = Catalog.EmbeddedText("HyperVClipboardPolicy.ps1");
-            var command = "& {\n" + script + "\n} -Mode " + mode;
+            var flags = "-Mode " + mode
+                + (target.Options.AudioPlaybackEnabled ? " -AllowAudioPlayback" : "")
+                + (target.Options.MicrophoneEnabled ? " -AllowAudioCapture" : "");
+            var command = "& {\n" + script + "\n} " + flags;
             var encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(command));
             var output = await hv.GuestRun(target, credentials, "powershell.exe",
                 ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], token, 30);
