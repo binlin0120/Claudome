@@ -1153,7 +1153,11 @@ public sealed class HyperV : IVmBackend
         string GuestError = "")
     {
         internal bool IsOnlineVerified(bool expectedAudio, bool expectedMic) =>
-            Valid && GuestApplied && AudioPlayback == expectedAudio && Microphone == expectedMic;
+            Valid &&
+            GuestApplied &&
+            AudioPlayback == expectedAudio &&
+            Microphone == expectedMic &&
+            (!(expectedAudio || expectedMic) || (HostEnhanced && HvSocket));
     }
 
     internal static HyperVAudioHostStatus ParseAudioHostStatus(string raw)

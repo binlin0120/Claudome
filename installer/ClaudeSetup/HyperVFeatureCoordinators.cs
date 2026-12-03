@@ -207,29 +207,39 @@ internal static class HyperVAudioToggleCoordinator
         }
         catch (Exception ex)
         {
+            // Worker writes host NeedsEnhanced / global policy before mutating guest keys, so any
+            // enable-path exception may leave host or partial guest state dirty; roll back and read back.
+            var (revertVerified, revertDetail) = await TryRevertPolicyAsync(applyPolicy, prevAudio, prevMic);
+            var msg = revertVerified
+                ? $"未能应用宿主机与来宾音频/麦克风策略（{Redaction.SafeError(ex)}），已回滚并回读确认恢复原宿主机与来宾设置。"
+                : $"未能应用宿主机与来宾音频/麦克风策略（{Redaction.SafeError(ex)}），且恢复原宿主机/来宾策略未确认（{revertDetail}，已标记待同步）；请保持来宾在线后重试以完成策略对账。";
             return new(
                 Succeeded: false,
                 FinalAudio: prevAudio,
                 FinalMic: prevMic,
-                PolicyPendingSync: false,
+                PolicyPendingSync: !revertVerified,
                 OldSessionDisconnected: false,
                 FallbackToBasic: false,
                 IsStickyNotice: true,
-                StatusMessage: "未能应用宿主机与来宾音频/麦克风策略：" + Redaction.SafeError(ex));
+                StatusMessage: msg);
         }
 
         if (!enableStatus.IsOnlineVerified(wantAudio, wantMic))
         {
             var errDetail = string.IsNullOrWhiteSpace(enableStatus.GuestError) ? "来宾策略回读未通过" : enableStatus.GuestError;
+            var (revertVerified, revertDetail) = await TryRevertPolicyAsync(applyPolicy, prevAudio, prevMic);
+            var msg = revertVerified
+                ? $"未能在线确认来宾音频/麦克风策略生效（{errDetail}），已回滚并回读确认恢复原宿主机与来宾设置。"
+                : $"未能在线确认来宾音频/麦克风策略生效（{errDetail}），且恢复原宿主机/来宾策略未确认（{revertDetail}，已标记待同步）；请保持来宾在线后重试以完成策略对账。";
             return new(
                 Succeeded: false,
                 FinalAudio: prevAudio,
                 FinalMic: prevMic,
-                PolicyPendingSync: false,
+                PolicyPendingSync: !revertVerified,
                 OldSessionDisconnected: false,
                 FallbackToBasic: false,
                 IsStickyNotice: true,
-                StatusMessage: $"未能在线确认来宾音频/麦克风策略生效（{errDetail}），已保持原设置；请确认虚拟机已开机且来宾管理通道就绪。");
+                StatusMessage: msg);
         }
 
         AudioReconnectOutcome enableReconnect;
@@ -239,7 +249,7 @@ internal static class HyperVAudioToggleCoordinator
         }
         catch (Exception ex)
         {
-            var (revertVerified, _) = await TryRevertPolicyAsync(applyPolicy, prevAudio, prevMic);
+            var (revertVerified, revertDetail) = await TryRevertPolicyAsync(applyPolicy, prevAudio, prevMic);
             return new(
                 Succeeded: false,
                 FinalAudio: prevAudio,
@@ -248,7 +258,7 @@ internal static class HyperVAudioToggleCoordinator
                 OldSessionDisconnected: false,
                 FallbackToBasic: false,
                 IsStickyNotice: true,
-                StatusMessage: "重连桌面应用音频/麦克风设置失败：" + Redaction.SafeError(ex) + (revertVerified ? "" : "（策略回滚待同步）"));
+                StatusMessage: "重连桌面应用音频/麦克风设置失败：" + Redaction.SafeError(ex) + (revertVerified ? "（已回滚恢复原策略）" : $"（策略回滚待同步：{revertDetail}）"));
         }
 
         if (enableReconnect.FallbackOccurred)
@@ -269,9 +279,12 @@ internal static class HyperVAudioToggleCoordinator
                 StatusMessage: fallbackMsg);
         }
 
-        if (!enableReconnect.Connected)
+        if (!enableReconnect.Connected || (wantMic && !enableReconnect.CaptureActive))
         {
-            var (revertVerified, _) = await TryRevertPolicyAsync(applyPolicy, prevAudio, prevMic);
+            var (revertVerified, revertDetail) = await TryRevertPolicyAsync(applyPolicy, prevAudio, prevMic);
+            var reason = !enableReconnect.Connected
+                ? "未能建立增强音频会话连接"
+                : "桌面连接已建立，但未能确认麦克风音频采集通道已激活";
             return new(
                 Succeeded: false,
                 FinalAudio: prevAudio,
@@ -280,7 +293,9 @@ internal static class HyperVAudioToggleCoordinator
                 OldSessionDisconnected: false,
                 FallbackToBasic: false,
                 IsStickyNotice: true,
-                StatusMessage: "未能建立增强音频会话连接，已保持原设置。" + (revertVerified ? "" : "（策略回滚待同步）"));
+                StatusMessage: revertVerified
+                    ? $"{reason}，已回滚并回读确认恢复原设置。"
+                    : $"{reason}，且恢复原宿主机/来宾策略未确认（{revertDetail}，已标记待同步）。");
         }
 
         return new(
@@ -294,6 +309,87 @@ internal static class HyperVAudioToggleCoordinator
             StatusMessage: togglePlayback
                 ? "已开启虚拟机声音外放（增强音频会话已连接并完成来宾策略回读）。"
                 : "已开启虚拟机麦克风语音输入（增强音频会话已连接并完成来宾策略回读）。");
+    }
+
+    internal static async Task<AudioToggleOutcome> ReconcileStandaloneConnectAsync(
+        bool requestedAudio,
+        bool requestedMic,
+        AudioReconnectOutcome connectOutcome,
+        Func<bool, bool, Task<HyperV.HyperVAudioHostStatus>> applyPolicy)
+    {
+        if (connectOutcome.FallbackOccurred)
+        {
+            var (revertVerified, revertDetail) = await TryRevertPolicyAsync(applyPolicy, false, false);
+            var msg = HyperVRdpConsoleHost.DescribeEnhancedAudioFallback(
+                connectOutcome.DisconnectCode, connectOutcome.DisconnectDesc);
+            if (!revertVerified)
+                msg += $"（注意：来宾音频/麦克风策略回滚未确认：{revertDetail}，已标记待同步）";
+            return new(
+                Succeeded: false,
+                FinalAudio: false,
+                FinalMic: false,
+                PolicyPendingSync: !revertVerified,
+                OldSessionDisconnected: true,
+                FallbackToBasic: true,
+                IsStickyNotice: true,
+                StatusMessage: msg);
+        }
+
+        if (!connectOutcome.Connected)
+        {
+            if (requestedAudio || requestedMic)
+            {
+                var (revertVerified, revertDetail) = await TryRevertPolicyAsync(applyPolicy, false, false);
+                var msg = revertVerified
+                    ? "独立桌面窗口已打开但增强音频会话连接失败，已自动回滚并回读确认关闭声音/麦克风策略。"
+                    : $"独立桌面窗口已打开但增强音频会话连接失败，且策略回滚未确认（{revertDetail}，已标记待同步）。";
+                return new(
+                    Succeeded: false,
+                    FinalAudio: false,
+                    FinalMic: false,
+                    PolicyPendingSync: !revertVerified,
+                    OldSessionDisconnected: true,
+                    FallbackToBasic: false,
+                    IsStickyNotice: true,
+                    StatusMessage: msg);
+            }
+            return new(
+                Succeeded: false,
+                FinalAudio: false,
+                FinalMic: false,
+                PolicyPendingSync: false,
+                OldSessionDisconnected: false,
+                FallbackToBasic: false,
+                IsStickyNotice: true,
+                StatusMessage: "独立桌面窗口已打开，但未能建立桌面连接。可点击「返回内嵌桌面」或重试。");
+        }
+
+        if (requestedMic && !connectOutcome.CaptureActive)
+        {
+            var (revertVerified, revertDetail) = await TryRevertPolicyAsync(applyPolicy, false, false);
+            var msg = revertVerified
+                ? "独立桌面已连接但未能确认麦克风采集通道激活，已回滚关闭音频/麦克风重定向。"
+                : $"独立桌面已连接但未能确认麦克风采集通道激活，且策略回滚未确认（{revertDetail}，已标记待同步）。";
+            return new(
+                Succeeded: false,
+                FinalAudio: false,
+                FinalMic: false,
+                PolicyPendingSync: !revertVerified,
+                OldSessionDisconnected: false,
+                FallbackToBasic: false,
+                IsStickyNotice: true,
+                StatusMessage: msg);
+        }
+
+        return new(
+            Succeeded: true,
+            FinalAudio: requestedAudio,
+            FinalMic: requestedMic,
+            PolicyPendingSync: false,
+            OldSessionDisconnected: false,
+            FallbackToBasic: false,
+            IsStickyNotice: false,
+            StatusMessage: "已在独立窗口显示 Hyper-V 桌面（支持连续缩放与全屏）。点击独立窗「返回内嵌桌面」可回到程序内。");
     }
 
     internal static async Task<(bool Verified, string Error)> TryRevertPolicyAsync(

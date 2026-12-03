@@ -482,5 +482,161 @@ internal static class ThreeItemTests
             var s3 = sticky.Resolve("正在重新连接桌面…", clearSticky: true);
             Assert(!sticky.HasSticky && s3 == "正在重新连接桌面…", "explicit user action did not clear sticky notice");
         });
+        await check("audio-enable-failure-rolls-back-host-and-guest-policy", async () =>
+        {
+            // HostEnhanced/HvSocket must also be verified when enabling audio or microphone.
+            var hostOffGuestOn = HyperV.ParseAudioHostStatus("""{"hostEnhanced":false,"hvSocket":true,"guestApplied":true,"guestError":"","audioPlayback":true,"microphone":false}""");
+            Assert(hostOffGuestOn.Valid && !hostOffGuestOn.IsOnlineVerified(true, false),
+                "enabling audio passed online verification while hostEnhanced=false");
+
+            // Regression 1: Host policy written (hostEnhanced=true), guest apply fails -> must roll back host+guest to (prevAudio, prevMic) and verify readback.
+            var calls1 = new List<(bool Audio, bool Mic)>();
+            var reconnectCalls1 = 0;
+            var hostWrittenGuestFailed = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio: false, prevMic: false, wantAudio: true, wantMic: false,
+                hadActiveEnhancedSession: false, togglePlayback: true,
+                disconnectOldSession: () => Task.FromResult(true),
+                applyPolicy: (a, m) =>
+                {
+                    calls1.Add((a, m));
+                    if (a || m)
+                        return Task.FromResult(HyperV.ParseAudioHostStatus("""{"hostEnhanced":true,"hvSocket":true,"guestApplied":false,"guestError":"GUEST_POLICY_APPLY_FAILED","audioPlayback":true,"microphone":false}"""));
+                    return Task.FromResult(HyperV.ParseAudioHostStatus("""{"hostEnhanced":false,"hvSocket":true,"guestApplied":true,"guestError":"","audioPlayback":false,"microphone":false}"""));
+                },
+                reconnectDesktop: (_, _) => { reconnectCalls1++; return Task.FromResult(new AudioReconnectOutcome(true, false, 0, "")); });
+            Assert(calls1.Count == 2 && calls1[0] == (true, false) && calls1[1] == (false, false) && reconnectCalls1 == 0 &&
+                   !hostWrittenGuestFailed.Succeeded && !hostWrittenGuestFailed.FinalAudio && !hostWrittenGuestFailed.FinalMic &&
+                   !hostWrittenGuestFailed.PolicyPendingSync && hostWrittenGuestFailed.IsStickyNotice &&
+                   hostWrittenGuestFailed.StatusMessage.Contains("已回滚"),
+                "enable guest failure did not roll back mutated host policy with readback");
+
+            // Regression 2A: Guest partial write / readback mismatch AND rollback also fails -> must persist PolicyPendingSync=true.
+            var calls2 = new List<(bool Audio, bool Mic)>();
+            var readbackMismatchRevertFail = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio: true, prevMic: false, wantAudio: true, wantMic: true,
+                hadActiveEnhancedSession: true, togglePlayback: false,
+                disconnectOldSession: () => Task.FromResult(true),
+                applyPolicy: (a, m) =>
+                {
+                    calls2.Add((a, m));
+                    if (m)
+                        return Task.FromResult(HyperV.ParseAudioHostStatus("""{"hostEnhanced":true,"hvSocket":true,"guestApplied":false,"guestError":"GUEST_POLICY_READBACK_MISMATCH","audioPlayback":true,"microphone":true}"""));
+                    return Task.FromResult(HyperV.ParseAudioHostStatus("""{"hostEnhanced":true,"hvSocket":true,"guestApplied":false,"guestError":"GUEST_REVERT_UNREACHABLE","audioPlayback":true,"microphone":false}"""));
+                },
+                reconnectDesktop: (_, _) => throw new Exception("reconnect should not run after policy failure"));
+            Assert(calls2.Count == 2 && calls2[0] == (true, true) && calls2[1] == (true, false) &&
+                   !readbackMismatchRevertFail.Succeeded && readbackMismatchRevertFail.FinalAudio && !readbackMismatchRevertFail.FinalMic &&
+                   readbackMismatchRevertFail.PolicyPendingSync && readbackMismatchRevertFail.IsStickyNotice &&
+                   readbackMismatchRevertFail.StatusMessage.Contains("待同步"),
+                "enable readback mismatch with failed rollback did not retain PolicyPendingSync");
+
+            // Regression 2B: Enable policy throws mid-write AND rollback also throws -> must persist PolicyPendingSync=true.
+            var calls3 = new List<(bool Audio, bool Mic)>();
+            var throwBoth = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio: false, prevMic: false, wantAudio: false, wantMic: true,
+                hadActiveEnhancedSession: false, togglePlayback: false,
+                disconnectOldSession: () => Task.FromResult(true),
+                applyPolicy: (a, m) =>
+                {
+                    calls3.Add((a, m));
+                    throw new SetupException(m ? "guest write failed mid-way" : "guest rollback timeout");
+                },
+                reconnectDesktop: (_, _) => throw new Exception("reconnect should not run after throw"));
+            Assert(calls3.Count == 2 && calls3[0] == (false, true) && calls3[1] == (false, false) &&
+                   !throwBoth.Succeeded && !throwBoth.FinalAudio && !throwBoth.FinalMic &&
+                   throwBoth.PolicyPendingSync && throwBoth.IsStickyNotice && throwBoth.StatusMessage.Contains("待同步"),
+                "enable exception with failed rollback did not retain PolicyPendingSync");
+        });
+        await check("audio-standalone-window-connect-fail-fallback-and-success", async () =>
+        {
+            static Task<HyperV.HyperVAudioHostStatus> VerifiedPolicy(bool a, bool m) =>
+                Task.FromResult(HyperV.ParseAudioHostStatus(
+                    $"{{\"hostEnhanced\":{(a || m ? "true" : "false")},\"hvSocket\":true,\"guestApplied\":true,\"guestError\":\"\",\"audioPlayback\":{(a ? "true" : "false")},\"microphone\":{(m ? "true" : "false")}}}"));
+
+            // 1. Standalone window opened, but async connect failed -> must NOT report connected or mic active; must roll back policy.
+            var failedConnectOutcome = HyperVStandaloneRdpWindow.BuildConnectOutcome(
+                connectReturnedTrue: false, isConnected: false, fallbackOccurred: false,
+                enhancedCode: 0, enhancedDesc: "", lastCode: 516, lastDesc: "timeout", activeCaptureMode: false);
+            Assert(!failedConnectOutcome.Connected && !failedConnectOutcome.CaptureActive, "failed standalone connect reported connected/capture");
+
+            var toggleFailCalls = new List<(bool Audio, bool Mic)>();
+            var standaloneToggleFail = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio: false, prevMic: false, wantAudio: false, wantMic: true,
+                hadActiveEnhancedSession: false, togglePlayback: false,
+                disconnectOldSession: () => Task.FromResult(true),
+                applyPolicy: (a, m) => { toggleFailCalls.Add((a, m)); return VerifiedPolicy(a, m); },
+                reconnectDesktop: (_, _) => Task.FromResult(failedConnectOutcome));
+            Assert(toggleFailCalls.Count == 2 && toggleFailCalls[1] == (false, false) &&
+                   !standaloneToggleFail.Succeeded && !standaloneToggleFail.FinalAudio && !standaloneToggleFail.FinalMic &&
+                   !standaloneToggleFail.PolicyPendingSync && standaloneToggleFail.IsStickyNotice,
+                "standalone connect failure during toggle did not roll back audio/mic policy");
+
+            var directFailRevertCalls = new List<(bool Audio, bool Mic)>();
+            var standaloneDirectFail = await HyperVAudioToggleCoordinator.ReconcileStandaloneConnectAsync(
+                requestedAudio: true, requestedMic: true, failedConnectOutcome,
+                applyPolicy: (a, m) => { directFailRevertCalls.Add((a, m)); return VerifiedPolicy(a, m); });
+            Assert(directFailRevertCalls.Count == 1 && directFailRevertCalls[0] == (false, false) &&
+                   !standaloneDirectFail.Succeeded && !standaloneDirectFail.FinalAudio && !standaloneDirectFail.FinalMic &&
+                   !standaloneDirectFail.PolicyPendingSync && standaloneDirectFail.IsStickyNotice,
+                "direct standalone open failure did not roll back active audio/mic policy");
+
+            // 2. Standalone window fell back from Enhanced Session to Basic (ext=17) -> must roll back policy and set sticky fallback notice.
+            var fallbackOutcome = HyperVStandaloneRdpWindow.BuildConnectOutcome(
+                connectReturnedTrue: true, isConnected: true, fallbackOccurred: true,
+                enhancedCode: 3, enhancedDesc: "ext=17:driver failure", lastCode: 0, lastDesc: "", activeCaptureMode: false);
+            Assert(fallbackOutcome.Connected && fallbackOutcome.FallbackOccurred &&
+                   fallbackOutcome.DisconnectCode == 3 && fallbackOutcome.DisconnectDesc.Contains("ext=17") && !fallbackOutcome.CaptureActive,
+                "standalone fallback outcome mapping incorrect");
+
+            var fallbackRevertFail = await HyperVAudioToggleCoordinator.ReconcileStandaloneConnectAsync(
+                requestedAudio: true, requestedMic: true, fallbackOutcome,
+                applyPolicy: (_, _) => throw new SetupException("guest unreachable on standalone fallback revert"));
+            Assert(!fallbackRevertFail.Succeeded && fallbackRevertFail.FallbackToBasic &&
+                   !fallbackRevertFail.FinalAudio && !fallbackRevertFail.FinalMic &&
+                   fallbackRevertFail.PolicyPendingSync && fallbackRevertFail.IsStickyNotice &&
+                   fallbackRevertFail.StatusMessage.Contains("ext=17") && fallbackRevertFail.StatusMessage.Contains("待同步"),
+                "standalone enhanced fallback with failed policy revert did not set PolicyPendingSync and sticky notice");
+
+            var standaloneSticky = new StickyDesktopNoticeState();
+            var sFallback = standaloneSticky.Resolve(fallbackRevertFail.StatusMessage, isSticky: true);
+            var sAfterResize = standaloneSticky.Resolve("1920 × 1080 · 16:9 铺满");
+            Assert(sAfterResize == sFallback && standaloneSticky.HasSticky, "standalone layout status overwrote sticky fallback notice");
+
+            // 3. Standalone window succeeded with real enhanced audio + mic capture active -> persists audio/mic with clean status.
+            var successOutcome = HyperVStandaloneRdpWindow.BuildConnectOutcome(
+                connectReturnedTrue: true, isConnected: true, fallbackOccurred: false,
+                enhancedCode: 0, enhancedDesc: "", lastCode: 0, lastDesc: "", activeCaptureMode: true);
+            Assert(successOutcome.Connected && !successOutcome.FallbackOccurred && successOutcome.CaptureActive,
+                "standalone success outcome mapping incorrect");
+
+            var standaloneToggleOk = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio: true, prevMic: false, wantAudio: true, wantMic: true,
+                hadActiveEnhancedSession: true, togglePlayback: false,
+                disconnectOldSession: () => Task.FromResult(true),
+                applyPolicy: VerifiedPolicy,
+                reconnectDesktop: (_, _) => Task.FromResult(successOutcome));
+            Assert(standaloneToggleOk.Succeeded && standaloneToggleOk.FinalAudio && standaloneToggleOk.FinalMic &&
+                   !standaloneToggleOk.PolicyPendingSync && !standaloneToggleOk.IsStickyNotice,
+                "standalone verified enhanced connect did not succeed cleanly");
+
+            var standaloneDirectOk = await HyperVAudioToggleCoordinator.ReconcileStandaloneConnectAsync(
+                requestedAudio: true, requestedMic: true, successOutcome, VerifiedPolicy);
+            Assert(standaloneDirectOk.Succeeded && standaloneDirectOk.FinalAudio && standaloneDirectOk.FinalMic &&
+                   !standaloneDirectOk.PolicyPendingSync && !standaloneDirectOk.IsStickyNotice,
+                "direct standalone verified connect did not retain audio/mic");
+
+            // Connected without actual mic capture channel when mic was requested must roll back.
+            var missingCaptureOutcome = HyperVStandaloneRdpWindow.BuildConnectOutcome(
+                connectReturnedTrue: true, isConnected: true, fallbackOccurred: false,
+                enhancedCode: 0, enhancedDesc: "", lastCode: 0, lastDesc: "", activeCaptureMode: false);
+            var missingCaptureToggle = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio: false, prevMic: false, wantAudio: false, wantMic: true,
+                hadActiveEnhancedSession: false, togglePlayback: false,
+                disconnectOldSession: () => Task.FromResult(true),
+                applyPolicy: VerifiedPolicy,
+                reconnectDesktop: (_, _) => Task.FromResult(missingCaptureOutcome));
+            Assert(!missingCaptureToggle.Succeeded && !missingCaptureToggle.FinalMic && missingCaptureToggle.IsStickyNotice,
+                "standalone connect without active capture channel falsely confirmed microphone enabled");
+        });
     }
 }

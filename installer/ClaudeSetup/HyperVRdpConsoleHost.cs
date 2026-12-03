@@ -645,6 +645,9 @@ internal sealed class HyperVStandaloneRdpWindow : Window
     private readonly Func<Task> onReturnToEmbedded;
     private readonly Func<int, int, CancellationToken, Task<FullscreenAdaptationResult?>> adaptResolution;
     private readonly FullscreenResolutionRequest displayRequest = new();
+    private readonly StickyDesktopNoticeState stickyStatus = new();
+    private readonly TaskCompletionSource<AudioReconnectOutcome> initialConnectTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly CancellationTokenSource lifetimeCts = new();
     private readonly string vmId;
     private readonly bool audioPlayback;
     private readonly bool audioCapture;
@@ -653,6 +656,42 @@ internal sealed class HyperVStandaloneRdpWindow : Window
     private WindowState savedState = WindowState.Normal;
     private ResizeMode savedResize = ResizeMode.CanResize;
     private bool returning;
+    private bool closingWindow;
+
+    public bool IsConnected => rdpHost.IsConnected;
+    public bool IsEnhancedAudioActive => rdpHost.IsEnhancedAudioActive;
+    public bool IsCaptureActive => rdpHost.IsConnected && rdpHost.ActiveProfile?.AudioCaptureRedirectionMode == true;
+    public AudioReconnectOutcome? InitialConnectOutcome { get; private set; }
+    public event Action<int, string>? UnexpectedEnhancedAudioDropped;
+
+    public Task<AudioReconnectOutcome> WaitForInitialConnectAsync(CancellationToken token) =>
+        initialConnectTcs.Task.WaitAsync(token);
+
+    internal static AudioReconnectOutcome BuildConnectOutcome(
+        bool connectReturnedTrue,
+        bool isConnected,
+        bool fallbackOccurred,
+        int enhancedCode,
+        string enhancedDesc,
+        int lastCode,
+        string lastDesc,
+        bool activeCaptureMode)
+    {
+        var connected = connectReturnedTrue && isConnected;
+        return new AudioReconnectOutcome(
+            Connected: connected,
+            FallbackOccurred: fallbackOccurred,
+            DisconnectCode: fallbackOccurred ? enhancedCode : lastCode,
+            DisconnectDesc: fallbackOccurred ? enhancedDesc : lastDesc,
+            CaptureActive: connected && activeCaptureMode);
+    }
+
+    public void SetStatusNotice(string message, bool isSticky = false, bool clearSticky = false)
+    {
+        void Apply() => statusText.Text = stickyStatus.Resolve(message, isSticky: isSticky, clearSticky: clearSticky);
+        if (Dispatcher.CheckAccess()) Apply();
+        else Dispatcher.BeginInvoke(Apply);
+    }
 
     public HyperVStandaloneRdpWindow(string vmName, string vmId, Func<Task> onReturnToEmbedded,
         Func<int, int, CancellationToken, Task<FullscreenAdaptationResult?>> adaptResolution,
@@ -721,19 +760,25 @@ internal sealed class HyperVStandaloneRdpWindow : Window
         rdpHost.SourceSizeChanged += (w, h) =>
         {
             var layout = HyperVRdpDisplayGeometry.ComputeForSource(root.ActualWidth, Math.Max(0, root.ActualHeight - topBar.ActualHeight), w, h);
-            statusText.Text = layout.StatusText;
+            SetStatusNotice(layout.StatusText);
             UpdateFrame();
         };
         rdpHost.Connected += _ =>
         {
             var layout = HyperVRdpDisplayGeometry.ComputeForSource(root.ActualWidth, Math.Max(0, root.ActualHeight - topBar.ActualHeight), rdpHost.SourceWidth, rdpHost.SourceHeight);
-            statusText.Text = layout.StatusText;
+            SetStatusNotice(layout.StatusText);
             UpdateFrame();
         };
         rdpHost.Disconnected += (expected, code, desc) =>
         {
-            if (!expected)
-                statusText.Text = string.IsNullOrWhiteSpace(desc) ? $"独立桌面连接已断开（{code}）。" : $"独立桌面连接已断开：{desc}";
+            if (expected || closingWindow) return;
+            if (rdpHost.LastDisconnectedWasEnhanced)
+            {
+                SetStatusNotice(HyperVRdpConsoleHost.DescribeEnhancedAudioFallback(code, desc), isSticky: true);
+                UnexpectedEnhancedAudioDropped?.Invoke(code, desc);
+                return;
+            }
+            SetStatusNotice(string.IsNullOrWhiteSpace(desc) ? $"独立桌面连接已断开（{code}）。" : $"独立桌面连接已断开：{desc}");
         };
 
         SizeChanged += (_, _) => UpdateFrame();
@@ -747,16 +792,49 @@ internal sealed class HyperVStandaloneRdpWindow : Window
         };
         Loaded += async (_, _) =>
         {
+            if (closingWindow) return;
             UpdateFrame();
+            AudioReconnectOutcome outcome;
             try
             {
-                var ok = await rdpHost.ConnectAsync(this.vmId, CancellationToken.None, this.audioPlayback, this.audioCapture);
-                if (!ok) statusText.Text = "未能连接到独立桌面，可点击「返回内嵌桌面」或回退原生控制台。";
-                else if (rdpHost.EnhancedFallbackOccurred) statusText.Text = "增强音频会话暂不可用，已自动回退基础会话。";
+                var ok = await rdpHost.ConnectAsync(this.vmId, lifetimeCts.Token, this.audioPlayback, this.audioCapture);
+                outcome = BuildConnectOutcome(
+                    ok,
+                    rdpHost.IsConnected,
+                    rdpHost.EnhancedFallbackOccurred,
+                    rdpHost.EnhancedDisconnectCode,
+                    rdpHost.EnhancedDisconnectDesc,
+                    rdpHost.LastDisconnectCode,
+                    rdpHost.LastDisconnectDesc,
+                    rdpHost.ActiveProfile?.AudioCaptureRedirectionMode == true);
+                if (!outcome.Connected)
+                    SetStatusNotice("未能连接到独立桌面，可点击「返回内嵌桌面」或回退原生控制台。", isSticky: true);
+                else if (outcome.FallbackOccurred)
+                    SetStatusNotice(HyperVRdpConsoleHost.DescribeEnhancedAudioFallback(outcome.DisconnectCode, outcome.DisconnectDesc), isSticky: true);
             }
-            catch (Exception ex) { statusText.Text = Redaction.SafeError(ex); }
+            catch (OperationCanceledException)
+            {
+                outcome = new AudioReconnectOutcome(false, false, 0, "standalone-connect-cancelled", CaptureActive: false);
+                SetStatusNotice("独立桌面连接已取消。", isSticky: true);
+            }
+            catch (Exception ex)
+            {
+                var safe = Redaction.SafeError(ex);
+                outcome = new AudioReconnectOutcome(false, false, 0, safe, CaptureActive: false);
+                SetStatusNotice(safe, isSticky: true);
+            }
+            InitialConnectOutcome = outcome;
+            initialConnectTcs.TrySetResult(outcome);
         };
-        Closing += (_, _) => { displayRequest.Cancel(); rdpHost.Dispose(); };
+        Closing += (_, _) =>
+        {
+            closingWindow = true;
+            initialConnectTcs.TrySetResult(new AudioReconnectOutcome(false, false, 0, "standalone-closed-before-connect", CaptureActive: false));
+            try { lifetimeCts.Cancel(); } catch { }
+            displayRequest.Cancel();
+            rdpHost.Dispose();
+            lifetimeCts.Dispose();
+        };
     }
 
     private static Button MakeButton(string text, RoutedEventHandler onClick)
@@ -813,17 +891,36 @@ internal sealed class HyperVStandaloneRdpWindow : Window
         }
         if (isFullscreen && rdpHost.IsConnected)
             _ = displayRequest.TryAdaptAsync(availW, availH, VisualTreeHelper.GetDpi(root), rdpHost, adaptResolution,
-                message => statusText.Text = message);
+                message => SetStatusNotice(message));
     }
+
+    public async Task<bool> ReconnectBasicAsync(CancellationToken token)
+    {
+        if (closingWindow || !IsVisible) return false;
+        try
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, lifetimeCts.Token);
+            return await rdpHost.ConnectAsync(vmId, linked.Token, audioPlayback: false, audioCapture: false);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public async Task<bool> DisconnectAndWaitAsync(TimeSpan timeout) =>
+        await rdpHost.DisconnectAndWaitAsync(timeout);
 
     public async Task<bool> CloseCleanlyAsync()
     {
         var disconnected = await rdpHost.DisconnectAndWaitAsync(TimeSpan.FromSeconds(3));
         if (!disconnected)
         {
-            statusText.Text = "未能确认独立桌面断开，已保留当前窗口以避免会话冲突。请稍后重试。";
+            SetStatusNotice("未能确认独立桌面断开，已保留当前窗口以避免会话冲突。请稍后重试。", isSticky: true);
             return false;
         }
+        closingWindow = true;
+        initialConnectTcs.TrySetResult(new AudioReconnectOutcome(false, false, 0, "standalone-closed", CaptureActive: false));
         rdpHost.Dispose();
         if (IsVisible) Close();
         return true;
@@ -838,9 +935,11 @@ internal sealed class HyperVStandaloneRdpWindow : Window
             var disconnected = await rdpHost.DisconnectAndWaitAsync(TimeSpan.FromSeconds(3));
             if (!disconnected)
             {
-                statusText.Text = "未能确认独立桌面断开，已保留当前窗口以避免会话冲突。请稍后重试。";
+                SetStatusNotice("未能确认独立桌面断开，已保留当前窗口以避免会话冲突。请稍后重试。", isSticky: true);
                 return;
             }
+            closingWindow = true;
+            initialConnectTcs.TrySetResult(new AudioReconnectOutcome(false, false, 0, "standalone-returned-embedded", CaptureActive: false));
             rdpHost.Dispose();
             Close();
             await onReturnToEmbedded();
