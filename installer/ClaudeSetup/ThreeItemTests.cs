@@ -381,16 +381,21 @@ internal static class ThreeItemTests
             var integrations = Catalog.EmbeddedText("Integrations.ps1");
             Assert(integrations.Contains("AllowAudioPlayback") && integrations.Contains("AllowAudioCapture") &&
                    integrations.Contains("fDisableCam=") && integrations.Contains("fDisableCameraRedir=1") &&
-                   integrations.Contains("fDisableCpm=1"),
-                "Integrations.ps1 missing unified redirection policy (including fDisableCpm)");
+                   integrations.Contains("fDisableCpm=1") &&
+                   integrations.Contains("Restart-Service -Name 'TermService' -Force") &&
+                   integrations.Contains("31c5ce94259d4006a9e4#"),
+                "Integrations.ps1 missing unified redirection policy or safe TermService reload");
 
             var worker = Catalog.EmbeddedText("HyperVWorker.ps1");
             Assert(worker.Contains("'set-audio-policy'") && worker.Contains("fDisableCameraRedir=1") &&
                    worker.Contains("fDisableCpm=1") &&
+                   worker.Contains("Restart-Service -Name 'TermService' -Force") &&
+                   worker.Contains("UmRdpService") &&
+                   worker.Contains("31c5ce94259d4006a9e4") &&
                    worker.Contains("'set-autologon'") && worker.Contains("LsaStorePrivateData") &&
                    worker.Contains("HasDefaultPassword") &&
                    worker.Contains("Remove-ItemProperty -Path $winlogon -Name DefaultPassword"),
-                "HyperVWorker.ps1 missing audio/printer policy or LSA autologon readback guarantees");
+                "HyperVWorker.ps1 missing audio/printer policy, TermService policy reload, or LSA autologon readback guarantees");
             return Task.CompletedTask;
         });
         await check("autologon-offline-revoke-blocked-until-online-readback", () =>

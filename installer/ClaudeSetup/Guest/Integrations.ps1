@@ -652,6 +652,7 @@ function Configure-AdsPower {
 function Set-HyperVGuestRedirectionPolicy([bool]$AllowClipboard, [bool]$AllowAudioPlayback = $false, [bool]$AllowAudioCapture = $false) {
     $tsPolicy='HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
     if(-not(Test-Path -LiteralPath $tsPolicy)){New-Item -Path $tsPolicy -Force | Out-Null}
+    $prevVals=Get-ItemProperty -LiteralPath $tsPolicy -ErrorAction SilentlyContinue
     $locked=@{
         fDisableClip=$(if($AllowClipboard){0}else{1})
         fDisableCdm=1
@@ -664,11 +665,29 @@ function Set-HyperVGuestRedirectionPolicy([bool]$AllowClipboard, [bool]$AllowAud
         fDisableCameraRedir=1
         fDisableCcm=1
     }
+    $changed=$false
     foreach($entry in $locked.GetEnumerator()){
+        $prevProp=if($prevVals){$prevVals.PSObject.Properties[$entry.Key]}else{$null}
+        if($null -eq $prevProp -or [int]$prevProp.Value -ne [int]$entry.Value){$changed=$true}
         New-ItemProperty -Path $tsPolicy -Name $entry.Key -PropertyType DWord -Value ([int]$entry.Value) -Force | Out-Null
     }
     if(-not $AllowClipboard){
         Get-Process -Name 'rdpclip' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+    if($changed){
+        $tsSvc=Get-Service -Name 'TermService' -ErrorAction SilentlyContinue
+        if($tsSvc -and $tsSvc.Status -eq 'Running'){
+            $qs=''
+            try{$qs=((& "$env:SystemRoot\System32\query.exe" session 2>$null) -join "`n")}catch{$qs=''}
+            if($qs -notmatch '31c5ce94259d4006a9e4#'){
+                $umSvc=Get-Service -Name 'UmRdpService' -ErrorAction SilentlyContinue
+                $umWasRunning=($null -ne $umSvc -and $umSvc.Status -eq 'Running')
+                try{
+                    Restart-Service -Name 'TermService' -Force -ErrorAction SilentlyContinue
+                    if($umWasRunning){Start-Service -Name 'UmRdpService' -ErrorAction SilentlyContinue}
+                }catch{}
+            }
+        }
     }
 }
 function Select-PreferredHyperVDisplayMode($Modes, [int]$ViewportWidth, [int]$ViewportHeight) {

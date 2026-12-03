@@ -205,6 +205,8 @@ public sealed partial class SetupWindow
                 status = repairGpu
                     ? await backend.RepairGpuSharing(target, credentials!)
                     : await backend.ChangeGpuSharing(target, turnOn, credentials);
+                SetDesktopConnectionStatus("共享 GPU 配置已更新。", clearSticky: true);
+                standaloneRdpWindow?.SetStatusNotice("共享 GPU 配置已更新。", clearSticky: true);
                 ShowStatus();
             }
             catch (Exception ex)
