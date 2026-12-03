@@ -390,12 +390,14 @@ internal static class ThreeItemTests
             Assert(worker.Contains("'set-audio-policy'") && worker.Contains("fDisableCameraRedir=1") &&
                    worker.Contains("fDisableCpm=1") &&
                    worker.Contains("Restart-Service -Name 'TermService' -Force") &&
+                   worker.Contains("$needsTermServiceReload=($policyChanged -or (-not $hasActiveEnhanced))") &&
+                   worker.Contains("31c5ce94259d4006a9e4#") &&
                    worker.Contains("UmRdpService") &&
                    worker.Contains("31c5ce94259d4006a9e4") &&
                    worker.Contains("'set-autologon'") && worker.Contains("LsaStorePrivateData") &&
                    worker.Contains("HasDefaultPassword") &&
                    worker.Contains("Remove-ItemProperty -Path $winlogon -Name DefaultPassword"),
-                "HyperVWorker.ps1 missing audio/printer policy, TermService policy reload, or LSA autologon readback guarantees");
+                "HyperVWorker.ps1 missing audio/printer policy, idempotent TermService policy reload, or LSA autologon readback guarantees");
             return Task.CompletedTask;
         });
         await check("autologon-offline-revoke-blocked-until-online-readback", () =>

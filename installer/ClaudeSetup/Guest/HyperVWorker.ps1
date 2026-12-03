@@ -2892,6 +2892,7 @@ try {
                                         if($sys.Manufacturer -ne 'Microsoft Corporation' -or $sys.Model -ne 'Virtual Machine' -or $id.vmId -ne $vmId -or $id.workspaceId -ne $workspaceId){throw 'VM_SCOPE'}
                                         $policy='HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
                                         if(-not(Test-Path -LiteralPath $policy)){New-Item -Path $policy -Force | Out-Null}
+                                        $prevVals=Get-ItemProperty -LiteralPath $policy -ErrorAction SilentlyContinue
                                         $expected=@{
                                             fDisableClip=[int](-not $allowClip)
                                             fDisableCdm=1
@@ -2904,7 +2905,10 @@ try {
                                             fDisableCameraRedir=1
                                             fDisableCcm=1
                                         }
+                                        $policyChanged=$false
                                         foreach($entry in $expected.GetEnumerator()){
+                                            $prevProp=if($prevVals){$prevVals.PSObject.Properties[$entry.Key]}else{$null}
+                                            if($null -eq $prevProp -or [int]$prevProp.Value -ne [int]$entry.Value){$policyChanged=$true}
                                             New-ItemProperty -Path $policy -Name $entry.Key -PropertyType DWord -Value ([int]$entry.Value) -Force | Out-Null
                                         }
                                         $vals=Get-ItemProperty -LiteralPath $policy
@@ -2913,29 +2917,35 @@ try {
                                             if($null -eq $p -or [int]$p.Value -ne [int]$entry.Value){return $false}
                                         }
                                         # termsrv.dll only reads HKLM Terminal Services Machine Group Policy (fDisableCam/fDisableClip)
-                                        # inside CRemoteConnectionManager::Start(). Reload TermService so updated audio policy takes
-                                        # effect immediately on the next Enhanced Session (both enable and revoke) without rebooting.
+                                        # inside CRemoteConnectionManager::Start(). Reload TermService whenever policy changed or no
+                                        # active Enhanced Session is connected; skip restarting TermService during idempotent reconnect
+                                        # reconciliation when policy is already identical and an Enhanced Session is live.
                                         $tsSvc=Get-Service -Name 'TermService' -ErrorAction SilentlyContinue
                                         $umSvc=Get-Service -Name 'UmRdpService' -ErrorAction SilentlyContinue
                                         $umWasRunning=($null -ne $umSvc -and $umSvc.Status -eq 'Running')
+                                        $hasActiveEnhanced=$false
+                                        try{$hasActiveEnhanced=(((& "$env:SystemRoot\System32\query.exe" session 2>$null) -join "`n") -match '31c5ce94259d4006a9e4#')}catch{$hasActiveEnhanced=$false}
+                                        $needsTermServiceReload=($policyChanged -or (-not $hasActiveEnhanced))
                                         if($allowAudio -or $allowMic){
                                             if($null -eq $tsSvc){return $false}
-                                            if($tsSvc.Status -eq 'Running'){Restart-Service -Name 'TermService' -Force -ErrorAction Stop}
-                                            else{Start-Service -Name 'TermService' -ErrorAction Stop}
+                                            if($tsSvc.Status -ne 'Running'){Start-Service -Name 'TermService' -ErrorAction Stop}
+                                            elseif($needsTermServiceReload){Restart-Service -Name 'TermService' -Force -ErrorAction Stop}
                                             foreach($svcName in @('UmRdpService','AudioEndpointBuilder','Audiosrv')){
                                                 $svc=Get-Service -Name $svcName -ErrorAction SilentlyContinue
                                                 if($svc -and $svc.Status -ne 'Running'){Start-Service -Name $svcName -ErrorAction SilentlyContinue}
                                             }
-                                            for($wait=0;$wait -lt 30;$wait++){
-                                                $tsNow=Get-Service -Name 'TermService' -ErrorAction SilentlyContinue
-                                                $qs=''
-                                                try{$qs=((& "$env:SystemRoot\System32\query.exe" session 2>$null) -join "`n")}catch{$qs=''}
-                                                if($tsNow -and $tsNow.Status -eq 'Running' -and $qs -match '31c5ce94259d4006a9e4'){break}
-                                                Start-Sleep -Milliseconds 200
+                                            if($needsTermServiceReload -or $tsSvc.Status -ne 'Running'){
+                                                for($wait=0;$wait -lt 30;$wait++){
+                                                    $tsNow=Get-Service -Name 'TermService' -ErrorAction SilentlyContinue
+                                                    $qs=''
+                                                    try{$qs=((& "$env:SystemRoot\System32\query.exe" session 2>$null) -join "`n")}catch{$qs=''}
+                                                    if($tsNow -and $tsNow.Status -eq 'Running' -and $qs -match '31c5ce94259d4006a9e4'){break}
+                                                    Start-Sleep -Milliseconds 200
+                                                }
                                             }
                                             $tsFinal=Get-Service -Name 'TermService' -ErrorAction SilentlyContinue
                                             if(-not $tsFinal -or $tsFinal.Status -ne 'Running'){return $false}
-                                        }elseif($tsSvc -and $tsSvc.Status -eq 'Running'){
+                                        }elseif($tsSvc -and $tsSvc.Status -eq 'Running' -and $needsTermServiceReload){
                                             Restart-Service -Name 'TermService' -Force -ErrorAction Stop
                                             if($umWasRunning){Start-Service -Name 'UmRdpService' -ErrorAction SilentlyContinue}
                                             $tsFinal=Get-Service -Name 'TermService' -ErrorAction SilentlyContinue
