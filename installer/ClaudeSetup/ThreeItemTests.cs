@@ -638,5 +638,157 @@ internal static class ThreeItemTests
             Assert(!missingCaptureToggle.Succeeded && !missingCaptureToggle.FinalMic && missingCaptureToggle.IsStickyNotice,
                 "standalone connect without active capture channel falsely confirmed microphone enabled");
         });
+        await check("audio-no-rdp-session-and-native-vmconnect-surface-gating", async () =>
+        {
+            static Task<HyperV.HyperVAudioHostStatus> VerifiedPolicy(bool a, bool m) =>
+                Task.FromResult(HyperV.ParseAudioHostStatus(
+                    $"{{\"hostEnhanced\":{(a || m ? "true" : "false")},\"hvSocket\":true,\"guestApplied\":true,\"guestError\":\"\",\"audioPlayback\":{(a ? "true" : "false")},\"microphone\":{(m ? "true" : "false")}}}"));
+
+            // Button enablement: enabling blocked without live Embedded/Standalone RDP; revoking stays allowed.
+            Assert(!HyperVAudioToggleCoordinator.CanToggleOnSurface(HyperVAudioSessionSurface.NoRdpSession, currentlyEnabled: false) &&
+                   HyperVAudioToggleCoordinator.CanToggleOnSurface(HyperVAudioSessionSurface.NoRdpSession, currentlyEnabled: true) &&
+                   !HyperVAudioToggleCoordinator.CanToggleOnSurface(HyperVAudioSessionSurface.NativeVmConnect, currentlyEnabled: false) &&
+                   HyperVAudioToggleCoordinator.CanToggleOnSurface(HyperVAudioSessionSurface.NativeVmConnect, currentlyEnabled: true) &&
+                   HyperVAudioToggleCoordinator.CanToggleOnSurface(HyperVAudioSessionSurface.EmbeddedRdp, currentlyEnabled: false) &&
+                   HyperVAudioToggleCoordinator.CanToggleOnSurface(HyperVAudioSessionSurface.StandaloneRdp, currentlyEnabled: false),
+                "audio/mic surface button enablement rules incorrect");
+
+            // Entry 1: Guest running but NO active RDP session -> enable rejected without mutating policy or faking connected.
+            var noRdpPolicyCalls = 0;
+            var noRdpReconnectCalls = 0;
+            var noRdpEnable = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio: false, prevMic: false, wantAudio: false, wantMic: true,
+                hadActiveEnhancedSession: false, togglePlayback: false,
+                disconnectOldSession: () => Task.FromResult(true),
+                applyPolicy: (a, m) => { noRdpPolicyCalls++; return VerifiedPolicy(a, m); },
+                reconnectDesktop: (_, _) => { noRdpReconnectCalls++; return Task.FromResult(new AudioReconnectOutcome(false, false, 0, "no-active-rdp-session")); },
+                surface: HyperVAudioSessionSurface.NoRdpSession);
+            Assert(noRdpPolicyCalls == 0 && noRdpReconnectCalls == 0 &&
+                   !noRdpEnable.Succeeded && !noRdpEnable.FinalMic && noRdpEnable.IsStickyNotice &&
+                   noRdpEnable.StatusMessage.Contains("没有已连接的") &&
+                   !noRdpEnable.StatusMessage.Contains("已开启") && !noRdpEnable.StatusMessage.Contains("增强音频会话已连接"),
+                "enable mic without RDP session falsely mutated policy or reported connected");
+
+            // Entry 1B: Revoking saved mic when NO active RDP session -> cleans saved guest/host policy without faking RDP reconnect.
+            var noRdpRevokePolicyCalls = 0;
+            var noRdpRevokeReconnectCalls = 0;
+            var noRdpRevoke = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio: false, prevMic: true, wantAudio: false, wantMic: false,
+                hadActiveEnhancedSession: false, togglePlayback: false,
+                disconnectOldSession: () => Task.FromResult(true),
+                applyPolicy: (a, m) => { noRdpRevokePolicyCalls++; return VerifiedPolicy(a, m); },
+                reconnectDesktop: (_, _) => { noRdpRevokeReconnectCalls++; return Task.FromResult(new AudioReconnectOutcome(false, false, 0, "no-active-rdp-session")); },
+                surface: HyperVAudioSessionSurface.NoRdpSession);
+            Assert(noRdpRevokePolicyCalls == 1 && noRdpRevokeReconnectCalls == 0 &&
+                   noRdpRevoke.Succeeded && !noRdpRevoke.FinalMic && !noRdpRevoke.PolicyPendingSync &&
+                   noRdpRevoke.StatusMessage.Contains("无已连接 RDP"),
+                "revoking mic without RDP session failed to clear saved authorization cleanly");
+
+            // Entry 2: Native VMConnect console -> enable rejected; revoke clears saved authorization cleanly.
+            var vmConnectPolicyCalls = 0;
+            var vmConnectEnable = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio: false, prevMic: false, wantAudio: true, wantMic: false,
+                hadActiveEnhancedSession: false, togglePlayback: true,
+                disconnectOldSession: () => Task.FromResult(true),
+                applyPolicy: (a, m) => { vmConnectPolicyCalls++; return VerifiedPolicy(a, m); },
+                reconnectDesktop: (_, _) => throw new Exception("must not reconnect on native VMConnect enable"),
+                surface: HyperVAudioSessionSurface.NativeVmConnect);
+            Assert(vmConnectPolicyCalls == 0 && !vmConnectEnable.Succeeded && !vmConnectEnable.FinalAudio &&
+                   vmConnectEnable.IsStickyNotice && vmConnectEnable.StatusMessage.Contains("原生控制台"),
+                "enable audio on native VMConnect was not rejected accurately");
+
+            var vmConnectRevokeReconnects = 0;
+            var vmConnectRevoke = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio: true, prevMic: true, wantAudio: true, wantMic: false,
+                hadActiveEnhancedSession: false, togglePlayback: false,
+                disconnectOldSession: () => Task.FromResult(true),
+                applyPolicy: VerifiedPolicy,
+                reconnectDesktop: (_, _) => { vmConnectRevokeReconnects++; return Task.FromResult(new AudioReconnectOutcome(false, false, 0, "")); },
+                surface: HyperVAudioSessionSurface.NativeVmConnect);
+            Assert(vmConnectRevokeReconnects == 0 && vmConnectRevoke.Succeeded && !vmConnectRevoke.FinalMic &&
+                   vmConnectRevoke.StatusMessage.Contains("原生控制台"),
+                "revoke mic on native VMConnect failed or attempted unwanted RDP reconnect");
+        });
+        await check("audio-standalone-timeout-late-success-close-cancel-and-basic-fallback-failure", async () =>
+        {
+            // 1. Timeout cancels standalone connect token, releases session, and ignores a late Connected=true/CaptureActive=true result.
+            using (var lifetime = new CancellationTokenSource())
+            using (var attempt = new StandaloneConnectAttempt(lifetime.Token))
+            {
+                var lateResult = new TaskCompletionSource<AudioReconnectOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var capturedToken = CancellationToken.None;
+                var disconnectCalls = 0;
+                var runTask = attempt.RunAsync(
+                    async ct =>
+                    {
+                        capturedToken = ct;
+                        return await lateResult.Task;
+                    },
+                    () => { Interlocked.Increment(ref disconnectCalls); return Task.FromResult(true); });
+
+                var released = await attempt.CancelAndReleaseAsync(
+                    "standalone-connect-timeout",
+                    () => { Interlocked.Increment(ref disconnectCalls); return Task.FromResult(true); },
+                    TimeSpan.FromMilliseconds(80));
+                Assert(released && capturedToken.IsCancellationRequested && attempt.IsCancelled,
+                    "standalone timeout did not propagate cancellation to connect attempt");
+
+                // Simulate late success arriving AFTER main window already timed out and rolled back.
+                lateResult.TrySetResult(new AudioReconnectOutcome(true, false, 0, "", CaptureActive: true));
+                await runTask;
+                var finalOutcome = await attempt.WaitAsync(CancellationToken.None);
+                Assert(!finalOutcome.Connected && !finalOutcome.CaptureActive &&
+                       finalOutcome.DisconnectDesc == "standalone-connect-timeout" && disconnectCalls >= 2,
+                    "late standalone connect success was not torn down or overrode timeout outcome");
+            }
+
+            // 2. Closing standalone window cancels in-flight connect cleanly and releases session.
+            using (var lifetime = new CancellationTokenSource())
+            using (var attempt = new StandaloneConnectAttempt(lifetime.Token))
+            {
+                var connectCancelled = false;
+                var disconnectCalls = 0;
+                var runTask = attempt.RunAsync(
+                    async ct =>
+                    {
+                        try { await Task.Delay(Timeout.Infinite, ct); }
+                        catch (OperationCanceledException) { connectCancelled = true; throw; }
+                        return new AudioReconnectOutcome(true, false, 0, "", CaptureActive: true);
+                    },
+                    () => { Interlocked.Increment(ref disconnectCalls); return Task.FromResult(true); });
+
+                var released = await attempt.CancelAndReleaseAsync(
+                    "standalone-closed-before-connect",
+                    () => { Interlocked.Increment(ref disconnectCalls); return Task.FromResult(true); },
+                    TimeSpan.FromSeconds(1));
+                await runTask;
+                var closeOutcome = await attempt.WaitAsync(CancellationToken.None);
+                Assert(released && connectCancelled && disconnectCalls >= 1 &&
+                       !closeOutcome.Connected && !closeOutcome.CaptureActive &&
+                       closeOutcome.DisconnectDesc == "standalone-closed-before-connect",
+                    "closing standalone window did not cancel in-flight connect and release session");
+            }
+
+            // 3. Post-drop Basic fallback failure must NOT falsely claim Basic connected; must display disconnected + retry cue.
+            var basicFailedMsg = HyperVAudioToggleCoordinator.DescribeEnhancedDropRecovery(
+                disconnectCode: 3, disconnectDesc: "ext=17:driver failed",
+                basicReconnected: false, revertVerified: true, revertError: "");
+            Assert(!basicFailedMsg.Contains("已自动回退基础会话") &&
+                   basicFailedMsg.Contains("回退基础会话重连失败") &&
+                   basicFailedMsg.Contains("重新连接桌面"),
+                "Basic fallback failure falsely reported fallback connected or lacked retry cue");
+
+            var basicFailedAndPendingMsg = HyperVAudioToggleCoordinator.DescribeEnhancedDropRecovery(
+                disconnectCode: 3, disconnectDesc: "ext=17:driver failed",
+                basicReconnected: false, revertVerified: false, revertError: "GUEST_UNREACHABLE");
+            Assert(basicFailedAndPendingMsg.Contains("回退基础会话重连失败") && basicFailedAndPendingMsg.Contains("待同步"),
+                "Basic fallback failure with failed policy revert omitted pending sync notice");
+
+            var basicOkMsg = HyperVAudioToggleCoordinator.DescribeEnhancedDropRecovery(
+                disconnectCode: 3, disconnectDesc: "ext=17:driver failed",
+                basicReconnected: true, revertVerified: true, revertError: "");
+            Assert(basicOkMsg.Contains("已自动回退基础会话") && basicOkMsg.Contains("Windows 26300 + GPU-P"),
+                "Verified Basic fallback recovery message incorrect");
+        });
     }
 }

@@ -1746,25 +1746,33 @@ public sealed partial class SetupWindow
         try
         {
             using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-            waitCts.CancelAfter(TimeSpan.FromSeconds(35));
+            waitCts.CancelAfter(TimeSpan.FromSeconds(42));
             connectOutcome = await createdStandalone.WaitForInitialConnectAsync(waitCts.Token);
         }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
-            connectOutcome = new(false, false, 0, "standalone-connect-timeout", CaptureActive: false);
+            var reason = token.IsCancellationRequested ? "standalone-connect-cancelled" : "standalone-connect-timeout";
+            var released = await createdStandalone.CancelInitialConnectAndReleaseAsync(reason, TimeSpan.FromSeconds(4));
+            var desc = released ? reason : $"{reason}-release-unconfirmed";
+            connectOutcome = new(false, false, 0, desc, CaptureActive: !released && createdStandalone.IsCaptureActive);
         }
         catch (Exception ex)
         {
-            connectOutcome = new(false, false, 0, Redaction.SafeError(ex), CaptureActive: false);
+            var released = await createdStandalone.CancelInitialConnectAndReleaseAsync("standalone-connect-error", TimeSpan.FromSeconds(3));
+            connectOutcome = new(false, false, 0, Redaction.SafeError(ex), CaptureActive: !released && createdStandalone.IsCaptureActive);
         }
 
-        if (connectOutcome.Connected && ReferenceEquals(standaloneRdpWindow, createdStandalone))
+        // Ignore any late/stale result if this standalone window was closed or replaced while connecting.
+        if (!ReferenceEquals(standaloneRdpWindow, createdStandalone))
+        {
+            await createdStandalone.CancelInitialConnectAndReleaseAsync("standalone-window-replaced", TimeSpan.FromSeconds(2));
+            return new(false, false, 0, "standalone-window-replaced", CaptureActive: false);
+        }
+
+        if (connectOutcome.Connected)
             StartHyperVDirectClipboardSync(vmId);
 
         if (managedByAudioToggle)
-            return connectOutcome;
-
-        if (!ReferenceEquals(standaloneRdpWindow, createdStandalone))
             return connectOutcome;
 
         var credentials = GpuCredentialsFor(task);
@@ -1774,6 +1782,8 @@ public sealed partial class SetupWindow
             requestedMic,
             connectOutcome,
             (a, m) => ApplyHyperVAudioPolicyCoreAsync(task, credentials, a, m, policyCts.Token));
+        if (!ReferenceEquals(standaloneRdpWindow, createdStandalone))
+            return new(false, false, 0, "standalone-window-replaced", CaptureActive: false);
         if (requestedAudio || requestedMic || reconciled.PolicyPendingSync ||
             reconciled.FinalAudio != task.Options.AudioPlaybackEnabled ||
             reconciled.FinalMic != task.Options.MicrophoneEnabled)
@@ -1958,6 +1968,7 @@ public sealed partial class SetupWindow
         }
         var showOobeBanner = state.Options.PlatformId == "hyperv" && !string.IsNullOrEmpty(state.VmId) &&
             !state.Completed.Contains("guest-ready") && (busy || state.Completed.Contains("windows-started"));
+        UpdateHyperVAudioControls();
         if (desktopOobeBanner is not null)
             desktopOobeBanner.Visibility = showOobeBanner ? Visibility.Visible : Visibility.Collapsed;
         if (desktopRecoverDisplay is not null)
@@ -2711,28 +2722,49 @@ public sealed partial class SetupWindow
         UpdateHyperVAudioControls();
     }
 
+    private HyperVAudioSessionSurface CurrentHyperVAudioSurface()
+    {
+        if (hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp && hyperVRdpHost?.IsConnected == true)
+            return HyperVAudioSessionSurface.EmbeddedRdp;
+        if (hyperVDesktopMode == HyperVDesktopMode.StandaloneRdp && standaloneRdpWindow is { IsVisible: true, IsConnected: true })
+            return HyperVAudioSessionSurface.StandaloneRdp;
+        if (hyperVDesktopMode == HyperVDesktopMode.FallbackVmConnect || consoleHost?.IsAttached == true)
+            return HyperVAudioSessionSurface.NativeVmConnect;
+        return HyperVAudioSessionSurface.NoRdpSession;
+    }
+
     private void UpdateHyperVAudioControls()
     {
         var show = state.Options.PlatformId == "hyperv" && !string.IsNullOrEmpty(state.VmId);
-        var enabled = show && !changingAudioRedirection && !handlingEnhancedDrop && !busy && !shuttingDownVm;
+        var baseEnabled = show && !changingAudioRedirection && !handlingEnhancedDrop && !busy && !shuttingDownVm;
+        var surface = CurrentHyperVAudioSurface();
         var pendingHint = state.AudioPolicyPendingSync ? "（存在来宾策略待同步，请在虚拟机在线时点击重试）" : "";
+        var unavailableHint = surface == HyperVAudioSessionSurface.NativeVmConnect
+            ? "当前使用原生控制台（VMConnect），请先点击「重新连接桌面」切回内嵌或独立桌面后再开启。"
+            : "请先连接内嵌或独立虚拟机桌面后，再开启声音/麦克风。";
         if (desktopAudioButton is not null)
         {
+            var canToggleAudio = HyperVAudioToggleCoordinator.CanToggleOnSurface(surface, state.Options.AudioPlaybackEnabled);
             desktopAudioButton.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-            desktopAudioButton.IsEnabled = enabled;
+            desktopAudioButton.IsEnabled = baseEnabled && canToggleAudio;
             desktopAudioButton.Content = state.Options.AudioPlaybackEnabled ? "🔊 声音开" : "🔇 声音关";
             desktopAudioButton.ToolTip = (state.Options.AudioPlaybackEnabled
-                ? "虚拟机声音外放已开启（点击关闭；若麦克风同时关闭将自动回退基础会话）"
-                : "虚拟机声音外放已关闭（点击开启并重连桌面进入增强音频会话）") + pendingHint;
+                ? "虚拟机声音外放已开启（点击关闭并清理授权；若麦克风同时关闭将自动回退基础会话）"
+                : canToggleAudio
+                    ? "虚拟机声音外放已关闭（点击开启并重连桌面进入增强音频会话）"
+                    : unavailableHint) + pendingHint;
         }
         if (desktopMicButton is not null)
         {
+            var canToggleMic = HyperVAudioToggleCoordinator.CanToggleOnSurface(surface, state.Options.MicrophoneEnabled);
             desktopMicButton.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-            desktopMicButton.IsEnabled = enabled;
+            desktopMicButton.IsEnabled = baseEnabled && canToggleMic;
             desktopMicButton.Content = state.Options.MicrophoneEnabled ? "🎙 麦开" : "🎙 麦关";
             desktopMicButton.ToolTip = (state.Options.MicrophoneEnabled
-                ? "虚拟机麦克风语音输入已开启（点击立即断开采集会话并撤回麦克风重定向）"
-                : "虚拟机麦克风语音输入默认关闭（点击仅按需开启并重连生效）") + pendingHint;
+                ? "虚拟机麦克风语音输入已开启（点击立即断开采集会话并撤回麦克风重定向；无 RDP 会话时也可清理已保存授权）"
+                : canToggleMic
+                    ? "虚拟机麦克风语音输入默认关闭（点击仅按需开启并重连生效）"
+                    : unavailableHint) + pendingHint;
         }
     }
 
@@ -2783,34 +2815,51 @@ public sealed partial class SetupWindow
 
             var credentials = GpuCredentialsFor(original);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+            const string interimMsg = "增强音频会话已断开，正在回滚音麦策略并尝试回退基础会话…";
+            SetDesktopConnectionStatus(interimMsg, isSticky: true);
+            standaloneRdpWindow?.SetStatusNotice(interimMsg, isSticky: true);
+
             var (revertVerified, revertError) = await HyperVAudioToggleCoordinator.TryRevertPolicyAsync(
                 (a, m) => ApplyHyperVAudioPolicyCoreAsync(original, credentials, a, m, timeout.Token));
 
             PersistHyperVAudioState(original, audioPlayback: false, microphone: false, pendingSync: !revertVerified);
-            var msg = HyperVRdpConsoleHost.DescribeEnhancedAudioFallback(disconnectCode, disconnectDesc);
-            if (!revertVerified)
-                msg += $"（注意：来宾音频/麦克风策略回滚未确认：{revertError}，已标记待同步）";
-            SetDesktopConnectionStatus(msg, isSticky: true);
-            standaloneRdpWindow?.SetStatusNotice(msg, isSticky: true);
             UpdateHyperVAudioControls();
 
+            bool basicReconnected;
             if (reconnectBasic && !closingDesktop && !shuttingDownVm && state.VmId == original.VmId)
             {
                 if (fromStandalone && standaloneRdpWindow is { IsVisible: true } activeStandalone)
                 {
-                    await activeStandalone.ReconnectBasicAsync(timeout.Token);
+                    basicReconnected = await activeStandalone.ReconnectBasicAsync(timeout.Token);
                 }
                 else if (section == 7)
                 {
-                    await ConnectDesktop(requested: true, renewHyperVRdp: true);
+                    await ConnectDesktop(requested: true, renewHyperVRdp: true, allowEnhancedAudio: false);
+                    basicReconnected = hyperVRdpHost?.IsConnected == true;
+                }
+                else
+                {
+                    basicReconnected = false;
                 }
             }
+            else
+            {
+                basicReconnected = fromStandalone
+                    ? standaloneRdpWindow?.IsConnected == true
+                    : hyperVRdpHost?.IsConnected == true;
+            }
+
+            var msg = HyperVAudioToggleCoordinator.DescribeEnhancedDropRecovery(
+                disconnectCode, disconnectDesc, basicReconnected, revertVerified, revertError);
+            SetDesktopConnectionStatus(msg, isSticky: true);
+            standaloneRdpWindow?.SetStatusNotice(msg, isSticky: true);
+            UpdateHyperVAudioControls();
         }
         catch (Exception ex)
         {
             PersistHyperVAudioState(original, audioPlayback: false, microphone: false, pendingSync: true);
-            var errMsg = HyperVRdpConsoleHost.DescribeEnhancedAudioFallback(disconnectCode, disconnectDesc) +
-                $"（回退恢复异常：{Redaction.SafeError(ex)}）";
+            var errMsg = HyperVAudioToggleCoordinator.DescribeEnhancedDropRecovery(
+                disconnectCode, disconnectDesc, basicReconnected: false, revertVerified: false, revertError: Redaction.SafeError(ex));
             SetDesktopConnectionStatus(errMsg, isSticky: true);
             standaloneRdpWindow?.SetStatusNotice(errMsg, isSticky: true);
         }
@@ -2831,17 +2880,18 @@ public sealed partial class SetupWindow
         var prevMic = original.Options.MicrophoneEnabled;
         var wantAudio = togglePlayback ? !prevAudio : prevAudio;
         var wantMic = togglePlayback ? prevMic : !prevMic;
+        var surface = CurrentHyperVAudioSurface();
 
         stickyDesktopNotice.Clear();
         changingAudioRedirection = true;
         UpdateHyperVAudioControls();
-        SetDesktopConnectionStatus("正在更新宿主机与来宾音频策略，并准备重连桌面生效…", clearSticky: true);
-        standaloneRdpWindow?.SetStatusNotice("正在更新宿主机与来宾音频策略，并准备重连桌面生效…", clearSticky: true);
+        SetDesktopConnectionStatus("正在更新宿主机与来宾音频策略，并准备同步桌面状态…", clearSticky: true);
+        standaloneRdpWindow?.SetStatusNotice("正在更新宿主机与来宾音频策略，并准备同步桌面状态…", clearSticky: true);
         try
         {
             var credentials = GpuCredentialsFor(original);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-            var wasStandalone = hyperVDesktopMode == HyperVDesktopMode.StandaloneRdp && standaloneRdpWindow is not null;
+            var wasStandalone = surface == HyperVAudioSessionSurface.StandaloneRdp;
             var hadActiveEnhanced =
                 (hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp && hyperVRdpHost?.IsEnhancedAudioActive == true) ||
                 (wasStandalone && (standaloneRdpWindow?.IsEnhancedAudioActive == true ||
@@ -2890,14 +2940,16 @@ public sealed partial class SetupWindow
                     var standaloneOutcome = await OpenStandaloneHyperVAsync(managedByAudioToggle: true, timeout.Token);
                     return standaloneOutcome ?? new(false, false, 0, "standalone-open-failed", CaptureActive: false);
                 }
-                return new(Connected: true, FallbackOccurred: false, DisconnectCode: 0, DisconnectDesc: "", CaptureActive: targetMic);
+                // Never fabricate Connected=true / CaptureActive when no managed RDP session exists.
+                return new(Connected: false, FallbackOccurred: false, DisconnectCode: 0, DisconnectDesc: "no-active-rdp-session", CaptureActive: false);
             }
 
             var outcome = await HyperVAudioToggleCoordinator.ExecuteAsync(
                 prevAudio, prevMic, wantAudio, wantMic, hadActiveEnhanced, togglePlayback,
                 DisconnectActiveSessionAsync,
                 (a, m) => ApplyHyperVAudioPolicyCoreAsync(original, credentials, a, m, timeout.Token),
-                ReconnectWithTargetAsync);
+                ReconnectWithTargetAsync,
+                surface);
 
             PersistHyperVAudioState(original, outcome.FinalAudio, outcome.FinalMic, outcome.PolicyPendingSync);
             SetDesktopConnectionStatus(outcome.StatusMessage, isSticky: outcome.IsStickyNotice);

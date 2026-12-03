@@ -50,6 +50,14 @@ internal static class AutoLogonSyncGate
     }
 }
 
+internal enum HyperVAudioSessionSurface
+{
+    NoRdpSession,
+    NativeVmConnect,
+    EmbeddedRdp,
+    StandaloneRdp
+}
+
 internal readonly record struct AudioReconnectOutcome(
     bool Connected,
     bool FallbackOccurred,
@@ -67,8 +75,158 @@ internal readonly record struct AudioToggleOutcome(
     bool IsStickyNotice,
     string StatusMessage);
 
+internal sealed class StandaloneConnectAttempt : IDisposable
+{
+    private readonly CancellationTokenSource linkedCts;
+    private readonly TaskCompletionSource<AudioReconnectOutcome> outcomeTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly object sync = new();
+    private Task? workTask;
+    private volatile bool cancelled;
+    private string cancelReason = "";
+    private bool disposed;
+
+    public StandaloneConnectAttempt(CancellationToken lifetimeToken)
+    {
+        linkedCts = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
+    }
+
+    public bool IsCancelled => cancelled;
+    public AudioReconnectOutcome? CompletedOutcome { get; private set; }
+    public Task<AudioReconnectOutcome> WaitAsync(CancellationToken token) => outcomeTcs.Task.WaitAsync(token);
+
+    public Task RunAsync(
+        Func<CancellationToken, Task<AudioReconnectOutcome>> connectAsync,
+        Func<Task<bool>> disconnectAndWaitAsync)
+    {
+        var task = RunCoreAsync(connectAsync, disconnectAndWaitAsync);
+        lock (sync) workTask = task;
+        return task;
+    }
+
+    private async Task RunCoreAsync(
+        Func<CancellationToken, Task<AudioReconnectOutcome>> connectAsync,
+        Func<Task<bool>> disconnectAndWaitAsync)
+    {
+        if (cancelled)
+        {
+            CompleteOutcome(new AudioReconnectOutcome(false, false, 0, cancelReason, CaptureActive: false));
+            return;
+        }
+
+        AudioReconnectOutcome raw;
+        try
+        {
+            raw = await connectAsync(linkedCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            var reason = string.IsNullOrWhiteSpace(cancelReason) ? "standalone-connect-cancelled" : cancelReason;
+            try { await disconnectAndWaitAsync(); } catch { }
+            CompleteOutcome(new AudioReconnectOutcome(false, false, 0, reason, CaptureActive: false));
+            return;
+        }
+        catch (Exception ex)
+        {
+            try { await disconnectAndWaitAsync(); } catch { }
+            CompleteOutcome(new AudioReconnectOutcome(false, false, 0, Redaction.SafeError(ex), CaptureActive: false));
+            return;
+        }
+
+        // Guard against late success arriving right after timeout/close/replacement cancellation.
+        if (cancelled || linkedCts.IsCancellationRequested)
+        {
+            try { await disconnectAndWaitAsync(); } catch { }
+            var reason = string.IsNullOrWhiteSpace(cancelReason) ? "standalone-connect-cancelled" : cancelReason;
+            CompleteOutcome(new AudioReconnectOutcome(false, false, 0, reason, CaptureActive: false));
+            return;
+        }
+
+        CompleteOutcome(raw);
+    }
+
+    public void Cancel(string reason)
+    {
+        lock (sync)
+        {
+            if (string.IsNullOrWhiteSpace(cancelReason))
+                cancelReason = string.IsNullOrWhiteSpace(reason) ? "standalone-connect-cancelled" : reason;
+            cancelled = true;
+            if (!disposed)
+            {
+                try { linkedCts.Cancel(); } catch { }
+            }
+        }
+        CompleteOutcome(new AudioReconnectOutcome(false, false, 0, cancelReason, CaptureActive: false));
+    }
+
+    public async Task<bool> CancelAndReleaseAsync(string reason, Func<Task<bool>> disconnectAndWaitAsync, TimeSpan waitTimeout)
+    {
+        Cancel(reason);
+        Task? pending;
+        lock (sync) pending = workTask;
+        if (pending is not null)
+        {
+            try { await pending.WaitAsync(waitTimeout); }
+            catch { }
+        }
+        try
+        {
+            return await disconnectAndWaitAsync();
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void CompleteOutcome(AudioReconnectOutcome outcome)
+    {
+        if (outcomeTcs.TrySetResult(outcome))
+            CompletedOutcome = outcome;
+    }
+
+    public void Dispose()
+    {
+        lock (sync)
+        {
+            if (disposed) return;
+            disposed = true;
+            try { linkedCts.Cancel(); } catch { }
+            linkedCts.Dispose();
+        }
+    }
+}
+
 internal static class HyperVAudioToggleCoordinator
 {
+    internal static bool HasLiveRdpSurface(HyperVAudioSessionSurface surface) =>
+        surface is HyperVAudioSessionSurface.EmbeddedRdp or HyperVAudioSessionSurface.StandaloneRdp;
+
+    internal static bool CanToggleOnSurface(HyperVAudioSessionSurface surface, bool currentlyEnabled) =>
+        currentlyEnabled || HasLiveRdpSurface(surface);
+
+    internal static string DescribeEnhancedDropRecovery(
+        int disconnectCode,
+        string disconnectDesc,
+        bool basicReconnected,
+        bool revertVerified,
+        string revertError)
+    {
+        if (basicReconnected)
+        {
+            var okMsg = HyperVRdpConsoleHost.DescribeEnhancedAudioFallback(disconnectCode, disconnectDesc);
+            if (!revertVerified)
+                okMsg += $"（注意：来宾音频/麦克风策略回滚未确认：{revertError}，已标记待同步）";
+            return okMsg;
+        }
+
+        var codePart = disconnectCode != 0 ? $"（code={disconnectCode}）" : "";
+        var failMsg = $"增强音频会话已断开{codePart}，已停止音频/麦克风重定向，但回退基础会话重连失败（当前未连接桌面）。请点击「重新连接桌面」重试。";
+        if (!revertVerified)
+            failMsg += $"（注意：来宾音频/麦克风策略回滚未确认：{revertError}，已标记待同步）";
+        return failMsg;
+    }
+
     internal static async Task<AudioToggleOutcome> ExecuteAsync(
         bool prevAudio,
         bool prevMic,
@@ -78,10 +236,27 @@ internal static class HyperVAudioToggleCoordinator
         bool togglePlayback,
         Func<Task<bool>> disconnectOldSession,
         Func<bool, bool, Task<HyperV.HyperVAudioHostStatus>> applyPolicy,
-        Func<bool, bool, Task<AudioReconnectOutcome>> reconnectDesktop)
+        Func<bool, bool, Task<AudioReconnectOutcome>> reconnectDesktop,
+        HyperVAudioSessionSurface surface = HyperVAudioSessionSurface.EmbeddedRdp)
     {
         var revoking = (prevMic && !wantMic) || (prevAudio && !wantAudio);
         var oldDisconnected = false;
+
+        if (!revoking && !HasLiveRdpSurface(surface))
+        {
+            var blockMsg = surface == HyperVAudioSessionSurface.NativeVmConnect
+                ? "当前正在使用原生控制台（VMConnect），不支持直接建立内嵌/独立增强音频会话。请先点击「重新连接桌面」切回内嵌或独立桌面后再开启声音/麦克风。"
+                : "当前没有已连接的虚拟机 RDP 桌面会话，无法建立或确认增强音频会话。请先连接内嵌或独立桌面后再开启声音/麦克风。";
+            return new(
+                Succeeded: false,
+                FinalAudio: prevAudio,
+                FinalMic: prevMic,
+                PolicyPendingSync: false,
+                OldSessionDisconnected: false,
+                FallbackToBasic: false,
+                IsStickyNotice: true,
+                StatusMessage: blockMsg);
+        }
 
         if (revoking)
         {
@@ -118,6 +293,36 @@ internal static class HyperVAudioToggleCoordinator
             {
                 policyVerified = false;
                 policyError = Redaction.SafeError(ex);
+            }
+
+            // Revoking saved audio/mic authorization when no managed RDP session is active (e.g. disconnected
+            // or native VMConnect) still cleans up guest/host policy without pretending an RDP session connected.
+            if (!HasLiveRdpSurface(surface))
+            {
+                if (!policyVerified)
+                {
+                    return new(
+                        Succeeded: false,
+                        FinalAudio: wantAudio,
+                        FinalMic: wantMic,
+                        PolicyPendingSync: true,
+                        OldSessionDisconnected: oldDisconnected,
+                        FallbackToBasic: false,
+                        IsStickyNotice: true,
+                        StatusMessage: $"已撤回本地音麦偏好，但来宾策略回读未确认（{policyError}，撤销待同步）；请保持来宾在线后重试以完成策略清除。");
+                }
+                var noRdpMsg = surface == HyperVAudioSessionSurface.NativeVmConnect
+                    ? "已清理并回读确认来宾音频/麦克风授权（当前为原生控制台，未切换桌面会话）。"
+                    : "已清理并回读确认已保存的音频/麦克风授权（当前无已连接 RDP 桌面会话）。";
+                return new(
+                    Succeeded: true,
+                    FinalAudio: wantAudio,
+                    FinalMic: wantMic,
+                    PolicyPendingSync: false,
+                    OldSessionDisconnected: oldDisconnected,
+                    FallbackToBasic: false,
+                    IsStickyNotice: false,
+                    StatusMessage: noRdpMsg);
             }
 
             AudioReconnectOutcome reconnect;
@@ -337,18 +542,22 @@ internal static class HyperVAudioToggleCoordinator
 
         if (!connectOutcome.Connected)
         {
+            var releaseUnconfirmed = connectOutcome.DisconnectDesc.Contains("release-unconfirmed", StringComparison.OrdinalIgnoreCase);
             if (requestedAudio || requestedMic)
             {
                 var (revertVerified, revertDetail) = await TryRevertPolicyAsync(applyPolicy, false, false);
-                var msg = revertVerified
+                var pending = !revertVerified || releaseUnconfirmed;
+                var msg = !pending
                     ? "独立桌面窗口已打开但增强音频会话连接失败，已自动回滚并回读确认关闭声音/麦克风策略。"
-                    : $"独立桌面窗口已打开但增强音频会话连接失败，且策略回滚未确认（{revertDetail}，已标记待同步）。";
+                    : releaseUnconfirmed
+                        ? "独立桌面连接超时且未能确认旧会话释放，请关闭独立窗口后重试（已标记待同步）。"
+                        : $"独立桌面窗口已打开但增强音频会话连接失败，且策略回滚未确认（{revertDetail}，已标记待同步）。";
                 return new(
                     Succeeded: false,
                     FinalAudio: false,
                     FinalMic: false,
-                    PolicyPendingSync: !revertVerified,
-                    OldSessionDisconnected: true,
+                    PolicyPendingSync: pending,
+                    OldSessionDisconnected: !releaseUnconfirmed,
                     FallbackToBasic: false,
                     IsStickyNotice: true,
                     StatusMessage: msg);
@@ -357,11 +566,13 @@ internal static class HyperVAudioToggleCoordinator
                 Succeeded: false,
                 FinalAudio: false,
                 FinalMic: false,
-                PolicyPendingSync: false,
-                OldSessionDisconnected: false,
+                PolicyPendingSync: releaseUnconfirmed,
+                OldSessionDisconnected: !releaseUnconfirmed,
                 FallbackToBasic: false,
                 IsStickyNotice: true,
-                StatusMessage: "独立桌面窗口已打开，但未能建立桌面连接。可点击「返回内嵌桌面」或重试。");
+                StatusMessage: releaseUnconfirmed
+                    ? "独立桌面连接超时且未能确认旧会话释放，请关闭独立窗口或点击「返回内嵌桌面」重试。"
+                    : "独立桌面窗口已打开，但未能建立桌面连接。可点击「返回内嵌桌面」或重试。");
         }
 
         if (requestedMic && !connectOutcome.CaptureActive)
