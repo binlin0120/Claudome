@@ -997,7 +997,7 @@ public sealed partial class SetupWindow
             Title = "关机后设置分辨率上限", Owner = this, Width = 465,
             SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize,
             WindowStartupLocation = WindowStartupLocation.CenterOwner, Content = panel,
-            Background = Surface, Foreground = Ink, FontFamily = FontFamily
+            Background = ModalSurface, Foreground = Ink, FontFamily = FontFamily
         };
         panel.Children.Add(Text("请保存工作，在虚拟机 Windows 中正常关机后，再应用分辨率档位。2K 屏建议选 2560×1440。", 12));
         panel.Children.Add(Field("来宾分辨率上限", choices));
@@ -2383,7 +2383,7 @@ public sealed partial class SetupWindow
             MaxHeight = Math.Max(360, SystemParameters.WorkArea.Height - 40),
             ResizeMode = ResizeMode.CanResizeWithGrip,
             Content = layout, WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            Background = Surface, Foreground = Ink, FontFamily = FontFamily
+            Background = ModalSurface, Foreground = Ink, FontFamily = FontFamily
         };
         dialog.PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape) { dialog.Close(); e.Handled = true; } };
         var footer = Row(
@@ -2413,7 +2413,7 @@ public sealed partial class SetupWindow
         footer.Margin = new Thickness(24, 6, 24, 14);
         var footerBorder = new Border
         {
-            Background = Surface, BorderBrush = Line, BorderThickness = new Thickness(0, 1, 0, 0),
+            Background = ModalSurface, BorderBrush = Line, BorderThickness = new Thickness(0, 1, 0, 0),
             Child = footer
         };
         DockPanel.SetDock(footerBorder, Dock.Bottom);
@@ -2451,10 +2451,12 @@ public sealed partial class SetupWindow
                 existingSavedSecret = loadedSec.VmPassword;
         }
         var userInput = Input(original.Options.UserName);
+        userInput.Background = Canvas;
         var useMicrosoft = Check("使用微软账号登录 Windows");
         useMicrosoft.Foreground = Ink;
         useMicrosoft.IsChecked = original.Options.UsesMicrosoftGuestAccount;
         var microsoftAddress = Input(guestMicrosoftAddress);
+        microsoftAddress.Background = Canvas;
         var microsoftField = Field("微软账号邮箱", microsoftAddress);
         microsoftField.Visibility = useMicrosoft.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         useMicrosoft.Checked += (_, _) => microsoftField.Visibility = Visibility.Visible;
@@ -2505,7 +2507,7 @@ public sealed partial class SetupWindow
             Width = 580, Height = hyperVMode ? 520 : 460, MinHeight = 360, MinWidth = 480,
             MaxHeight = Math.Max(360, SystemParameters.WorkArea.Height - 40),
             Content = layout, WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            Background = Surface, Foreground = Ink, FontFamily = FontFamily, ShowInTaskbar = false
+            Background = ModalSurface, Foreground = Ink, FontFamily = FontFamily, ShowInTaskbar = false
         };
         var verifying = false;
         var resumeNow = false;
