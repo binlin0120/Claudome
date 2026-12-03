@@ -850,21 +850,23 @@ function Get-HyperVGuestStatus($Data, [int]$TimeoutMs = 12000) {
     }
 }
 
-function Copy-VerifiedGuestResource($Session, $Data, $Source, [string]$UserName, [string]$Temporary) {
+function Copy-VerifiedGuestResource($Session, $Data, $Source, [string]$UserName, [string]$Temporary, [string]$WorkspaceId = [string]$o.WorkspaceId) {
     if ($Data.sha256 -notmatch '^[a-fA-F0-9]{64}$' -or [long]$Data.size -le 0) { throw 'GUEST_COPY_INVALID' }
     $destination = [string]$Data.destination
     $script:copyStage = 'destination'
     $alreadyPresent = Invoke-Command -Session $Session -ScriptBlock {
-        param($path, $user, $hash, $size)
+        param($path, $user, $workspaceId, $hash, $size)
         $root = [IO.Path]::GetFullPath("C:\Users\$user\AppData\Local\ClaudeEnvironmentSetup")
         if (![IO.Path]::IsPathFullyQualified($path)) { throw 'VM_SCOPE' }
         $canonicalPath = [IO.Path]::GetFullPath($path)
         $parent = [IO.Path]::GetDirectoryName($canonicalPath)
+        $trustedShare = $false
         if ($parent -ne $root) {
-            $shareRoot = Join-Path $root 'shared-drive'
+            $trustedShareRoot = if ($workspaceId -cmatch '^[a-f0-9]{32}$') { [IO.Path]::GetFullPath("C:\ProgramData\ClaudomeSharedDrive\$workspaceId") } else { '' }
             $approvedFiles = @('ClaudomeGuestDrive.exe', 'winfsp-2.1.25156.msi')
             $leaf = [IO.Path]::GetFileName($canonicalPath)
-            $approvedShareFile = $parent -eq $shareRoot -and $leaf -in $approvedFiles
+            $approvedShareFile = $trustedShareRoot -and ($parent -eq $trustedShareRoot) -and ($leaf -in $approvedFiles)
+            $trustedShare = $approvedShareFile
             $approvedClipboardLauncher = $parent -eq (Join-Path $root 'clipboard-sync') -and
                 $leaf -eq ('ClaudomeClipboardLauncher-' + $hash.Substring(0,16) + '.exe')
             if ($path -ne $canonicalPath -or !($approvedShareFile -or $approvedClipboardLauncher)) { throw 'VM_SCOPE' }
@@ -873,6 +875,15 @@ function Copy-VerifiedGuestResource($Session, $Data, $Source, [string]$UserName,
         for ($part = $parent; $part; $part = [IO.Path]::GetDirectoryName($part)) {
             if ((Get-Item -LiteralPath $part -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'VM_SCOPE' }
         }
+        if ($trustedShare) {
+            $acl = Get-Acl -LiteralPath $parent
+            $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+            if ($ownerSid -notin @('S-1-5-18', 'S-1-5-32-544') -or -not $acl.AreAccessRulesProtected) { throw 'VM_SCOPE' }
+            foreach ($rule in $acl.Access) {
+                $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+                if ($sid -notin @('S-1-5-18', 'S-1-5-32-544')) { throw 'VM_SCOPE' }
+            }
+        }
         if (Test-Path -LiteralPath $path) {
             $item = Get-Item -LiteralPath $path -Force
             if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'VM_SCOPE' }
@@ -880,7 +891,7 @@ function Copy-VerifiedGuestResource($Session, $Data, $Source, [string]$UserName,
         }
         if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($path)).AvailableFreeSpace -lt $size) { throw 'GUEST_COPY_DISK_FULL' }
         return $false
-    } -ArgumentList $destination, $UserName, ([string]$Data.sha256), ([long]$Data.size)
+    } -ArgumentList $destination, $UserName, $WorkspaceId, ([string]$Data.sha256), ([long]$Data.size)
     try {
         if ($alreadyPresent) { return }
         $script:copyStage = 'transfer'
@@ -2592,6 +2603,49 @@ try {
                             if(Test-Path -LiteralPath $path){if((Get-ItemPropertyValue -LiteralPath $path -Name ElementName) -ne $label){throw 'VM_SCOPE'}}
                             else{New-Item -Path $path -Force|Out-Null;New-ItemProperty -LiteralPath $path -Name ElementName -Value $label -PropertyType String|Out-Null}
                             $value='registered'
+                        }
+                        'shared-drive-prepare-dir' {
+                            $vm = Target-VM $d
+                            if (([string]$o.WorkspaceId) -cnotmatch '^[a-f0-9]{32}$') { throw 'VM_SCOPE' }
+                            $session = Guest-Session $d
+                            try {
+                                $value = Invoke-Command -Session $session -ArgumentList ([string]$vm.Id),([string]$o.WorkspaceId) -ScriptBlock {
+                                    param($vmId, $workspaceId)
+                                    $ErrorActionPreference = 'Stop'
+                                    $identity = Get-Content -LiteralPath 'C:\ProgramData\ClaudeBootstrap\identity.json' -Raw | ConvertFrom-Json
+                                    if ($identity.vmId -ne $vmId -or $identity.workspaceId -ne $workspaceId) { throw 'VM_SCOPE' }
+                                    $baseDir = [IO.Path]::GetFullPath('C:\ProgramData\ClaudomeSharedDrive')
+                                    $targetDir = [IO.Path]::GetFullPath((Join-Path $baseDir $workspaceId))
+                                    for ($part = $targetDir; $part; $part = [IO.Path]::GetDirectoryName($part)) {
+                                        if ((Test-Path -LiteralPath $part) -and ((Get-Item -LiteralPath $part -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'VM_SCOPE' }
+                                    }
+                                    $adminSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+                                    $systemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+                                    foreach ($dir in @($baseDir, $targetDir)) {
+                                        if (Test-Path -LiteralPath $dir -PathType Leaf) { throw 'VM_SCOPE' }
+                                        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+                                        if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'VM_SCOPE' }
+                                        $acl = [Security.AccessControl.DirectorySecurity]::new()
+                                        $acl.SetOwner($adminSid)
+                                        $acl.SetAccessRuleProtection($true, $false)
+                                        foreach ($sid in @($systemSid, $adminSid)) {
+                                            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+                                        }
+                                        Set-Acl -LiteralPath $dir -AclObject $acl
+                                        $check = Get-Acl -LiteralPath $dir
+                                        $ownerSid = $check.GetOwner([Security.Principal.SecurityIdentifier]).Value
+                                        if ($ownerSid -notin @('S-1-5-18', 'S-1-5-32-544') -or -not $check.AreAccessRulesProtected) { throw 'VM_SCOPE' }
+                                        foreach ($rule in $check.Access) {
+                                            $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+                                            if ($sid -notin @('S-1-5-18', 'S-1-5-32-544')) { throw 'VM_SCOPE' }
+                                        }
+                                    }
+                                    foreach ($child in Get-ChildItem -LiteralPath $targetDir -Force -ErrorAction SilentlyContinue) {
+                                        if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'VM_SCOPE' }
+                                    }
+                                    return 'prepared'
+                                }
+                            } finally { Remove-PSSession $session }
                         }
                         'boundary-verify' {$vm=Target-VM $d;Verify-BusService $d $vm;$value='verified'}
                         'boundary-offline' {$vm=Target-VM $d;Guard-Console $vm;Disable-HostMetadata $vm;Assert-NoNetworkAdapter $vm;Verify-Console $vm;$value='verified'}

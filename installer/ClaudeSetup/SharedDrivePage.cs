@@ -120,8 +120,9 @@ public sealed partial class SetupWindow
 
     internal static async Task PrepareSharedDriveGuest(HyperV backend,SessionState target,Secrets credentials,SharedDriveGrant grant,CancellationToken token)
     {
-        string dir=target.Options.GuestSetupDirectory+@"\shared-drive";
-        await ((IVmBackend)backend).EnsureGuestDirectory(target,credentials,dir,token);
+        if(grant.WorkspaceId.Length!=32 || !grant.WorkspaceId.All(c=>c is (>='0' and <='9') or (>='a' and <='f')))throw new SetupException("共享盘任务标识无效。");
+        string dir=@"C:\ProgramData\ClaudomeSharedDrive\"+grant.WorkspaceId;
+        await backend.PrepareSharedDriveDirectory(target,credentials,token);
         SecretStore.RestrictDirectory(target.Options.Private);
         using var script=new PrivateFile(target.Options.Private,Catalog.EmbeddedText("SharedDriveInstall.ps1"),".ps1");
         var installer=dir+@"\SharedDriveInstall.ps1";
@@ -131,10 +132,11 @@ public sealed partial class SetupWindow
             ["-NoLogo","-NoProfile","-File",installer,"-Directory",dir,"-UserName",target.Options.UserName,
                 "-StopOnly","-VmId",grant.VmId,"-WorkspaceId",grant.WorkspaceId],token,35);
         var inventory=new List<object>();
+        var expectedHashes=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
         foreach(var name in new[]{"ClaudomeGuestDrive.exe","winfsp-2.1.25156.msi"})
         {
             var data=Catalog.EmbeddedBytes(name);var local=Path.Combine(target.Options.Private,"share-"+name);File.WriteAllBytes(local,data);
-            var sha=Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();inventory.Add(new{name,sha256=sha});
+            var sha=Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();inventory.Add(new{name,sha256=sha});expectedHashes[name]=sha;
             await backend.CopyVerifiedResource(target,credentials,local,dir+"\\"+name,new Resource("shared-drive",name,name,"",sha,data.Length,"WinFsp FLOSS exception / project MIT"),token);
         }
         using var config=new PrivateFile(target.Options.Private,JsonSerializer.Serialize(grant),".json");
@@ -142,6 +144,7 @@ public sealed partial class SetupWindow
         await backend.CopyTo(target,credentials,config.FileName,dir+@"\grant.json",token);
         await backend.CopyTo(target,credentials,manifest.FileName,dir+@"\resources.json",token);
         await backend.GuestRun(target,credentials,bootstrapPowerShell,
-            ["-NoLogo","-NoProfile","-File",installer,"-Directory",dir,"-UserName",target.Options.UserName],token,180);
+            ["-NoLogo","-NoProfile","-File",installer,"-Directory",dir,"-UserName",target.Options.UserName,
+                "-ExpectedExeSha256",expectedHashes["ClaudomeGuestDrive.exe"],"-ExpectedMsiSha256",expectedHashes["winfsp-2.1.25156.msi"]],token,180);
     }
 }

@@ -210,5 +210,24 @@ internal static class ThreeItemTests
             Assert(SharedDriveMountPolicy.HasReparsePointInHierarchy(Path.Combine(linkDir,"status.json")),"junction child not blocked");
             return Task.CompletedTask;
         });
+        await check("shared-drive-mirror-status-survives-reparse-or-io-failure",()=>
+        {
+            var mirrorRoot=Path.Combine(root,"share-mirror-resilience");
+            var safeDir=Path.Combine(mirrorRoot,"safe");
+            var realDir=Path.Combine(mirrorRoot,"real");
+            var linkDir=Path.Combine(mirrorRoot,"link");
+            var blockedDir=Path.Combine(mirrorRoot,"blocked");
+            Directory.CreateDirectory(safeDir);
+            Directory.CreateDirectory(realDir);
+            Directory.CreateDirectory(Path.Combine(blockedDir,"status.json"));
+            var mk=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe",$"/c mklink /J \"{linkDir}\" \"{realDir}\""){CreateNoWindow=true,UseShellExecute=false})!;
+            mk.WaitForExit(5000);
+            Assert(mk.ExitCode==0,"mklink mirror junction failed");
+            Assert(SharedDriveMountPolicy.TryWriteMirrorStatus(Path.Combine(safeDir,"status.json"),"{\"state\":\"mounted\"}"), "valid mirror write failed");
+            Assert(!SharedDriveMountPolicy.TryWriteMirrorStatus(Path.Combine(linkDir,"status.json"),"{\"state\":\"mounted\"}"), "reparse mirror must be skipped");
+            Assert(!File.Exists(Path.Combine(realDir,"status.json")),"wrote through reparse point");
+            Assert(!SharedDriveMountPolicy.TryWriteMirrorStatus(Path.Combine(blockedDir,"status.json"),"{\"state\":\"mounted\"}"), "blocked mirror threw instead of returning false");
+            return Task.CompletedTask;
+        });
     }
 }

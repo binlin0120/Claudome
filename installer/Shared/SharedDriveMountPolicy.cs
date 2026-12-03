@@ -67,4 +67,42 @@ public static class SharedDriveMountPolicy
         }
         return false;
     }
+
+    public static void WriteAtomicUtf8(string destination, string content)
+    {
+        var tmp = destination + ".new";
+        File.WriteAllText(tmp, content);
+        File.Move(tmp, destination, true);
+    }
+
+    /// <summary>
+    /// Writes an optional non-privileged user mirror status file safely; symlinked paths
+    /// or mirror I/O failures never throw so the protected SYSTEM mount agent keeps running.
+    /// </summary>
+    public static bool TryWriteMirrorStatus(string? mirrorStatusPath, string json)
+    {
+        if (string.IsNullOrWhiteSpace(mirrorStatusPath)) return false;
+        try
+        {
+            var full = Path.GetFullPath(mirrorStatusPath);
+            if (!string.Equals(Path.GetFileName(full), "status.json", StringComparison.OrdinalIgnoreCase)) return false;
+            if (HasReparsePointInHierarchy(full)) return false;
+            var dir = Path.GetDirectoryName(full);
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return false;
+            var tmp = full + ".new";
+            if (HasReparsePointInHierarchy(tmp)) return false;
+            File.WriteAllText(tmp, json);
+            if (HasReparsePointInHierarchy(full))
+            {
+                try { File.Delete(tmp); } catch { }
+                return false;
+            }
+            File.Move(tmp, full, true);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 }

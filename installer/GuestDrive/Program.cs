@@ -99,16 +99,8 @@ internal static class Program
 {
     private static void WriteStatus(string primaryDir,string? mirrorStatusPath,object payload) {
         var json=JsonSerializer.Serialize(payload);
-        WriteAtomic(Path.Combine(primaryDir,"status.json"),json);
-        if(!string.IsNullOrWhiteSpace(mirrorStatusPath) && !SharedDriveMountPolicy.HasReparsePointInHierarchy(mirrorStatusPath)) {
-            var mirrorDir=Path.GetDirectoryName(mirrorStatusPath);
-            if(!string.IsNullOrEmpty(mirrorDir) && Directory.Exists(mirrorDir)) WriteAtomic(mirrorStatusPath,json);
-        }
-    }
-    private static void WriteAtomic(string destination,string content) {
-        var tmp=destination+".new";
-        File.WriteAllText(tmp,content);
-        File.Move(tmp,destination,true);
+        SharedDriveMountPolicy.WriteAtomicUtf8(Path.Combine(primaryDir,"status.json"),json);
+        _ = SharedDriveMountPolicy.TryWriteMirrorStatus(mirrorStatusPath,json);
     }
     public static async Task<int> Main(string[] args){
         if(args.Length is < 1 or > 3)return 2;

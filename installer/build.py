@@ -225,7 +225,7 @@ def main():
             pwsh = shutil.which("pwsh")
             if not pwsh:
                 raise RuntimeError("Developer offline PowerShell fixtures require PowerShell 7")
-            for name in ("RegionRetry", "HyperVPolicy", "InteractivePlan", "GuestSource", "ReleaseReview", "HyperVRecovery", "HyperVDiskExpansion", "HyperVGpuAndResources", "HyperVInitialization", "GuestBridge", "Alignment", "Experience"):
+            for name in ("RegionRetry", "HyperVPolicy", "InteractivePlan", "GuestSource", "ReleaseReview", "HyperVRecovery", "HyperVDiskExpansion", "HyperVGpuAndResources", "HyperVInitialization", "GuestBridge", "SharedDriveInstall", "Alignment", "Experience"):
                 fixture_args = ["-ProjectAssetsPath", obj_dir / "project.assets.json"] if name == "Experience" else []
                 run([pwsh, "-NoLogo", "-NoProfile", "-File", BASE / "tests" / (name + ".Tests.ps1"), "-OutputDirectory", tests_out, *fixture_args], BASE)
             run([sys.executable, BASE / "tests" / "VBoxCliContract.py", "--output-directory", tests_out], BASE)

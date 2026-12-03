@@ -1354,6 +1354,8 @@ public sealed class HyperV : IVmBackend
 
     internal Task RegisterSharedDriveService(SessionState s,Guid service,CancellationToken token) =>
         Call(s.Options,"shared-drive-register",new {vmId=s.VmId,serviceId=service.ToString("D")},token);
+    internal Task PrepareSharedDriveDirectory(SessionState s, Secrets credentials, CancellationToken token) =>
+        Call(s.Options, "shared-drive-prepare-dir", Context(s, credentials), token);
     public async Task CopyTo(SessionState s, Secrets secrets, string local, string destination, CancellationToken token)
     {
         var request = new { vmId = s.VmId, password = secrets.VmPassword, source = local, destination };

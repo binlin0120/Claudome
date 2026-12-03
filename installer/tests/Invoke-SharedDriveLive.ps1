@@ -29,21 +29,29 @@ try{
   $label='ClaudomeSharedDrive '+$vm.Id.ToString('D')
   if(Test-Path -LiteralPath $servicePath){if((Get-ItemPropertyValue -LiteralPath $servicePath -Name ElementName) -ne $label){throw 'SERVICE_SCOPE'}}
   else{New-Item -Path $servicePath -Force|Out-Null;New-ItemProperty -LiteralPath $servicePath -Name ElementName -Value $label -PropertyType String|Out-Null}
+  $guestDir='C:\ProgramData\ClaudomeSharedDrive\'+$fixture.workspaceId
   Invoke-Command -Session $session -ScriptBlock {
-   param($dir,$workspace)
+   param($dir,$legacyDir,$workspace)
    $name='ClaudomeSharedDrive-'+$workspace
    $task=Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
    if($task -and $task.State -eq 'Running'){ $task|Stop-ScheduledTask }
-   $exe=Join-Path $dir 'ClaudomeGuestDrive.exe'
-   $runtimeExe="C:\ProgramData\ClaudomeSharedDrive\$workspace\ClaudomeGuestDrive.exe"
+   $legacyExe=Join-Path $legacyDir 'ClaudomeGuestDrive.exe'
+   $runtimeExe=Join-Path $dir 'ClaudomeGuestDrive.exe'
    $deadline=[datetime]::UtcNow.AddSeconds(15)
-   while(Get-CimInstance Win32_Process -Filter "Name='ClaudomeGuestDrive.exe'"|Where-Object { $_.ExecutablePath -in @($exe,$runtimeExe) }){
+   while(Get-CimInstance Win32_Process -Filter "Name='ClaudomeGuestDrive.exe'"|Where-Object { $_.ExecutablePath -in @($legacyExe,$runtimeExe) }){
     if([datetime]::UtcNow -gt $deadline){throw 'TEST_GUEST_AGENT_STILL_RUNNING'}
     Start-Sleep -Milliseconds 250
    }
-   New-Item -ItemType Directory -Path $dir -Force|Out-Null
+   $adminSid=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+   $systemSid=[Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+   foreach($target in @('C:\ProgramData\ClaudomeSharedDrive',$dir)){
+    New-Item -ItemType Directory -Path $target -Force|Out-Null
+    $acl=[Security.AccessControl.DirectorySecurity]::new();$acl.SetOwner($adminSid);$acl.SetAccessRuleProtection($true,$false)
+    foreach($sid in @($systemSid,$adminSid)){$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))}
+    Set-Acl -LiteralPath $target -AclObject $acl
+   }
    $status=Join-Path $dir 'status.json';if(Test-Path -LiteralPath $status){Remove-Item -LiteralPath $status -Force}
-  } -ArgumentList $guestDir,$fixture.workspaceId
+  } -ArgumentList $guestDir,'C:\Users\ClaudeTest\AppData\Local\ClaudeEnvironmentSetup\shared-drive',$fixture.workspaceId
   $files=@(
    @{source=(Join-Path $repo 'installer\artifacts\shared-drive\guest\ClaudomeGuestDrive.exe');name='ClaudomeGuestDrive.exe'},
    @{source=(Join-Path $repo 'installer\artifacts\shared-drive\winfsp-2.1.25156.msi');name='winfsp-2.1.25156.msi'},
@@ -55,7 +63,9 @@ try{
   if($f.name -in @('ClaudomeGuestDrive.exe','winfsp-2.1.25156.msi')){$inventory+=@{name=$f.name;sha256=(Get-FileHash -LiteralPath $f.source).Hash}}}
   $manifest=Join-Path $runRoot 'resources.json';$inventory|ConvertTo-Json|Set-Content -LiteralPath $manifest -Encoding utf8
   Copy-Item -LiteralPath $manifest -Destination ($guestDir+'\resources.json') -ToSession $session
-  Invoke-Command -Session $session -ScriptBlock {param($dir)& ($dir+'\SharedDriveInstall.ps1') -Directory $dir -UserName 'ClaudeTest'} -ArgumentList $guestDir
+  $exeSha=($inventory|Where-Object name -eq 'ClaudomeGuestDrive.exe').sha256
+  $msiSha=($inventory|Where-Object name -eq 'winfsp-2.1.25156.msi').sha256
+  Invoke-Command -Session $session -ScriptBlock {param($dir,$exeSha,$msiSha)& ($dir+'\SharedDriveInstall.ps1') -Directory $dir -UserName 'ClaudeTest' -ExpectedExeSha256 $exeSha -ExpectedMsiSha256 $msiSha} -ArgumentList $guestDir,$exeSha,$msiSha
  }
  $deadline=[DateTime]::UtcNow.AddMinutes(2);$status=$null
  while([DateTime]::UtcNow -lt $deadline){
