@@ -229,5 +229,92 @@ internal static class ThreeItemTests
             Assert(!SharedDriveMountPolicy.TryWriteMirrorStatus(Path.Combine(blockedDir,"status.json"),"{\"state\":\"mounted\"}"), "blocked mirror threw instead of returning false");
             return Task.CompletedTask;
         });
+        await check("hyperv-guest-ready-wait-timeout-cancel-auth-and-winrm-wake", async () =>
+        {
+            var calls = new List<(int Attempt, int TimeoutMs, bool WakeWinRm)>();
+            await Deployment.WaitForHyperVGuestReadyAsync((attempt, to, wake, ct) =>
+            {
+                calls.Add((attempt, to, wake));
+                return Task.FromResult(attempt >= 1 ? HyperVGuestStatus.Ready : HyperVGuestStatus.SessionUnavailable);
+            }, null, TimeSpan.FromSeconds(5), CancellationToken.None, TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(1));
+            Assert(calls.Count == 2 && calls[0] == (0, 5000, false) && calls[1] == (1, 12000, true), "unexpected wake progression");
+
+            var authFailed = false;
+            try
+            {
+                await Deployment.WaitForHyperVGuestReadyAsync((_, _, _, _) => Task.FromResult(HyperVGuestStatus.CredentialsRejected),
+                    null, TimeSpan.FromSeconds(5), CancellationToken.None, TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(1));
+            }
+            catch (SetupException ex) { authFailed = ex.Message.Contains("凭据"); }
+            Assert(authFailed, "credentials rejection did not stop immediately");
+
+            var timedOut = false;
+            try
+            {
+                await Deployment.WaitForHyperVGuestReadyAsync((_, _, _, _) => Task.FromResult(HyperVGuestStatus.SessionUnavailable),
+                    null, TimeSpan.FromMilliseconds(30), CancellationToken.None, TimeSpan.FromMilliseconds(5), TimeSpan.FromMilliseconds(5));
+            }
+            catch (SetupException ex) { timedOut = ex.Message.Contains("来宾未登录或工具尚未就绪"); }
+            Assert(timedOut, "timeout did not raise expected setup error");
+
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+            var canceled = false;
+            try
+            {
+                await Deployment.WaitForHyperVGuestReadyAsync((_, _, _, _) => Task.FromResult(HyperVGuestStatus.SessionUnavailable),
+                    null, TimeSpan.FromSeconds(5), cts.Token, TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(1));
+            }
+            catch (OperationCanceledException) { canceled = true; }
+            Assert(canceled, "cancellation was not propagated");
+        });
+        await check("hyperv-login-wait-and-egress-failure-checks", async () =>
+        {
+            var attempts = 0;
+            var loginCallbacks = 0;
+            var result = await Deployment.WaitForHyperVLoginAsync(() =>
+            {
+                attempts++;
+                if (attempts < 2) throw new SetupException("需要登录来宾系统（GUEST_LOGIN_REQUIRED）");
+                return Task.FromResult("ok");
+            }, () => { loginCallbacks++; return Task.CompletedTask; }, TimeSpan.FromSeconds(2), CancellationToken.None, TimeSpan.FromMilliseconds(1));
+            Assert(result == "ok" && attempts == 2 && loginCallbacks == 1, "unlogged-in login wait did not retry cleanly");
+
+            using var cts = new CancellationTokenSource();
+            var cancelCaught = false;
+            try
+            {
+                await Deployment.WaitForHyperVLoginAsync(() =>
+                {
+                    cts.Cancel();
+                    throw new SetupException("GUEST_LOGIN_REQUIRED");
+                }, () => Task.CompletedTask, TimeSpan.FromSeconds(5), cts.Token, TimeSpan.FromMilliseconds(1));
+            }
+            catch (OperationCanceledException) { cancelCaught = true; }
+            Assert(cancelCaught, "login wait did not honor cancellation");
+
+            var state = new SessionState { VmId = "355f1237-3035-4b66-ae62-d1366ee17f56", Options = new() { WorkspaceId = "e6b50f518bc549048241a7e80f554b66" } };
+            using var badRunId = System.Text.Json.JsonDocument.Parse("""{"schema":2,"runId":"wrong","vmId":"355f1237-3035-4b66-ae62-d1366ee17f56","workspaceId":"e6b50f518bc549048241a7e80f554b66","networkPassed":true}""");
+            var rejectedStale = false;
+            try { GuestEvidence.RequireCurrent(badRunId.RootElement, state, "expected-run"); }
+            catch (SetupException) { rejectedStale = true; }
+            Assert(rejectedStale, "stale validation result with wrong runId was accepted");
+
+            using var failedEgress = System.Text.Json.JsonDocument.Parse("""{"schema":2,"runId":"expected-run","vmId":"355f1237-3035-4b66-ae62-d1366ee17f56","workspaceId":"e6b50f518bc549048241a7e80f554b66","networkPassed":false,"clashRuntimePassed":true,"exitCode":"COUNTRY_MISMATCH","code":"EXIT_MISMATCH"}""");
+            GuestEvidence.RequireCurrent(failedEgress.RootElement, state, "expected-run");
+            Assert(!failedEgress.RootElement.GetProperty("networkPassed").GetBoolean() &&
+                   failedEgress.RootElement.GetProperty("exitCode").GetString() == "COUNTRY_MISMATCH", "egress failure status not preserved");
+        });
+        await check("validation-bundle-and-winrm-init-invariants", () =>
+        {
+            var worker = Catalog.EmbeddedText("HyperVWorker.ps1");
+            Assert(worker.Contains("'sync-validation-bundle'") &&
+                   worker.Contains("'Validate.ps1','Integrations.ps1','BrowserAudit.ps1','NetworkAudit.ps1'") &&
+                   worker.Contains("Always rebuild and verify validation-input.json"), "validation bundle sync contract missing");
+            var init = Catalog.EmbeddedText("HyperVInitialize.ps1");
+            Assert(init.Contains("DelayedAutoStart") && init.Contains("sc.exe config WinRM start= auto") &&
+                   init.Contains("IP:127.0.0.1") && init.Contains("IP:::1"), "WinRM loopback or non-delayed startup missing");
+            return Task.CompletedTask;
+        });
     }
 }

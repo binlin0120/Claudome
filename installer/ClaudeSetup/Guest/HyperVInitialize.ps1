@@ -39,6 +39,10 @@ try {
     $phase = 'remoting'
     Write-InitializeStatus 'running' $phase
     Enable-PSRemoting -Force -SkipNetworkProfileCheck *> $null
+    # Avoid Windows 11's 120-second Automatic (Delayed Start) penalty on local loopback WinRM.
+    Set-Service -Name WinRM -StartupType Automatic -ErrorAction SilentlyContinue
+    Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\WinRM' -Name DelayedAutoStart -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
+    & sc.exe config WinRM start= auto *> $null
     $phase = 'loopback'
     Write-InitializeStatus 'running' $phase
     Get-NetFirewallRule -Name 'WINRM*' -ErrorAction SilentlyContinue | Disable-NetFirewallRule

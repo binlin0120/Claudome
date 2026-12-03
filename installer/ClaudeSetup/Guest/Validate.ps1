@@ -58,10 +58,20 @@ try {
         if($Quick -or $payload.quick) {
             $profile=Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev\profiles\claude-environment-setup.yaml'
             if((Get-FileHash -LiteralPath $profile -Algorithm SHA256).Hash -ine $payload.coreConfigSha256){throw 'PERSISTED_PROFILE_CHANGED'}
-            if((Get-Service clash_verge_service).Status -ne 'Running'){throw 'CLASH_SERVICE_NOT_RUNNING'}
-            if(@(Get-NetAdapter -Name ClaudeTun | Where-Object Status -eq 'Up').Count -ne 1){throw 'CLASH_TUN_REQUIRED'}
             $profiles=@(Get-NetFirewallProfile -PolicyStore ActiveStore)
             if($profiles.Count -ne 3 -or @($profiles | Where-Object {-not $_.Enabled -or $_.DefaultOutboundAction -ne 'Block'}).Count){throw 'FIREWALL_NOT_ENFORCED'}
+            $readyDeadline=[DateTime]::UtcNow.AddSeconds(15)
+            while($true){
+                $svcRunning=((Get-Service clash_verge_service -ErrorAction SilentlyContinue).Status -eq 'Running')
+                $tunUp=(@(Get-NetAdapter -Name ClaudeTun -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up').Count -eq 1)
+                if($svcRunning -and $tunUp){ break }
+                if([DateTime]::UtcNow -ge $readyDeadline){
+                    if(-not $svcRunning){throw 'CLASH_SERVICE_NOT_RUNNING'}
+                    throw 'CLASH_TUN_REQUIRED'
+                }
+                Start-Sleep -Milliseconds 500
+            }
+            if(Get-Command Wait-ClaudeTunRouteReady -ErrorAction SilentlyContinue){ $null = Wait-ClaudeTunRouteReady 6 }
         }else{
             Assert-ClashRuntime
             Assert-TaskFirewallSurface

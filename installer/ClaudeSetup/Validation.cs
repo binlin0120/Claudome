@@ -95,13 +95,38 @@ public sealed partial class Deployment
         var o=state.Options;var guestRoot=o.GuestSetupDirectory;
         TimeZoneInfo.TryConvertWindowsIdToIanaId(o.TimeZoneId,o.Country,out var zone);
         var runId=Guid.NewGuid().ToString("N");
-        using var input=new PrivateFile(o.Private,JsonSerializer.Serialize(new{runId,vmId=state.VmId,workspaceId=o.WorkspaceId,platformId=o.PlatformId,transportKind=o.PlatformId=="virtualbox"?"ethernet":"bus",country=o.Country,timeZoneId=o.TimeZoneId,ianaTimeZone=zone,coreConfigSha256=state.CoreConfigSha256,endpointAddresses=BoundaryRuntime.EndpointsFor(state),endpointPort=BoundaryRuntime.PortFor(state),expectedExitIp=secrets.ExpectedExitIp,manualAdsPower=o.ManualAdsPower,adsPowerApiKey=o.ManualAdsPower?"":secrets.AdsPowerApiKey,testOutage=outageTest,guestOnly,quick,measure,openBrowser,enableBlockAudit}),".json");
-        foreach(var name in new[]{"Validate.ps1","Integrations.ps1","BrowserAudit.ps1","NetworkAudit.ps1"}) {
-            using var script=new PrivateFile(o.Private,Catalog.EmbeddedText(name),".ps1");
-            await box.CopyTo(state,secrets,script.FileName,guestRoot+"\\"+name,token);
+        var valSw = System.Diagnostics.Stopwatch.StartNew();
+        var inputJson = JsonSerializer.Serialize(new{runId,vmId=state.VmId,workspaceId=o.WorkspaceId,platformId=o.PlatformId,transportKind=o.PlatformId=="virtualbox"?"ethernet":"bus",country=o.Country,timeZoneId=o.TimeZoneId,ianaTimeZone=zone,coreConfigSha256=state.CoreConfigSha256,endpointAddresses=BoundaryRuntime.EndpointsFor(state),endpointPort=BoundaryRuntime.PortFor(state),expectedExitIp=secrets.ExpectedExitIp,manualAdsPower=o.ManualAdsPower,adsPowerApiKey=o.ManualAdsPower?"":secrets.AdsPowerApiKey,testOutage=outageTest,guestOnly,quick,measure,openBrowser,enableBlockAudit});
+        if (box is HyperV hyperV)
+        {
+            var bundleScripts = new[] { "Validate.ps1", "Integrations.ps1", "BrowserAudit.ps1", "NetworkAudit.ps1" }
+                .Select(name =>
+                {
+                    var text = Catalog.EmbeddedText(name);
+                    var bytes = new System.Text.UTF8Encoding(false).GetBytes(text);
+                    var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
+                    return (name, text, sha);
+                })
+                .ToArray();
+            var inputBytes = new System.Text.UTF8Encoding(false).GetBytes(inputJson);
+            var inputSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(inputBytes)).ToLowerInvariant();
+            var bundleSw = System.Diagnostics.Stopwatch.StartNew();
+            var syncSummary = await hyperV.SyncValidationBundleAsync(state, secrets, bundleScripts, inputJson, inputSha, token);
+            BootTimingLog.Record(o, "validation_sync_bundle", bundleSw.ElapsedMilliseconds, syncSummary);
         }
-        await box.CopyTo(state,secrets,input.FileName,guestRoot+@"\validation-input.json",token);
+        else
+        {
+            using var input=new PrivateFile(o.Private,inputJson,".json");
+            var copyScriptsSw = System.Diagnostics.Stopwatch.StartNew();
+            foreach(var name in new[]{"Validate.ps1","Integrations.ps1","BrowserAudit.ps1","NetworkAudit.ps1"}) {
+                using var script=new PrivateFile(o.Private,Catalog.EmbeddedText(name),".ps1");
+                await box.CopyTo(state,secrets,script.FileName,guestRoot+"\\"+name,token);
+            }
+            BootTimingLog.Record(o, "validation_copy_scripts", copyScriptsSw.ElapsedMilliseconds);
+            await BootTimingLog.MeasureAsync(o, "validation_copy_input", () => box.CopyTo(state,secrets,input.FileName,guestRoot+@"\validation-input.json",token));
+        }
         SetupException? guestRunFailure = null;
+        var guestRunSw = System.Diagnostics.Stopwatch.StartNew();
         try
         {
             Task<string> RunValidationInGuest() => box.GuestRun(state, secrets, guestRoot+@"\pwsh\pwsh.exe",
@@ -112,9 +137,13 @@ public sealed partial class Deployment
                 : await RunValidationInGuest();
         }
         catch(HandoffException){throw;}catch(SetupException ex){ guestRunFailure = ex; /* Only a fresh identity-bound report is accepted below. */ }
+        BootTimingLog.Record(o, "validation_guest_run", guestRunSw.ElapsedMilliseconds, guestRunFailure is null ? "ok" : "error:" + guestRunFailure.GetType().Name);
         var path=Paths.Under(o.Private,"validation-result.json");if(File.Exists(path))File.Delete(path);
+        var readbackSw = System.Diagnostics.Stopwatch.StartNew();
         try { await box.CopyFrom(state,secrets,guestRoot+@"\validation-result.json",path,token); }
         catch (SetupException) when (guestRunFailure is not null) { throw guestRunFailure; }
+        BootTimingLog.Record(o, "validation_readback", readbackSw.ElapsedMilliseconds);
+        BootTimingLog.Record(o, "validation_total", valSw.ElapsedMilliseconds, $"quick={quick};elevate={elevate}");
         if(new FileInfo(path).Length>128*1024)throw new SetupException("来宾检查报告过大，未接受。");
         var report=JsonDocument.Parse(File.ReadAllText(path));
         try{GuestEvidence.RequireCurrent(report.RootElement,state,runId);return report;}

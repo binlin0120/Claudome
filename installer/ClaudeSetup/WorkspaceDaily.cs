@@ -290,15 +290,48 @@ public sealed partial class Deployment
         }
     }
 
+    internal static async Task WaitForHyperVGuestReadyAsync(
+        Func<int, int, bool, CancellationToken, Task<HyperVGuestStatus>> probe,
+        Action<string>? progress,
+        TimeSpan timeout,
+        CancellationToken token,
+        TimeSpan? fastDelay = null,
+        TimeSpan? normalDelay = null)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        var shortWait = fastDelay ?? TimeSpan.FromMilliseconds(500);
+        var stdWait = normalDelay ?? TimeSpan.FromSeconds(1);
+        for (var attempt = 0; ; attempt++)
+        {
+            token.ThrowIfCancellationRequested();
+            var probeTimeoutMs = attempt == 0 ? 5000 : attempt == 1 ? 12000 : 8000;
+            var wakeWinRm = attempt == 1 || (attempt > 1 && attempt % 2 == 1);
+            var callSw = System.Diagnostics.Stopwatch.StartNew();
+            var guest = await probe(attempt, probeTimeoutMs, wakeWinRm, token);
+            if (guest == HyperVGuestStatus.Ready) return;
+            progress?.Invoke("受控通道已建立 · " + HyperV.DescribeGuestStatus(guest));
+            if (guest is HyperVGuestStatus.CredentialsRejected or HyperVGuestStatus.AccessDenied)
+                throw new SetupException(HyperV.DescribeGuestStatus(guest));
+            var remaining = deadline - DateTime.UtcNow;
+            if (remaining <= TimeSpan.Zero || attempt >= 30)
+                throw new SetupException("来宾未登录或工具尚未就绪。进入桌面后点「一键连接网络」。");
+            var delay = callSw.ElapsedMilliseconds < 1500 ? shortWait : stdWait;
+            if (delay > remaining) delay = remaining;
+            await Task.Delay(delay, token);
+        }
+    }
+
     internal async Task<bool> ReconnectConfiguredWorkspace(SessionState state, Secrets secrets, CancellationToken token, bool networkOnly,
         Action<string>? progress = null, Func<Task>? guestStarted = null, Func<Task>? loginPending = null)
     {
+        var totalSw = System.Diagnostics.Stopwatch.StartNew();
+        BootTimingLog.BeginRun(state.Options, networkOnly ? "reconnect-network-only" : "daily-boot");
         IsolationPolicy.RequireSupportedPlatform(state);
         if (!HasConfiguredWorkspaceNetwork(state) || string.IsNullOrEmpty(secrets.SelectedNodeJson) ||
             !state.Options.HasUsableGuestPassword(secrets.VmPassword))
             throw new SetupException("请载入已保存的线路和来宾登录资料。");
         state.NetworkPassed = false;
-        await BoundaryRuntime.StopFor(state);
+        await BootTimingLog.MeasureAsync(state.Options, "stop_previous_boundary", () => BoundaryRuntime.StopFor(state));
         var node = NetworkImport.Parse("{\"proxies\":[" + secrets.SelectedNodeJson + "]}").Nodes.Single();
         var upstream = string.IsNullOrEmpty(secrets.UpstreamNodeJson) ? null :
             NetworkImport.Parse("{\"proxies\":[" + secrets.UpstreamNodeJson + "]}").Nodes.Single();
@@ -306,73 +339,107 @@ public sealed partial class Deployment
             throw new SetupException("保存的链式线路资料不完整。");
         var first = upstream ?? node;
         var resolutionStrategy = ProductProfile.IsHyperVStandalone ? EndpointResolutionStrategy.HyperVStandalone : EndpointResolutionStrategy.Default;
-        var (addresses, finalAddresses, _) = await ResolveOrBindEndpointsAsync(
-            first, node, upstream is not null, resolutionStrategy, pinnedEndpoints: null, token,
-            options: state.Options, upstreamNode: upstream,
-            preferredCoreConfigSha256: state.CoreConfigSha256,
-            physicalInterfaceForConfigHash: state.Options.PlatformId == "virtualbox" ? null : "ClaudomeBridge");
-        var config = NetworkImport.CoreConfig(node, addresses,
-            state.Options.PlatformId == "virtualbox" ? null : "ClaudomeBridge", upstream, finalAddresses);
-        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(config)));
-        if (!hash.Equals(state.CoreConfigSha256, StringComparison.OrdinalIgnoreCase))
-            throw new SetupException("线路端点或来宾配置已变化，请在网络节点页重新应用已保存的线路。");
-        progress?.Invoke("正在核对节点并建立外层受控通道…");
         var backend = Backends.Create(state.Options.PlatformId);
         var retained = false;
         BusPacketRelay? relay = null;
         ExternalGateway? gateway = null;
+        Task? ensureMachineTask = null;
         try
         {
-            await backend.EnsureMachine(state, token);
+            // Overlap read-only host worker warmup + VM identity check with pure network endpoint resolution.
+            // All pre-boot 0-NIC, bus preparation, gateway, and independent verification checks still complete strictly before Start-VM.
+            using var warmupCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            ensureMachineTask = state.Options.PlatformId == "hyperv"
+                ? BootTimingLog.MeasureAsync(state.Options, "ensure_machine", () => backend.EnsureMachine(state, warmupCts.Token))
+                : null;
+            string[] addresses;
+            string[] finalAddresses;
+            try
+            {
+                (addresses, finalAddresses, _) = await BootTimingLog.MeasureAsync(state.Options, "endpoint_resolve", () => ResolveOrBindEndpointsAsync(
+                    first, node, upstream is not null, resolutionStrategy, pinnedEndpoints: null, token,
+                    options: state.Options, upstreamNode: upstream,
+                    preferredCoreConfigSha256: state.CoreConfigSha256,
+                    physicalInterfaceForConfigHash: state.Options.PlatformId == "virtualbox" ? null : "ClaudomeBridge"),
+                    r => $"addrs={r.FirstHopAddresses.Length}");
+                var config = NetworkImport.CoreConfig(node, addresses,
+                    state.Options.PlatformId == "virtualbox" ? null : "ClaudomeBridge", upstream, finalAddresses);
+                var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(config)));
+                if (!hash.Equals(state.CoreConfigSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new SetupException("线路端点或来宾配置已变化，请在网络节点页重新应用已保存的线路。");
+            }
+            catch
+            {
+                warmupCts.Cancel();
+                if (ensureMachineTask is not null) { try { await ensureMachineTask; } catch { } }
+                throw;
+            }
+            progress?.Invoke("正在核对节点并建立外层受控通道…");
+            if (ensureMachineTask is not null) await ensureMachineTask;
+            else await BootTimingLog.MeasureAsync(state.Options, "ensure_machine", () => backend.EnsureMachine(state, token));
             var binding = ExternalGateway.Binding(state);
             if (backend is VirtualBox vbox)
                 gateway = await VirtualBoxBoundary.Connect(vbox, state, binding, addresses, first.Port, first.Server, token);
             else
             {
                 var spec = BusBoundary.Configuration(state, binding);
-                await BusBoundary.Prepare(backend, state, spec, token);
+                var warmVerifierTask = backend is HyperV hvWarm
+                    ? BootTimingLog.MeasureAsync(state.Options, "warm_verifier", () => hvWarm.WarmVerifierAsync(state.Options, token))
+                    : Task.CompletedTask;
+                await BootTimingLog.MeasureAsync(state.Options, "bus_prepare", () => BusBoundary.Prepare(backend, state, spec, token));
+                await warmVerifierTask;
                 relay = new BusPacketRelay(spec, binding);
                 var channel = relay;
-                gateway = await ExternalGateway.Start(state, binding, addresses, first.Port, first.Server, async ct =>
+                gateway = await BootTimingLog.MeasureAsync(state.Options, "gateway_start_and_verify", () => ExternalGateway.Start(state, binding, addresses, first.Port, first.Server, async ct =>
                 {
                     if (!channel.IsAlive) throw new SetupException("来宾总线通道已停止。");
-                    await BusBoundary.Verify(backend, state, spec, ct);
-                }, token);
+                    await BootTimingLog.MeasureAsync(state.Options, "bus_verify", () => BusBoundary.Verify(backend, state, spec, ct));
+                }, token));
             }
             await BoundaryRuntime.Replace(gateway, state.VmId, relay, finalAddresses);
             gateway = null;
             relay = null;
-            await StartOriginalDesktop(state, backend, token);
-            if (guestStarted is not null) await guestStarted();
+            await BootTimingLog.MeasureAsync(state.Options, "start_vm", () => StartOriginalDesktop(state, backend, token));
+            if (guestStarted is not null)
+                await BootTimingLog.MeasureAsync(state.Options, "desktop_connect_callback", guestStarted);
             progress?.Invoke("受控通道已建立，等待来宾工具就绪…");
-            var ready = false;
-            for (var attempt = 0; attempt < 12 && !ready; attempt++)
+            var readySw = System.Diagnostics.Stopwatch.StartNew();
+            if (backend is HyperV hyperV)
             {
-                token.ThrowIfCancellationRequested();
-                if (backend is HyperV hyperV)
-                {
-                    var guest = await hyperV.ReadGuestStatus(state, secrets, token);
-                    ready = guest == HyperVGuestStatus.Ready;
-                    if (!ready)
-                        progress?.Invoke("受控通道已建立 · " + HyperV.DescribeGuestStatus(guest));
-                    if (guest is HyperVGuestStatus.CredentialsRejected or HyperVGuestStatus.AccessDenied)
-                        throw new SetupException(HyperV.DescribeGuestStatus(guest));
-                }
-                else ready = await backend.GuestReady(state, secrets, token);
-                if (!ready) await Task.Delay(1000, token);
+                await WaitForHyperVGuestReadyAsync(
+                    (attempt, timeoutMs, wakeWinRm, ct) => BootTimingLog.MeasureAsync(
+                        state.Options,
+                        $"guest_status_attempt_{attempt}",
+                        () => hyperV.ReadGuestStatus(state, secrets, ct, timeoutMs, wakeWinRm),
+                        g => $"{g};wake={wakeWinRm};to={timeoutMs}"),
+                    progress,
+                    TimeSpan.FromSeconds(90),
+                    token);
             }
-            if (!ready) throw new SetupException("来宾未登录或工具尚未就绪。进入桌面后点「一键连接网络」。");
+            else
+            {
+                var ready = false;
+                for (var attempt = 0; attempt < 12 && !ready; attempt++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    ready = await backend.GuestReady(state, secrets, token);
+                    if (!ready) await Task.Delay(1000, token);
+                }
+                if (!ready) throw new SetupException("来宾未登录或工具尚未就绪。进入桌面后点「一键连接网络」。");
+            }
+            BootTimingLog.Record(state.Options, "guest_ready_total", readySw.ElapsedMilliseconds, "ready=True");
             progress?.Invoke("虚拟机已就绪，正在核验来宾出口…");
             bool opened;
-            try { opened = await ReadDailyGuest(backend, state, secrets, token, networkOnly, loginPending); }
+            try { opened = await BootTimingLog.MeasureAsync(state.Options, "read_daily_guest", () => ReadDailyGuest(backend, state, secrets, token, networkOnly, loginPending), b => $"browser={b}"); }
             catch (GuestCheckPendingException) when (!networkOnly && state.Options.PlatformId == "hyperv")
             {
                 progress?.Invoke("来宾出口暂未返回有效结果，正在补做一次核验…");
                 await Task.Delay(TimeSpan.FromSeconds(1), token);
-                opened = await ReadDailyGuest(backend, state, secrets, token, networkOnly: true);
+                opened = await BootTimingLog.MeasureAsync(state.Options, "read_daily_guest_retry", () => ReadDailyGuest(backend, state, secrets, token, networkOnly: true), b => $"browser={b}");
             }
             BoundaryRuntime.RetainBackend(backend, state);
             retained = true;
+            BootTimingLog.Record(state.Options, "reconnect_total", totalSw.ElapsedMilliseconds, "ok");
             return opened;
         }
         catch

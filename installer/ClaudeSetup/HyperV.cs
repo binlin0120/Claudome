@@ -233,14 +233,20 @@ public sealed class HyperV : IVmBackend
         if (spawnerOnly || recoveryChannelOnly)
             throw new SetupException("显示子通道启动器已失效，将通过隔离恢复通道无弹窗重建。");
 
+        var connectSw = Stopwatch.StartNew();
+        var lane = displayOnly ? "display" : (launcher is not null ? "verifier" : "main");
         var resource = Catalog.Resources.Single(r => r.Id == "pwsh");
         var archive = Paths.Under(o.Cache, resource.FileName);
+        var hashSw = Stopwatch.StartNew();
         if (!File.Exists(archive) || await Downloader.Hash(archive, token) != resource.Sha256) throw new SetupException("请先下载并核验 PowerShell 组件，再使用 Hyper-V 自动部署。");
+        BootTimingLog.Record(o, $"hyperv_connect_archive_hash_{lane}", hashSw.ElapsedMilliseconds);
         var runtime = Paths.Under(o.Private, "host-pwsh");
         SecretStore.RestrictDirectory(o.Private);
         // Always extract from the verified archive; do not trust an unrelated system pwsh.
         Paths.RejectLinks(runtime);
+        var extractSw = Stopwatch.StartNew();
         HostRuntime.ExtractVerified(archive, runtime);
+        BootTimingLog.Record(o, $"hyperv_connect_extract_{lane}", extractSw.ElapsedMilliseconds);
         var name = "ClaudeSetup-" + Guid.NewGuid().ToString("N");
         var serverPipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
         pipe = serverPipe;
@@ -284,12 +290,16 @@ public sealed class HyperV : IVmBackend
                 var id = await launcher.LaunchChildWorkerAsync(o, name, workerFile.FileName, token);
                 worker = Process.GetProcessById(int.Parse(id));
             }
+            var spawnSw = Stopwatch.StartNew();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token, disposeCts.Token);
             timeout.CancelAfter(displayOnly ? TimeSpan.FromSeconds(15) : TimeSpan.FromMinutes(3));
             await serverPipe.WaitForConnectionAsync(timeout.Token);
+            BootTimingLog.Record(o, $"hyperv_connect_pipe_{lane}", spawnSw.ElapsedMilliseconds);
             reader = new(pipe, Encoding.UTF8, false, 4096, true); writer = new(pipe, new UTF8Encoding(false), 4096, true) { AutoFlush = true };
             ConnectionSequence++;
+            var initSw = Stopwatch.StartNew();
             await CallLocked(o, "init", new { options = o, verificationOnly = launcher is not null && !displayOnly && !spawnerOnly && !recoveryChannelOnly, displayOnly, spawnerOnly }, token);
+            BootTimingLog.Record(o, $"hyperv_connect_init_{lane}", initSw.ElapsedMilliseconds);
             if (recoveryPipeName is not null) activeRecoveryPipeName = recoveryPipeName;
 
             if (spawnerPipe is not null)
@@ -297,13 +307,16 @@ public sealed class HyperV : IVmBackend
                 if (displaySpawner is not null) { try { await displaySpawner.DisposeAsync(); } catch { } displaySpawner = null; }
                 var initialPipe = spawnerPipe;
                 spawnerPipe = null;
+                var spawnerSw = Stopwatch.StartNew();
                 try
                 {
                     displaySpawner = await AttachSpawnerPipeAsync(o, initialPipe, spawnerProc: null, ownedScript: null, token);
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested || Volatile.Read(ref disposed) != 0) { throw; }
                 catch { displaySpawner = null; }
+                BootTimingLog.Record(o, $"hyperv_connect_spawner_{lane}", spawnerSw.ElapsedMilliseconds);
             }
+            BootTimingLog.Record(o, $"hyperv_connect_total_{lane}", connectSw.ElapsedMilliseconds);
         }
         finally
         {
@@ -1098,6 +1111,11 @@ public sealed class HyperV : IVmBackend
         var clipServiceId = ClipboardProtocol.DeriveServiceId(Guid.Parse(spec.ServiceId)).ToString("D");
         return verifier.Call(s.Options, "boundary-verify", new { vmId = s.VmId, serviceId = spec.ServiceId, clipboardServiceId = clipServiceId, workspaceId = spec.WorkspaceId }, token);
     }
+    internal async Task WarmVerifierAsync(SetupOptions options, CancellationToken token)
+    {
+        verifier ??= new HyperV(this);
+        await verifier.Connect(options, token);
+    }
     public Task VerifyOffline(SessionState s, CancellationToken token) => Call(s.Options,"boundary-offline",Context(s),token);
     public Task<string> RestoreConsole(SessionState s,CancellationToken token)=>Call(s.Options,"console-restore",Context(s),token);
     internal sealed record HyperVClipboardHostStatus(bool HostEnhanced, bool HvSocket, bool Valid = false);
@@ -1181,8 +1199,49 @@ public sealed class HyperV : IVmBackend
     public async Task<bool> GuestReady(SessionState s, Secrets secrets, CancellationToken token) =>
         await ReadGuestStatus(s, secrets, token) == HyperVGuestStatus.Ready;
 
-    internal async Task<HyperVGuestStatus> ReadGuestStatus(SessionState s, Secrets secrets, CancellationToken token) =>
-        ParseGuestStatus(await Call(s.Options, "ready", Context(s, secrets), token));
+    internal Task<HyperVGuestStatus> ReadGuestStatus(SessionState s, Secrets secrets, CancellationToken token) =>
+        ReadGuestStatus(s, secrets, token, timeoutMs: 12000, wakeWinRm: false);
+
+    internal async Task<HyperVGuestStatus> ReadGuestStatus(SessionState s, Secrets secrets, CancellationToken token, int timeoutMs, bool wakeWinRm) =>
+        ParseGuestStatus(await Call(s.Options, "ready", new
+        {
+            vmId = s.VmId,
+            password = secrets.VmPassword,
+            timeoutMs = Math.Clamp(timeoutMs, 2000, 20000),
+            wakeWinRm
+        }, token));
+
+    internal async Task<string> SyncValidationBundleAsync(SessionState s, Secrets secrets,
+        IReadOnlyList<(string Name, string Content, string Sha256)> scripts,
+        string inputContent, string inputSha256, CancellationToken token)
+    {
+        var utf8 = new UTF8Encoding(false);
+        var scriptPayload = scripts.Select(item => new
+        {
+            name = item.Name,
+            sha256 = item.Sha256,
+            contentBase64 = Convert.ToBase64String(utf8.GetBytes(item.Content))
+        }).ToArray();
+        var request = new
+        {
+            vmId = s.VmId,
+            password = secrets.VmPassword,
+            scripts = scriptPayload,
+            inputBase64 = Convert.ToBase64String(utf8.GetBytes(inputContent)),
+            inputSha256
+        };
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return await Call(s.Options, "sync-validation-bundle", request, token);
+            }
+            catch (GuestCopySessionPendingException) when (attempt < 5)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(attempt), token);
+            }
+        }
+    }
 
     internal async Task<HyperVGuestStatus> TryRepairGuestSession(SessionState s, Secrets secrets, CancellationToken token) =>
         ParseGuestStatus(await Call(s.Options, "repair-guest-session", new

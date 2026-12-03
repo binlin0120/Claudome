@@ -782,27 +782,161 @@ function Get-GuestSessionFailure($ErrorRecord) {
     return 'SessionUnavailable'
 }
 
+function Write-GuestProbeTiming([string]$stage, [long]$ms, [string]$detail) {
+    try {
+        if (-not $o -or -not $o.Root) { return }
+        $priv = Join-Path ([string]$o.Root) 'private'
+        if (-not (Test-Path -LiteralPath $priv -PathType Container)) { return }
+        $file = Join-Path $priv 'boot-timings.jsonl'
+        $entry = (@{ utc = [DateTime]::UtcNow.ToString('O'); run = 'worker'; stage = $stage; ms = $ms; detail = $detail } | ConvertTo-Json -Compress)
+        [IO.File]::AppendAllText($file, $entry + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+    } catch {}
+}
+
+function Invoke-WakeGuestLoopbackWinRm($Session, [string]$VmId, [string]$WorkspaceId) {
+    try {
+        return [string](Invoke-Command -Session $Session -ScriptBlock {
+            param($vmId, $workspaceId)
+            $setup = Get-ItemProperty 'HKLM:\SYSTEM\Setup' -ErrorAction SilentlyContinue
+            if (-not $setup -or [int]$setup.SystemSetupInProgress -ne 0 -or [int]$setup.OOBEInProgress -ne 0) { return 'setup' }
+            $root = 'C:\ProgramData\ClaudeBootstrap'
+            $idPath = Join-Path $root 'identity.json'
+            $stPath = Join-Path $root 'initialize-status.json'
+            if (!(Test-Path -LiteralPath $idPath -PathType Leaf) -or !(Test-Path -LiteralPath $stPath -PathType Leaf)) { return 'uninitialized' }
+            $id = Get-Content -LiteralPath $idPath -Raw | ConvertFrom-Json
+            $st = Get-Content -LiteralPath $stPath -Raw | ConvertFrom-Json
+            if ($id.vmId -ne $vmId -or $id.workspaceId -ne $workspaceId -or $st.vmId -ne $vmId -or $st.workspaceId -ne $workspaceId -or $st.state -ne 'ready') { return 'unverified' }
+            $regPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\WinRM'
+            $reg = Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue
+            if ($reg -and [int]$reg.DelayedAutoStart -ne 0) {
+                Set-ItemProperty -Path $regPath -Name DelayedAutoStart -Value 0 -Type DWord -Force -ErrorAction SilentlyContinue
+                & sc.exe config WinRM start= auto *> $null
+            }
+            $svc = Get-Service -Name WinRM -ErrorAction SilentlyContinue
+            if ($svc -and $svc.Status -ne 'Running') {
+                # Only start WinRM if inbound WinRM firewall rules remain disabled.
+                $enabledInbound = @(Get-NetFirewallRule -Name 'WINRM*' -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' })
+                if ($enabledInbound.Count -gt 0) { return 'firewall-unsafe' }
+                Start-Service -Name WinRM -ErrorAction Stop
+                $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(8))
+                return 'started'
+            }
+            return 'already-running'
+        } -ArgumentList $VmId, $WorkspaceId)
+    } catch {
+        return 'wake-error'
+    }
+}
+
 function Invoke-GuestStatusProbeDirect($Data) {
     $vm = Target-VM $Data
+    $hb = ''
+    $hasLog = [bool](Get-Command Write-GuestProbeTiming -ErrorAction SilentlyContinue)
+    $hasWake = [bool](Get-Command Invoke-WakeGuestLoopbackWinRm -ErrorAction SilentlyContinue)
+    if (Get-Command Get-VMIntegrationService -ErrorAction SilentlyContinue) {
+        try {
+            $hbSvc = Get-VMIntegrationService -VM $vm -ErrorAction SilentlyContinue | Where-Object { $_.Id.ToString() -match '84eaae65-2f2e-45f5-9bb5-0e857dc8eb47' -or $_.Name -match 'Heartbeat|检测信号' } | Select-Object -First 1
+            if ($hbSvc) {
+                $hbOp = if ($hbSvc.PSObject.Properties['PrimaryOperationalStatus']) { [string]$hbSvc.PrimaryOperationalStatus } else { '' }
+                $hb = $hbOp + ':' + [string]$hbSvc.PrimaryStatusDescription
+                if ($hbSvc.Enabled -and $hbOp -and $hbOp -ne 'Ok') {
+                    if ($hasLog) { Write-GuestProbeTiming 'probe_heartbeat_skip' 0 "hb=$hb" }
+                    return 'SessionUnavailable'
+                }
+            }
+        } catch {}
+    }
+
+    $wakeWinRm = $hasWake -and $Data.PSObject.Properties['wakeWinRm'] -and [bool]$Data.wakeWinRm
+    if ($wakeWinRm) {
+        $defSw = [Diagnostics.Stopwatch]::StartNew()
+        $fallback = $null
+        try {
+            $fallback = Guest-Session $Data -Default
+        } catch {
+            $f2 = Get-GuestSessionFailure $_
+            if ($hasLog) { Write-GuestProbeTiming 'probe_default_wake' $defSw.ElapsedMilliseconds "hb=$hb;fail=$f2" }
+            if ($f2 -ne 'SessionUnavailable') { return $f2 }
+        }
+        if ($fallback) {
+            try {
+                $woke = Invoke-WakeGuestLoopbackWinRm $fallback ([string]$vm.Id) ([string]$o.WorkspaceId)
+                if ($hasLog) { Write-GuestProbeTiming 'probe_default_wake' $defSw.ElapsedMilliseconds "hb=$hb;wake=$woke" }
+                if ($woke -in @('started','already-running')) {
+                    $namedAfter = $null
+                    $ps7Sw = [Diagnostics.Stopwatch]::StartNew()
+                    try { $namedAfter = Guest-Session $Data } catch {}
+                    if ($namedAfter) {
+                        try {
+                            $st = Read-GuestBootstrap $namedAfter ([string]$vm.Id) ([string]$o.WorkspaceId) $true
+                            if ($hasLog) { Write-GuestProbeTiming 'probe_ps7_after_wake' $ps7Sw.ElapsedMilliseconds "status=$st" }
+                            return $st
+                        } finally { Remove-PSSession $namedAfter }
+                    }
+                }
+                return Read-GuestBootstrap $fallback ([string]$vm.Id) ([string]$o.WorkspaceId) $false
+            } finally { Remove-PSSession $fallback }
+        }
+    }
+
     $named = $null
-    try { $named = Guest-Session $Data }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        $named = Guest-Session $Data
+        if ($hasLog) { Write-GuestProbeTiming 'probe_ps7_connect' $sw.ElapsedMilliseconds "hb=$hb;ok=true" }
+    }
     catch {
         $failure = Get-GuestSessionFailure $_
+        if ($hasLog) { Write-GuestProbeTiming 'probe_ps7_connect' $sw.ElapsedMilliseconds "hb=$hb;fail=$failure" }
         if ($failure -ne 'SessionUnavailable') { return $failure }
     }
     if ($named) {
-        try { return Read-GuestBootstrap $named ([string]$vm.Id) ([string]$o.WorkspaceId) $true }
+        $readSw = [Diagnostics.Stopwatch]::StartNew()
+        try {
+            $st = Read-GuestBootstrap $named ([string]$vm.Id) ([string]$o.WorkspaceId) $true
+            if ($hasLog) { Write-GuestProbeTiming 'probe_ps7_read' $readSw.ElapsedMilliseconds "status=$st" }
+            return $st
+        }
         finally { Remove-PSSession $named }
     }
 
     try { $fallback = Guest-Session $Data -Default }
     catch { return Get-GuestSessionFailure $_ }
-    try { return Read-GuestBootstrap $fallback ([string]$vm.Id) ([string]$o.WorkspaceId) $false }
+    try {
+        if ($hasWake) {
+            $woke = Invoke-WakeGuestLoopbackWinRm $fallback ([string]$vm.Id) ([string]$o.WorkspaceId)
+            if ($woke -eq 'started') {
+                $namedAfter = $null
+                try { $namedAfter = Guest-Session $Data } catch {}
+                if ($namedAfter) {
+                    try { return Read-GuestBootstrap $namedAfter ([string]$vm.Id) ([string]$o.WorkspaceId) $true }
+                    finally { Remove-PSSession $namedAfter }
+                }
+            }
+        }
+        return Read-GuestBootstrap $fallback ([string]$vm.Id) ([string]$o.WorkspaceId) $false
+    }
     finally { Remove-PSSession $fallback }
 }
 
 function Get-HyperVGuestStatus($Data, [int]$TimeoutMs = 12000) {
-    $null = Target-VM $Data
+    $vm = Target-VM $Data
+    if ($Data.PSObject.Properties['timeoutMs'] -and [int]$Data.timeoutMs -ge 2000 -and [int]$Data.timeoutMs -le 20000) {
+        $TimeoutMs = [int]$Data.timeoutMs
+    }
+    $wakeWinRm = $Data.PSObject.Properties['wakeWinRm'] -and [bool]$Data.wakeWinRm
+    if (Get-Command Get-VMIntegrationService -ErrorAction SilentlyContinue) {
+        try {
+            $hbSvc = Get-VMIntegrationService -VM $vm -ErrorAction SilentlyContinue | Where-Object { $_.Id.ToString() -match '84eaae65-2f2e-45f5-9bb5-0e857dc8eb47' -or $_.Name -match 'Heartbeat|检测信号' } | Select-Object -First 1
+            if ($hbSvc -and $hbSvc.Enabled -and $hbSvc.PSObject.Properties['PrimaryOperationalStatus']) {
+                $hbOp = [string]$hbSvc.PrimaryOperationalStatus
+                if ($hbOp -and $hbOp -ne 'Ok') {
+                    if (Get-Command Write-GuestProbeTiming -ErrorAction SilentlyContinue) { Write-GuestProbeTiming 'probe_heartbeat_fast_skip' 0 "hb=$hbOp" }
+                    return 'SessionUnavailable'
+                }
+            }
+        } catch {}
+    }
     if (-not $script:workerScriptPath -or -not [IO.File]::Exists($script:workerScriptPath)) {
         return Invoke-GuestStatusProbeDirect $Data
     }
@@ -825,7 +959,7 @@ function Get-HyperVGuestStatus($Data, [int]$TimeoutMs = 12000) {
     try {
         $payload = @{
             options = $o
-            data = @{ vmId = [string]$Data.vmId; password = [string]$Data.password }
+            data = @{ vmId = [string]$Data.vmId; password = [string]$Data.password; wakeWinRm = $wakeWinRm }
         } | ConvertTo-Json -Compress -Depth 4
         $child.StandardInput.WriteLine($payload)
         $child.StandardInput.Close()
@@ -2858,6 +2992,63 @@ $json=$report | ConvertTo-Json -Compress
                         }
                         'cleanup' {$null=Target-VM $d;$value='clean'}
                         'ready' { $value = Get-HyperVGuestStatus $d }
+                        'sync-validation-bundle' {
+                            $vm = Target-VM $d
+                            $session = $null
+                            try {
+                                $session = Guest-Session $d
+                                $value = [string](Invoke-Command -Session $session -ScriptBlock {
+                                    param($user, $vmId, $workspaceId, $scripts, $inputBase64, $inputSha)
+                                    $ErrorActionPreference = 'Stop'
+                                    $identity = Get-Content -LiteralPath 'C:\ProgramData\ClaudeBootstrap\identity.json' -Raw | ConvertFrom-Json
+                                    if ($identity.vmId -ne $vmId -or $identity.workspaceId -ne $workspaceId) { throw 'VM_SCOPE' }
+                                    $root = [IO.Path]::GetFullPath("C:\Users\$user\AppData\Local\ClaudeEnvironmentSetup")
+                                    if (!(Test-Path -LiteralPath $root -PathType Container)) { throw 'GUEST_COPY_DIRECTORY' }
+                                    for ($part = $root; $part; $part = [IO.Path]::GetDirectoryName($part)) {
+                                        if ((Get-Item -LiteralPath $part -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'VM_SCOPE' }
+                                    }
+                                    $allowed = @('Validate.ps1','Integrations.ps1','BrowserAudit.ps1','NetworkAudit.ps1')
+                                    $cached = 0; $written = 0
+                                    foreach ($item in $scripts) {
+                                        $leaf = [string]$item.name
+                                        if ($leaf -notin $allowed) { throw 'VM_SCOPE' }
+                                        $expectedHash = ([string]$item.sha256).ToLowerInvariant()
+                                        if ($expectedHash -notmatch '^[a-f0-9]{64}$') { throw 'GUEST_COPY_INVALID' }
+                                        $dest = Join-Path $root $leaf
+                                        if (Test-Path -LiteralPath $dest -PathType Leaf) {
+                                            if ((Get-Item -LiteralPath $dest -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'VM_SCOPE' }
+                                            if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant() -eq $expectedHash) {
+                                                $cached++
+                                                continue
+                                            }
+                                        }
+                                        $bytes = [Convert]::FromBase64String([string]$item.contentBase64)
+                                        $tmp = $dest + '.tmp.' + [guid]::NewGuid().ToString('N')
+                                        [IO.File]::WriteAllBytes($tmp, $bytes)
+                                        if ((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedHash) {
+                                            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                                            throw 'GUEST_COPY_HASH'
+                                        }
+                                        [IO.File]::Move($tmp, $dest, $true)
+                                        $written++
+                                    }
+                                    # Always rebuild and verify validation-input.json on every run (never cached).
+                                    $expectedInputSha = ([string]$inputSha).ToLowerInvariant()
+                                    if ($expectedInputSha -notmatch '^[a-f0-9]{64}$') { throw 'GUEST_COPY_INVALID' }
+                                    $inputDest = Join-Path $root 'validation-input.json'
+                                    if ((Test-Path -LiteralPath $inputDest) -and ((Get-Item -LiteralPath $inputDest -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'VM_SCOPE' }
+                                    $inputBytes = [Convert]::FromBase64String([string]$inputBase64)
+                                    $inputTmp = $inputDest + '.tmp.' + [guid]::NewGuid().ToString('N')
+                                    [IO.File]::WriteAllBytes($inputTmp, $inputBytes)
+                                    if ((Get-FileHash -LiteralPath $inputTmp -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedInputSha) {
+                                        Remove-Item -LiteralPath $inputTmp -Force -ErrorAction SilentlyContinue
+                                        throw 'GUEST_COPY_HASH'
+                                    }
+                                    [IO.File]::Move($inputTmp, $inputDest, $true)
+                                    "cached=$cached;written=$written;input=rebuilt"
+                                } -ArgumentList ([string]$o.UserName), ([string]$vm.Id), ([string]$o.WorkspaceId), $d.scripts, ([string]$d.inputBase64), ([string]$d.inputSha256))
+                            } finally { if ($session) { Remove-PSSession $session } }
+                        }
                         'repair-guest-session' {
                             $vm = Target-VM $d
                             Assert-NoNetworkAdapter $vm

@@ -1170,7 +1170,13 @@ public sealed partial class SetupWindow
                         }
                         lastConsoleWindow = null;
 
-                        var displayRecovery = await RecoverGpuLoginDisplayAsync(state, backend as HyperV, token);
+                        // During initial daily boot (enteringWorkspace), connect RDP immediately so the desktop appears
+                        // without waiting ~11s for a cold-boot GPU driver permission probe; run the GPU check asynchronously afterwards.
+                        var deferGpuCheck = enteringWorkspace;
+                        var displayRecovery = deferGpuCheck
+                            ? "deferred"
+                            : await BootTimingLog.MeasureAsync(state.Options, "desktop_gpu_login_check",
+                                () => RecoverGpuLoginDisplayAsync(state, backend as HyperV, token), r => r);
                         token.ThrowIfCancellationRequested();
                         if (closingDesktop || section != 7 || state.VmId != connectingVm) return;
                         hyperVRdpHost!.View.Visibility = Visibility.Visible;
@@ -1185,7 +1191,8 @@ public sealed partial class SetupWindow
                         string? routeBFailure = null;
                         try
                         {
-                            connectedRdp = await hyperVRdpHost.ConnectAsync(connectingVm, token);
+                            connectedRdp = await BootTimingLog.MeasureAsync(state.Options, "desktop_rdp_connect",
+                                () => hyperVRdpHost.ConnectAsync(connectingVm, token), ok => ok ? "connected" : "failed");
                         }
                         catch (OperationCanceledException) when (token.IsCancellationRequested || closingDesktop || section != 7 || state.VmId != connectingVm)
                         {
@@ -1223,6 +1230,30 @@ public sealed partial class SetupWindow
                             UpdateDesktopFrameGeometry();
                             UpdateDesktopActivity();
                             UpdateNativeClipboardControl();
+                            if (deferGpuCheck)
+                            {
+                                var targetState = state;
+                                var targetVm = connectingVm;
+                                _ = Task.Run(async () =>
+                                {
+                                    try
+                                    {
+                                        await Task.Delay(TimeSpan.FromSeconds(4));
+                                        if (closingDesktop || shuttingDownVm) return;
+                                        var deferredResult = await Dispatcher.InvokeAsync(() =>
+                                            section == 7 && state.VmId == targetVm
+                                                ? RecoverGpuLoginDisplayAsync(targetState, BoundaryRuntime.BackendFor(targetState) as HyperV, CancellationToken.None, quiet: true)
+                                                : Task.FromResult("not-applicable")).Task.Unwrap();
+                                        if (deferredResult == "permissions-repaired")
+                                            await Dispatcher.InvokeAsync(() =>
+                                            {
+                                                if (!closingDesktop && section == 7 && state.VmId == targetVm)
+                                                    SetDesktopConnectionStatus("已修复共享 GPU 驱动权限。若登录画面仍黑，请在「更多 → 共享 GPU」选择「修复登录黑屏」并确认重启。");
+                                            });
+                                    }
+                                    catch { }
+                                });
+                            }
                             if (!enteringWorkspace) StartHyperVDirectClipboardSync(connectingVm);
                             return;
                         }

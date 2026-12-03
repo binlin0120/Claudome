@@ -20,7 +20,7 @@ public sealed partial class SetupWindow
         return null;
     }
 
-    private async Task<string> RecoverGpuLoginDisplayAsync(SessionState target, HyperV? backend, CancellationToken token)
+    private async Task<string> RecoverGpuLoginDisplayAsync(SessionState target, HyperV? backend, CancellationToken token, bool quiet = false)
     {
         try
         {
@@ -29,7 +29,7 @@ public sealed partial class SetupWindow
                 !File.Exists(Path.Combine(vmDirectory, target.Options.VmName, ".claudome-gpu.json")))
                 return "not-applicable";
             if (GpuCredentialsFor(target) is not { } credentials) return "unavailable";
-            SetDesktopConnectionStatus("正在核对共享 GPU 驱动权限…");
+            if (!quiet) SetDesktopConnectionStatus("正在核对共享 GPU 驱动权限…");
             return backend is null
                 ? await HyperV.RepairGpuLoginDisplayWithCurrentToken(target, credentials, token)
                 : await backend.RepairGpuLoginDisplay(target, credentials, token);
