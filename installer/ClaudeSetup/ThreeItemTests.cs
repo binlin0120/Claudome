@@ -790,5 +790,106 @@ internal static class ThreeItemTests
             Assert(basicOkMsg.Contains("已自动回退基础会话") && basicOkMsg.Contains("Windows 26300 + GPU-P"),
                 "Verified Basic fallback recovery message incorrect");
         });
+        await check("audio-initial-fallback-when-basic-also-fails-across-all-three-entries", async () =>
+        {
+            static Task<HyperV.HyperVAudioHostStatus> VerifiedPolicy(bool a, bool m) =>
+                Task.FromResult(HyperV.ParseAudioHostStatus(
+                    $"{{\"hostEnhanced\":{(a || m ? "true" : "false")},\"hvSocket\":true,\"guestApplied\":true,\"guestError\":\"\",\"audioPlayback\":{(a ? "true" : "false")},\"microphone\":{(m ? "true" : "false")}}}"));
+
+            var fallbackBasicFailed = new AudioReconnectOutcome(
+                Connected: false, FallbackOccurred: true, DisconnectCode: 3, DisconnectDesc: "ext=17:driver failed", CaptureActive: false);
+            var fallbackBasicConnected = new AudioReconnectOutcome(
+                Connected: true, FallbackOccurred: true, DisconnectCode: 3, DisconnectDesc: "ext=17:driver failed", CaptureActive: false);
+
+            // 1A. Enable entry: FallbackOccurred=true + Connected=false -> must NOT report FallbackToBasic=true or "已自动回退基础会话"; must roll back policy.
+            var enableCalls = new List<(bool Audio, bool Mic)>();
+            var enableDualFail = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio: false, prevMic: false, wantAudio: true, wantMic: false,
+                hadActiveEnhancedSession: false, togglePlayback: true,
+                disconnectOldSession: () => Task.FromResult(true),
+                applyPolicy: (a, m) => { enableCalls.Add((a, m)); return VerifiedPolicy(a, m); },
+                reconnectDesktop: (_, _) => Task.FromResult(fallbackBasicFailed));
+            Assert(enableCalls.Count == 2 && enableCalls[1] == (false, false) &&
+                   !enableDualFail.Succeeded && !enableDualFail.FallbackToBasic &&
+                   !enableDualFail.FinalAudio && !enableDualFail.FinalMic &&
+                   !enableDualFail.PolicyPendingSync && enableDualFail.IsStickyNotice &&
+                   !enableDualFail.StatusMessage.Contains("已自动回退基础会话") &&
+                   enableDualFail.StatusMessage.Contains("回退基础会话重连失败") &&
+                   enableDualFail.StatusMessage.Contains("重新连接桌面"),
+                "enable entry with FallbackOccurred=true & Connected=false falsely claimed Basic fallback connected");
+
+            // 1B. Enable entry: FallbackOccurred=true + Connected=true -> Basic connected, reports FallbackToBasic=true.
+            var enableBasicOk = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio: false, prevMic: false, wantAudio: true, wantMic: false,
+                hadActiveEnhancedSession: false, togglePlayback: true,
+                disconnectOldSession: () => Task.FromResult(true),
+                applyPolicy: VerifiedPolicy,
+                reconnectDesktop: (_, _) => Task.FromResult(fallbackBasicConnected));
+            Assert(!enableBasicOk.Succeeded && enableBasicOk.FallbackToBasic &&
+                   !enableBasicOk.FinalAudio && !enableBasicOk.FinalMic &&
+                   enableBasicOk.StatusMessage.Contains("已自动回退基础会话"),
+                "enable entry with Basic connected did not preserve FallbackToBasic=true");
+
+            // 2A. Revoke entry: FallbackOccurred=true + Connected=false -> must disconnect cleanup, roll back policy, and NOT claim Basic connected.
+            var revokeDiscCalls = 0;
+            var revokeDualFail = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio: true, prevMic: true, wantAudio: true, wantMic: false,
+                hadActiveEnhancedSession: true, togglePlayback: false,
+                disconnectOldSession: () => { revokeDiscCalls++; return Task.FromResult(true); },
+                applyPolicy: (a, m) =>
+                {
+                    if (!a && !m) throw new SetupException("guest offline during fallback revert");
+                    return VerifiedPolicy(a, m);
+                },
+                reconnectDesktop: (_, _) => Task.FromResult(fallbackBasicFailed));
+            Assert(revokeDiscCalls >= 2 && !revokeDualFail.Succeeded && !revokeDualFail.FallbackToBasic &&
+                   !revokeDualFail.FinalAudio && !revokeDualFail.FinalMic &&
+                   revokeDualFail.PolicyPendingSync && revokeDualFail.IsStickyNotice &&
+                   !revokeDualFail.StatusMessage.Contains("已自动回退基础会话") &&
+                   revokeDualFail.StatusMessage.Contains("回退基础会话重连失败") &&
+                   revokeDualFail.StatusMessage.Contains("待同步"),
+                "revoke entry with FallbackOccurred=true & Connected=false falsely claimed Basic fallback or lost pending sync");
+
+            // 2B. Revoke entry: FallbackOccurred=true + Connected=true -> Basic connected, FallbackToBasic=true.
+            var revokeBasicOk = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio: true, prevMic: true, wantAudio: true, wantMic: false,
+                hadActiveEnhancedSession: true, togglePlayback: false,
+                disconnectOldSession: () => Task.FromResult(true),
+                applyPolicy: VerifiedPolicy,
+                reconnectDesktop: (_, _) => Task.FromResult(fallbackBasicConnected));
+            Assert(!revokeBasicOk.Succeeded && revokeBasicOk.FallbackToBasic &&
+                   !revokeBasicOk.FinalAudio && !revokeBasicOk.FinalMic &&
+                   revokeBasicOk.StatusMessage.Contains("已自动回退基础会话"),
+                "revoke entry with Basic connected did not preserve FallbackToBasic=true");
+
+            // 3A. Direct standalone open: FallbackOccurred=true + Connected=false -> FallbackToBasic=false, rolls back policy, reports reconnect failure.
+            var standDualFail = await HyperVAudioToggleCoordinator.ReconcileStandaloneConnectAsync(
+                requestedAudio: true, requestedMic: true, fallbackBasicFailed, VerifiedPolicy);
+            Assert(!standDualFail.Succeeded && !standDualFail.FallbackToBasic &&
+                   !standDualFail.FinalAudio && !standDualFail.FinalMic &&
+                   !standDualFail.PolicyPendingSync && standDualFail.IsStickyNotice &&
+                   !standDualFail.StatusMessage.Contains("已自动回退基础会话") &&
+                   standDualFail.StatusMessage.Contains("回退基础会话重连失败") &&
+                   standDualFail.StatusMessage.Contains("重新连接桌面"),
+                "direct standalone entry with FallbackOccurred=true & Connected=false falsely claimed Basic fallback connected");
+
+            // 3B. Direct standalone open: FallbackOccurred=true + Connected=true -> Basic connected, FallbackToBasic=true.
+            var standBasicOk = await HyperVAudioToggleCoordinator.ReconcileStandaloneConnectAsync(
+                requestedAudio: true, requestedMic: true, fallbackBasicConnected, VerifiedPolicy);
+            Assert(!standBasicOk.Succeeded && standBasicOk.FallbackToBasic &&
+                   !standBasicOk.FinalAudio && !standBasicOk.FinalMic &&
+                   standBasicOk.StatusMessage.Contains("已自动回退基础会话"),
+                "direct standalone entry with Basic connected did not preserve FallbackToBasic=true");
+
+            // 4. Disconnected mic/audio authorization button labels distinguish saved authorization from active capture.
+            Assert(HyperVAudioToggleCoordinator.FormatMicrophoneButtonLabel(HyperVAudioSessionSurface.NoRdpSession, true) == "🎙 麦克风已授权 · 未连接" &&
+                   HyperVAudioToggleCoordinator.FormatMicrophoneButtonLabel(HyperVAudioSessionSurface.NativeVmConnect, true) == "🎙 麦克风已授权 · 未连接" &&
+                   HyperVAudioToggleCoordinator.FormatMicrophoneButtonLabel(HyperVAudioSessionSurface.EmbeddedRdp, true) == "🎙 麦开" &&
+                   HyperVAudioToggleCoordinator.FormatMicrophoneButtonLabel(HyperVAudioSessionSurface.StandaloneRdp, true) == "🎙 麦开" &&
+                   HyperVAudioToggleCoordinator.FormatMicrophoneButtonLabel(HyperVAudioSessionSurface.NoRdpSession, false) == "🎙 麦关" &&
+                   HyperVAudioToggleCoordinator.FormatAudioButtonLabel(HyperVAudioSessionSurface.NoRdpSession, true) == "🔇 声音已授权 · 未连接" &&
+                   HyperVAudioToggleCoordinator.FormatAudioButtonLabel(HyperVAudioSessionSurface.EmbeddedRdp, true) == "🔊 声音开",
+                "disconnected mic/audio authorization labels did not clearly distinguish saved authorization from active session");
+        });
     }
 }

@@ -205,6 +205,16 @@ internal static class HyperVAudioToggleCoordinator
     internal static bool CanToggleOnSurface(HyperVAudioSessionSurface surface, bool currentlyEnabled) =>
         currentlyEnabled || HasLiveRdpSurface(surface);
 
+    internal static string FormatAudioButtonLabel(HyperVAudioSessionSurface surface, bool audioAuthorized) =>
+        !audioAuthorized
+            ? "🔇 声音关"
+            : HasLiveRdpSurface(surface) ? "🔊 声音开" : "🔇 声音已授权 · 未连接";
+
+    internal static string FormatMicrophoneButtonLabel(HyperVAudioSessionSurface surface, bool micAuthorized) =>
+        !micAuthorized
+            ? "🎙 麦关"
+            : HasLiveRdpSurface(surface) ? "🎙 麦开" : "🎙 麦克风已授权 · 未连接";
+
     internal static string DescribeEnhancedDropRecovery(
         int disconnectCode,
         string disconnectDesc,
@@ -347,16 +357,24 @@ internal static class HyperVAudioToggleCoordinator
 
             if (reconnect.FallbackOccurred)
             {
+                if (!reconnect.Connected)
+                {
+                    try { await disconnectOldSession(); } catch { }
+                }
                 var (revertVerified, revertDetail) = await TryRevertPolicyAsync(applyPolicy);
-                var msg = HyperVRdpConsoleHost.DescribeEnhancedAudioFallback(reconnect.DisconnectCode, reconnect.DisconnectDesc);
-                if (!revertVerified) msg += $"（来宾策略回滚待同步：{revertDetail}）";
+                var msg = DescribeEnhancedDropRecovery(
+                    reconnect.DisconnectCode,
+                    reconnect.DisconnectDesc,
+                    basicReconnected: reconnect.Connected,
+                    revertVerified,
+                    revertDetail);
                 return new(
                     Succeeded: false,
                     FinalAudio: false,
                     FinalMic: false,
                     PolicyPendingSync: !revertVerified,
                     OldSessionDisconnected: true,
-                    FallbackToBasic: true,
+                    FallbackToBasic: reconnect.Connected,
                     IsStickyNotice: true,
                     StatusMessage: msg);
             }
@@ -469,17 +487,19 @@ internal static class HyperVAudioToggleCoordinator
         if (enableReconnect.FallbackOccurred)
         {
             var (revertVerified, revertDetail) = await TryRevertPolicyAsync(applyPolicy);
-            var fallbackMsg = HyperVRdpConsoleHost.DescribeEnhancedAudioFallback(
-                enableReconnect.DisconnectCode, enableReconnect.DisconnectDesc);
-            if (!revertVerified)
-                fallbackMsg += $"（注意：来宾音频策略回滚未确认：{revertDetail}，已标记待同步）";
+            var fallbackMsg = DescribeEnhancedDropRecovery(
+                enableReconnect.DisconnectCode,
+                enableReconnect.DisconnectDesc,
+                basicReconnected: enableReconnect.Connected,
+                revertVerified,
+                revertDetail);
             return new(
                 Succeeded: false,
                 FinalAudio: false,
                 FinalMic: false,
                 PolicyPendingSync: !revertVerified,
                 OldSessionDisconnected: true,
-                FallbackToBasic: true,
+                FallbackToBasic: enableReconnect.Connected,
                 IsStickyNotice: true,
                 StatusMessage: fallbackMsg);
         }
@@ -525,17 +545,19 @@ internal static class HyperVAudioToggleCoordinator
         if (connectOutcome.FallbackOccurred)
         {
             var (revertVerified, revertDetail) = await TryRevertPolicyAsync(applyPolicy, false, false);
-            var msg = HyperVRdpConsoleHost.DescribeEnhancedAudioFallback(
-                connectOutcome.DisconnectCode, connectOutcome.DisconnectDesc);
-            if (!revertVerified)
-                msg += $"（注意：来宾音频/麦克风策略回滚未确认：{revertDetail}，已标记待同步）";
+            var msg = DescribeEnhancedDropRecovery(
+                connectOutcome.DisconnectCode,
+                connectOutcome.DisconnectDesc,
+                basicReconnected: connectOutcome.Connected,
+                revertVerified,
+                revertDetail);
             return new(
                 Succeeded: false,
                 FinalAudio: false,
                 FinalMic: false,
                 PolicyPendingSync: !revertVerified,
                 OldSessionDisconnected: true,
-                FallbackToBasic: true,
+                FallbackToBasic: connectOutcome.Connected,
                 IsStickyNotice: true,
                 StatusMessage: msg);
         }

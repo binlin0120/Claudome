@@ -2747,7 +2747,7 @@ public sealed partial class SetupWindow
             var canToggleAudio = HyperVAudioToggleCoordinator.CanToggleOnSurface(surface, state.Options.AudioPlaybackEnabled);
             desktopAudioButton.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
             desktopAudioButton.IsEnabled = baseEnabled && canToggleAudio;
-            desktopAudioButton.Content = state.Options.AudioPlaybackEnabled ? "🔊 声音开" : "🔇 声音关";
+            desktopAudioButton.Content = HyperVAudioToggleCoordinator.FormatAudioButtonLabel(surface, state.Options.AudioPlaybackEnabled);
             desktopAudioButton.ToolTip = (state.Options.AudioPlaybackEnabled
                 ? "虚拟机声音外放已开启（点击关闭并清理授权；若麦克风同时关闭将自动回退基础会话）"
                 : canToggleAudio
@@ -2759,7 +2759,7 @@ public sealed partial class SetupWindow
             var canToggleMic = HyperVAudioToggleCoordinator.CanToggleOnSurface(surface, state.Options.MicrophoneEnabled);
             desktopMicButton.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
             desktopMicButton.IsEnabled = baseEnabled && canToggleMic;
-            desktopMicButton.Content = state.Options.MicrophoneEnabled ? "🎙 麦开" : "🎙 麦关";
+            desktopMicButton.Content = HyperVAudioToggleCoordinator.FormatMicrophoneButtonLabel(surface, state.Options.MicrophoneEnabled);
             desktopMicButton.ToolTip = (state.Options.MicrophoneEnabled
                 ? "虚拟机麦克风语音输入已开启（点击立即断开采集会话并撤回麦克风重定向；无 RDP 会话时也可清理已保存授权）"
                 : canToggleMic
