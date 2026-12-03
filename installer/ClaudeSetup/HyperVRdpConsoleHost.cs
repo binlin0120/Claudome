@@ -255,13 +255,14 @@ internal sealed class HyperVRdpConsoleHost : IDisposable
     private TaskCompletionSource<bool>? pendingConnect;
     private TaskCompletionSource<bool>? pendingEnhancedStability;
     private TaskCompletionSource<bool>? pendingDisconnect;
-    private bool loginCompleted;
     private long sessionGeneration;
     private bool intentionalDisconnect;
     private bool disposed;
 
     public FrameworkElement View => host;
     public bool IsConnected { get; private set; }
+    public bool IsConnecting => pendingConnect is not null || pendingEnhancedStability is not null;
+    public bool LastDisconnectedWasEnhanced { get; private set; }
     public string ConnectedVmId { get; private set; } = "";
     public int SourceWidth { get; private set; }
     public int SourceHeight { get; private set; }
@@ -304,16 +305,10 @@ internal sealed class HyperVRdpConsoleHost : IDisposable
                     }
                     break;
                 case "OnConnected":
-                    if (!IsConnected)
-                    {
-                        IsConnected = true;
-                        pendingConnect?.TrySetResult(true);
-                        Connected?.Invoke(ConnectedVmId);
-                    }
-                    break;
                 case "OnLoginComplete":
-                    loginCompleted = true;
-                    pendingEnhancedStability?.TrySetResult(true);
+                    // Do NOT short-circuit pendingEnhancedStability on OnLoginComplete:
+                    // Enhanced Session can drop immediately after OnLoginComplete (e.g. display driver ext=17),
+                    // so stability must still hold through the bounded confirmation window.
                     if (!IsConnected)
                     {
                         IsConnected = true;
@@ -325,6 +320,7 @@ internal sealed class HyperVRdpConsoleHost : IDisposable
                     var expected = intentionalDisconnect;
                     intentionalDisconnect = false;
                     IsConnected = false;
+                    LastDisconnectedWasEnhanced = ActiveProfile?.EnhancedMode == true;
                     var desc = "";
                     try
                     {
@@ -338,19 +334,24 @@ internal sealed class HyperVRdpConsoleHost : IDisposable
                     catch { }
                     LastDisconnectCode = arg1;
                     LastDisconnectDesc = desc;
+                    var duringConnect = IsConnecting;
                     pendingConnect?.TrySetResult(false);
                     pendingEnhancedStability?.TrySetResult(false);
                     pendingDisconnect?.TrySetResult(true);
-                    Disconnected?.Invoke(expected, arg1, desc);
+                    if (!duringConnect)
+                        Disconnected?.Invoke(expected, arg1, desc);
                     break;
                 case "OnFatalError":
                     IsConnected = false;
+                    LastDisconnectedWasEnhanced = ActiveProfile?.EnhancedMode == true;
                     LastDisconnectCode = arg1;
                     LastDisconnectDesc = $"FatalError({arg1})";
+                    var duringFatalConnect = IsConnecting;
                     pendingConnect?.TrySetResult(false);
                     pendingEnhancedStability?.TrySetResult(false);
                     pendingDisconnect?.TrySetResult(true);
-                    Disconnected?.Invoke(false, arg1, $"RDP 控件致命错误 ({arg1})");
+                    if (!duringFatalConnect)
+                        Disconnected?.Invoke(false, arg1, $"RDP 控件致命错误 ({arg1})");
                     break;
             }
         });
@@ -368,8 +369,25 @@ internal sealed class HyperVRdpConsoleHost : IDisposable
     internal static string DescribeEnhancedAudioFallback(int disconnectCode, string disconnectDesc) =>
         disconnectCode == 3 && !string.IsNullOrEmpty(disconnectDesc) &&
         disconnectDesc.Contains("ext=17", StringComparison.OrdinalIgnoreCase)
-            ? "增强音频会话被来宾显示驱动中止（ext=17，常见于已启用「共享 GPU / GPU-P」时与 Hyper-V 增强会话冲突），已自动回退基础会话。如需开启声音/麦克风，请先在「更多 ▾ → 共享 GPU」关闭共享 GPU 并重启虚拟机。"
-            : "增强音频会话暂不可用（请确认来宾已登录桌面且未开启冲突的共享 GPU），已自动回退基础会话。";
+            ? "增强音频会话被来宾显示驱动中止（code=3 / ext=17，已在当前 Windows 26300 + GPU-P 环境复现），已自动回退基础会话并保留原有共享 GPU 配置。如需使用增强会话声音/麦克风，可自行在「更多 ▾ → 共享 GPU」关闭后重启虚拟机。"
+            : disconnectCode != 0
+                ? $"增强音频会话已断开（code={disconnectCode}），已自动回退基础会话并停止音频/麦克风重定向（原有共享 GPU 配置已保留）。"
+                : "增强音频会话暂不可用，已自动回退基础会话（原有共享 GPU 配置已保留；待来宾登录桌面且无显示驱动冲突时可再次开启）。";
+
+    internal static async Task<bool> ConfirmEnhancedStabilityAsync(
+        Task<bool> disconnectSignal, Func<bool> isStillConnected, TimeSpan window, CancellationToken token)
+    {
+        using var stableCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        stableCts.CancelAfter(window);
+        try
+        {
+            return await disconnectSignal.WaitAsync(stableCts.Token);
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            return isStillConnected();
+        }
+    }
 
     public async Task<bool> ConnectAsync(string vmId, CancellationToken token, bool audioPlayback = false, bool audioCapture = false)
     {
@@ -416,7 +434,7 @@ internal sealed class HyperVRdpConsoleHost : IDisposable
         ConnectedVmId = profile.VmId;
         ActiveProfile = profile;
         intentionalDisconnect = false;
-        loginCompleted = false;
+        LastDisconnectedWasEnhanced = false;
         LastDisconnectCode = 0;
         LastDisconnectDesc = "";
         pendingConnect = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -433,20 +451,12 @@ internal sealed class HyperVRdpConsoleHost : IDisposable
         try
         {
             var ok = await pendingConnect.Task.WaitAsync(timeout.Token);
-            if (ok && profile.EnhancedMode && !loginCompleted && pendingEnhancedStability is { } stability)
+            if (ok && profile.EnhancedMode && pendingEnhancedStability is { } stability)
             {
-                // Enhanced Session (VMBus) can fire OnConnected and then drop ~1-1.5s later with code=3 / ext=17
-                // (ERRINFO_CLOSE_STACK_ON_DRIVER_FAILURE, e.g. GPU-P + RDPIDD conflict). Confirm stability before accepting.
-                using var stableCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                stableCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
-                try
-                {
-                    ok = await stability.Task.WaitAsync(stableCts.Token);
-                }
-                catch (OperationCanceledException) when (!token.IsCancellationRequested)
-                {
-                    ok = IsConnected && IsOcxStillConnected();
-                }
+                // Enhanced Session (VMBus) can fire OnConnected/OnLoginComplete and still drop ~1-1.5s later
+                // with code=3 / ext=17 (ERRINFO_CLOSE_STACK_ON_DRIVER_FAILURE). Confirm stability before accepting.
+                ok = await ConfirmEnhancedStabilityAsync(
+                    stability.Task, () => IsConnected && IsOcxStillConnected(), TimeSpan.FromMilliseconds(2500), token);
             }
             if (!ok)
             {

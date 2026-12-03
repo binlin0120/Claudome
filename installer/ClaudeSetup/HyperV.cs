@@ -1143,7 +1143,18 @@ public sealed class HyperV : IVmBackend
     internal async Task<HyperVClipboardHostStatus> SetEnhancedSessionClipboard(SessionState s, bool enabled, CancellationToken token) =>
         ParseClipboardHostStatus(await Call(s.Options, "set-clipboard", new { vmId = s.VmId, enabled }, token));
 
-    internal sealed record HyperVAudioHostStatus(bool HostEnhanced, bool HvSocket, bool GuestApplied, bool AudioPlayback, bool Microphone, bool Valid = false);
+    internal sealed record HyperVAudioHostStatus(
+        bool HostEnhanced,
+        bool HvSocket,
+        bool GuestApplied,
+        bool AudioPlayback,
+        bool Microphone,
+        bool Valid = false,
+        string GuestError = "")
+    {
+        internal bool IsOnlineVerified(bool expectedAudio, bool expectedMic) =>
+            Valid && GuestApplied && AudioPlayback == expectedAudio && Microphone == expectedMic;
+    }
 
     internal static HyperVAudioHostStatus ParseAudioHostStatus(string raw)
     {
@@ -1158,7 +1169,8 @@ public sealed class HyperV : IVmBackend
             var guestApplied = root.TryGetProperty("guestApplied", out var ga) && ga.ValueKind == JsonValueKind.True;
             var audio = root.TryGetProperty("audioPlayback", out var ap) && ap.ValueKind == JsonValueKind.True;
             var mic = root.TryGetProperty("microphone", out var mc) && mc.ValueKind == JsonValueKind.True;
-            return new(hostEnhanced, hvSocket, guestApplied, audio, mic, Valid: true);
+            var guestError = root.TryGetProperty("guestError", out var ge) && ge.ValueKind == JsonValueKind.String ? ge.GetString() ?? "" : "";
+            return new(hostEnhanced, hvSocket, guestApplied, audio, mic, Valid: true, GuestError: guestError);
         }
         catch (JsonException) { return new(false, false, false, false, false); }
     }

@@ -655,6 +655,7 @@ function Set-HyperVGuestRedirectionPolicy([bool]$AllowClipboard, [bool]$AllowAud
     $locked=@{
         fDisableClip=$(if($AllowClipboard){0}else{1})
         fDisableCdm=1
+        fDisableCpm=1
         fDisableLPT=1
         fDisableCam=$(if($AllowAudioPlayback){0}else{1})
         fDisablePNPRedir=1

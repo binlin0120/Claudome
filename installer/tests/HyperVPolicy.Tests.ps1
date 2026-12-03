@@ -337,18 +337,21 @@ Check 'clipboard-guest-script-stops-sync-and-verifies-policy-with-read-only-refr
     }
 
     Assert-Case ((& $guestScript -Mode Disable) -ceq 'CLIP_POLICY_OK')
-    Assert-Case ($script:clipboardFixturePolicy.fDisableClip -eq 1 -and $script:clipboardFixturePolicy.fDisableCam -eq 1 -and $script:clipboardFixturePolicy.fDisableAudioCapture -eq 1 -and $script:clipboardFixturePolicy.fDisableCameraRedir -eq 1 -and -not $script:clipboardFixtureRunning)
+    Assert-Case ($script:clipboardFixturePolicy.fDisableClip -eq 1 -and $script:clipboardFixturePolicy.fDisableCam -eq 1 -and $script:clipboardFixturePolicy.fDisableAudioCapture -eq 1 -and $script:clipboardFixturePolicy.fDisableCameraRedir -eq 1 -and $script:clipboardFixturePolicy.fDisableCpm -eq 1 -and -not $script:clipboardFixtureRunning)
     Assert-Case ((& $guestScript -Mode ReadEnabled) -ceq 'CLIP_POLICY_MISMATCH')
-    Assert-Case ($script:clipboardFixtureWrites -eq 9)
+    Assert-Case ($script:clipboardFixtureWrites -eq 10)
     Assert-Case ((& $guestScript -Mode Enable) -ceq 'CLIP_POLICY_OK')
     Assert-Case ((& $guestScript -Mode ReadEnabled) -ceq 'CLIP_POLICY_OK')
     $script:clipboardFixturePolicy['fDisableCdm'] = 0
     Assert-Case ((& $guestScript -Mode ReadEnabled) -ceq 'CLIP_POLICY_MISMATCH')
-    Assert-Case ($script:clipboardFixtureWrites -eq 18)
+    $script:clipboardFixturePolicy['fDisableCdm'] = 1
+    $script:clipboardFixturePolicy['fDisableCpm'] = 0
+    Assert-Case ((& $guestScript -Mode ReadEnabled) -ceq 'CLIP_POLICY_MISMATCH')
+    Assert-Case ($script:clipboardFixtureWrites -eq 20)
     Assert-Case ((& $guestScript -Mode Enable -AllowAudioPlayback) -ceq 'CLIP_POLICY_OK')
-    Assert-Case ($script:clipboardFixturePolicy.fDisableCam -eq 0 -and $script:clipboardFixturePolicy.fDisableAudioCapture -eq 1 -and $script:clipboardFixturePolicy.fDisableCameraRedir -eq 1 -and $script:clipboardFixturePolicy.fDisableCdm -eq 1)
+    Assert-Case ($script:clipboardFixturePolicy.fDisableCam -eq 0 -and $script:clipboardFixturePolicy.fDisableAudioCapture -eq 1 -and $script:clipboardFixturePolicy.fDisableCameraRedir -eq 1 -and $script:clipboardFixturePolicy.fDisableCdm -eq 1 -and $script:clipboardFixturePolicy.fDisableCpm -eq 1)
     Assert-Case ((& $guestScript -Mode Enable -AllowAudioPlayback -AllowAudioCapture) -ceq 'CLIP_POLICY_OK')
-    Assert-Case ($script:clipboardFixturePolicy.fDisableCam -eq 0 -and $script:clipboardFixturePolicy.fDisableAudioCapture -eq 0 -and $script:clipboardFixturePolicy.fDisableCameraRedir -eq 1)
+    Assert-Case ($script:clipboardFixturePolicy.fDisableCam -eq 0 -and $script:clipboardFixturePolicy.fDisableAudioCapture -eq 0 -and $script:clipboardFixturePolicy.fDisableCameraRedir -eq 1 -and $script:clipboardFixturePolicy.fDisableCpm -eq 1)
 }
 Check 'hyperv-windows-install-probe-distinguishes-empty-ready-and-needs-recovery' {
     $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('hv-probe-' + [guid]::NewGuid().ToString('N'))
@@ -1189,6 +1192,16 @@ Check 'gpu-problem-code-removes-remoting-metadata-and-keeps-zero' {
         $expected = if($null -eq $fakeCode){'null'}else{[string]$fakeCode}
         Assert-Case ($json -eq ('{"problemCode":'+$expected+'}'))
     }
+}
+
+Check 'autologon-lsa-clear-deletes-secret-object-instead-of-passing-powershell-null-string' {
+    $workerPath = Join-Path $PSScriptRoot '..\ClaudeSetup\Guest\HyperVWorker.ps1'
+    $raw = [IO.File]::ReadAllText($workerPath, [Text.UTF8Encoding]::new($false))
+    Assert-Case ($raw.Contains('public static void ClearDefaultPassword() => SetDefaultPassword(null);'))
+    Assert-Case ($raw.Contains('bool deleting = string.IsNullOrEmpty(passwordOrNull);'))
+    Assert-Case ($raw.Contains('[ClaudomeGuestLsaAutoLogonV3]::ClearDefaultPassword()'))
+    Assert-Case ($raw.Contains('[ClaudomeGuestLsaAutoLogonV3]::SecretObjectExists()'))
+    Assert-Case (-not $raw.Contains('SetDefaultPassword($null)'))
 }
 
 # Call the real .NET file API directly; the mock registry provider remains scoped

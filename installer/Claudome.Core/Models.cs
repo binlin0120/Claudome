@@ -152,6 +152,7 @@ public sealed class SessionState
     public bool TranslationPassed { get; set; }
     public bool RestartPassed { get; set; }
     public bool AutoLogonPendingSync { get; set; }
+    public bool AudioPolicyPendingSync { get; set; }
     public List<UserAction> PendingActions { get; set; } = [];
     public void RequireResumeIdentity(SetupOptions requested)
     {

@@ -48,6 +48,7 @@ public sealed partial class SetupWindow
             return;
         }
         if (string.IsNullOrEmpty(state.VmId)) return;
+        stickyDesktopNotice.Clear();
         if (!CanEnterDesktopWorkspace())
         {
             Notice("原虚拟机尚未写入或未核验到可启动的 Windows 系统盘，请先前往「安装向导 → 6 开始安装」点击「开始 / 继续部署」。");
@@ -447,7 +448,8 @@ public sealed partial class Deployment
                     {
                         var autoRes = await BootTimingLog.MeasureAsync(state.Options, "reconcile_autologon",
                             () => hvPost.SetGuestAutoLogonAsync(state, secrets, state.Options.AutoLogonGuest, token), r => r);
-                        if (autoRes is "autologon-enabled" or "autologon-disabled")
+                        var expectedRes = state.Options.AutoLogonGuest ? "autologon-enabled" : "autologon-disabled";
+                        if (autoRes == expectedRes)
                         {
                             state.AutoLogonPendingSync = false;
                             state.Save();
@@ -455,14 +457,20 @@ public sealed partial class Deployment
                     }
                     catch { }
                 }
-                if (state.Options.AudioPlaybackEnabled || state.Options.MicrophoneEnabled)
+                if (state.AudioPolicyPendingSync || state.Options.AudioPlaybackEnabled || state.Options.MicrophoneEnabled)
                 {
                     try
                     {
-                        await BootTimingLog.MeasureAsync(state.Options, "reconcile_audio_policy",
+                        var audioStatus = await BootTimingLog.MeasureAsync(state.Options, "reconcile_audio_policy",
                             () => hvPost.SetAudioRedirectionPolicyAsync(state, secrets, state.Options.AudioPlaybackEnabled,
                                 state.Options.MicrophoneEnabled, state.Options.SharedClipboardEnabled, token),
-                            r => $"host={r.HostEnhanced};guest={r.GuestApplied}");
+                            r => $"host={r.HostEnhanced};guest={r.GuestApplied};err={r.GuestError}");
+                        if (state.AudioPolicyPendingSync &&
+                            audioStatus.IsOnlineVerified(state.Options.AudioPlaybackEnabled, state.Options.MicrophoneEnabled))
+                        {
+                            state.AudioPolicyPendingSync = false;
+                            state.Save();
+                        }
                     }
                     catch { }
                 }

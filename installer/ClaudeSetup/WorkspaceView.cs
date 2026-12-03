@@ -142,6 +142,8 @@ public sealed partial class SetupWindow
     private bool autoSwitchingToRouteB;
     private Button? desktopClipboardBadge, desktopAudioButton, desktopMicButton;
     private bool changingAudioRedirection;
+    private bool handlingEnhancedDrop;
+    private readonly StickyDesktopNoticeState stickyDesktopNotice = new();
     private TextBlock? desktopResolutionBadge;
     private readonly SemaphoreSlim desktopHandoffGate = new(1, 1);
 
@@ -304,6 +306,7 @@ public sealed partial class SetupWindow
             desktopReconnectMenuItem = Action("重新连接桌面", async (_, _) =>
             {
                 if (desktopMaintenancePopup is not null) desktopMaintenancePopup.IsOpen = false;
+                stickyDesktopNotice.Clear();
                 explicitHyperVFallbackToA = false;
                 desktopConnectionPolicy.ResumeExplicitly();
                 autoConnectDesktop = true;
@@ -313,12 +316,14 @@ public sealed partial class SetupWindow
             desktopNetworkConnectMenuItem = Action("一键连接网络", async (_, _) =>
             {
                 if (desktopMaintenancePopup is not null) desktopMaintenancePopup.IsOpen = false;
+                stickyDesktopNotice.Clear();
                 await EnterOriginalWorkspace(networkOnly: true);
             });
             desktopNetworkConnectMenuItem.Name = "DesktopNetworkConnectMenuItem";
             desktopPauseMenuItem = Action("保存并暂停", (_, _) =>
             {
                 if (desktopMaintenancePopup is not null) desktopMaintenancePopup.IsOpen = false;
+                stickyDesktopNotice.Clear();
                 PauseCurrentTask();
             });
             desktopMaintenanceExpander = new Expander
@@ -536,6 +541,7 @@ public sealed partial class SetupWindow
                 if (expected || closingDesktop || shuttingDownVm) return;
                 if (hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp)
                 {
+                    var droppedEnhanced = hyperVRdpHost.LastDisconnectedWasEnhanced;
                     StopHyperVDirectClipboardSync();
                     CancelPendingHyperVDisplayFit(resetViewport: true);
                     hyperVDesktopMode = HyperVDesktopMode.None;
@@ -548,6 +554,11 @@ public sealed partial class SetupWindow
                             : diskExpansionProgressText + "（虚拟机已按计划暂时关机，完成后将自动重连桌面）";
                         SetDesktopConnectionStatus(progressNote);
                         UpdateDesktopActivity();
+                        return;
+                    }
+                    if (droppedEnhanced && !handlingEnhancedDrop && !changingAudioRedirection)
+                    {
+                        _ = HandleUnexpectedEnhancedAudioDropAsync(code, desc);
                         return;
                     }
                     var detail = string.IsNullOrWhiteSpace(desc) ? $"连接码 {code}" : desc;
@@ -1255,7 +1266,17 @@ public sealed partial class SetupWindow
                             UpdateNativeClipboardControl();
                             UpdateHyperVAudioControls();
                             if (hyperVRdpHost.EnhancedFallbackOccurred)
-                                SetDesktopConnectionStatus("增强音频会话暂不可用，已自动回退基础会话；待虚拟机登录后可再次开启声音/麦克风。");
+                            {
+                                var fallbackNotice = HyperVRdpConsoleHost.DescribeEnhancedAudioFallback(
+                                    hyperVRdpHost.EnhancedDisconnectCode, hyperVRdpHost.EnhancedDisconnectDesc);
+                                SetDesktopConnectionStatus(fallbackNotice, isSticky: true);
+                                if (!changingAudioRedirection && !handlingEnhancedDrop &&
+                                    (state.Options.AudioPlaybackEnabled || state.Options.MicrophoneEnabled))
+                                {
+                                    _ = HandleUnexpectedEnhancedAudioDropAsync(
+                                        hyperVRdpHost.EnhancedDisconnectCode, hyperVRdpHost.EnhancedDisconnectDesc, reconnectBasic: false);
+                                }
+                            }
                             if (deferGpuCheck)
                             {
                                 var targetState = state;
@@ -1803,18 +1824,19 @@ public sealed partial class SetupWindow
         string.IsNullOrEmpty(state.VmId) ? "当前还没有运行中的虚拟机" :
         state.Status == VmOffStatus ? VmOffStatus :
         state.Status.Contains("暂停") || desktopConnectionPolicy.Suspended ? "任务已暂停，可以继续原任务。" : "虚拟机桌面尚未连接。";
-    private void SetDesktopConnectionStatus(string message)
+    private void SetDesktopConnectionStatus(string message, bool isSticky = false, bool clearSticky = false)
     {
+        var effective = stickyDesktopNotice.Resolve(message, isSticky, clearSticky);
         if (consoleStatus is not null)
         {
-            var singleLineStatus = desktopFullscreen && state.SetupFinished;
-            consoleStatus.Text = message;
+            var singleLineStatus = desktopFullscreen && state.SetupFinished && !stickyDesktopNotice.HasSticky;
+            consoleStatus.Text = effective;
             consoleStatus.TextWrapping = singleLineStatus ? TextWrapping.NoWrap : TextWrapping.Wrap;
             consoleStatus.TextTrimming = singleLineStatus ? TextTrimming.CharacterEllipsis : TextTrimming.None;
-            consoleStatus.ToolTip = singleLineStatus ? message : null;
+            consoleStatus.ToolTip = singleLineStatus || stickyDesktopNotice.HasSticky ? effective : null;
         }
         var hasDesktopSurface = consoleHost?.IsAttached == true || hyperVRdpHost?.IsConnected == true;
-        if(consolePlaceholder is not null){consolePlaceholder.Text=message;if(consoleIdleOverlay is not null)consoleIdleOverlay.Visibility=hasDesktopSurface?Visibility.Collapsed:Visibility.Visible;}
+        if(consolePlaceholder is not null){consolePlaceholder.Text=effective;if(consoleIdleOverlay is not null)consoleIdleOverlay.Visibility=hasDesktopSurface?Visibility.Collapsed:Visibility.Visible;}
         if(idleWizardButton is not null) idleWizardButton.Visibility = string.IsNullOrEmpty(state.VmId) && !busy ? Visibility.Visible : Visibility.Collapsed;
     }
     private void RecordTaskActivity(string message){latestTaskActivity=message;latestTaskDownload="";UpdateDesktopActivity();}
@@ -2365,16 +2387,21 @@ public sealed partial class SetupWindow
         microsoftField.Visibility = useMicrosoft.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         useMicrosoft.Checked += (_, _) => microsoftField.Visibility = Visibility.Visible;
         useMicrosoft.Unchecked += (_, _) => microsoftField.Visibility = Visibility.Collapsed;
-        var autoLogonCheck = Check("开机自动登录虚拟机桌面（加密写入 Windows LSA 机密，注册表不留明文密码）");
+        var autoLogonCheck = Check("开机自动登录虚拟机桌面（交由来宾 Windows LSA 机密保存，不写入明文注册表）");
         autoLogonCheck.Name = "GuestAutoLogonCheck";
         autoLogonCheck.Foreground = Ink;
         autoLogonCheck.IsChecked = original.Options.AutoLogonGuest;
         autoLogonCheck.Margin = new Thickness(0, 8, 0, 2);
-        var autoLogonHint = Text("开启后虚拟机启动自动进桌面，无需每次手输锁屏密码；取消勾选后立即清除机密并恢复锁屏登录。", 11);
+        var autoLogonHint = Text("开启后虚拟机启动可自动进桌面；来宾 LSA 机密按 Windows 本身机制保护（来宾管理员/SYSTEM 仍可访问）。关闭时须在虚拟机在线状态下立即清除并回读确认。", 11);
         autoLogonHint.Margin = new Thickness(24, 0, 0, 6);
         var guestPassword = new PasswordBox { Margin = new Thickness(0, 6, 0, 0), Padding = new Thickness(10, 8, 10, 8),
             Background = Canvas, Foreground = Ink, BorderBrush = Line };
-        var status = Text("", 12);
+        var status = Text(
+            hyperVMode && original.AutoLogonPendingSync
+                ? (original.Options.AutoLogonGuest
+                    ? "提示：开机自动登录已勾选，待下次开机连接来宾后写入 LSA 机密并回读生效。"
+                    : "警告：开机自动登录撤销待同步，请保持虚拟机在线并点击保存以立即清除来宾 LSA 机密并回读确认。")
+                : "", 12);
         var panel = new StackPanel { Margin = new Thickness(24, 20, 24, 14) };
         panel.Children.Add(Text("使用来宾 Windows 的实际账号", 18, false));
         panel.Children.Add(Text(
@@ -2473,24 +2500,26 @@ public sealed partial class SetupWindow
                     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
                     localAppData = await box.VerifyGuestLogin(original, account, secret, timeout.Token, loginAddress);
                 }
-                var autoLogonChanged = hyperVMode && (wantAutoLogon != original.Options.AutoLogonGuest || !string.IsNullOrEmpty(guestPassword.Password));
-                CommitGuestCredentials(original, account, secret, localAppData, loginAddress, virtualBox, wantAutoLogon, autoLogonPendingSync: autoLogonChanged);
+                var wasAutoLogon = original.Options.AutoLogonGuest;
+                var wasPendingSync = original.AutoLogonPendingSync;
+                var autoLogonChanged = hyperVMode && (wantAutoLogon != wasAutoLogon || wasPendingSync || !string.IsNullOrEmpty(guestPassword.Password));
                 if (hyperVMode && autoLogonChanged)
                 {
-                    status.Text = wantAutoLogon ? "正在加密同步开机自动登录至来宾 LSA 机密…" : "正在清除来宾开机自动登录设置…";
+                    status.Text = wantAutoLogon ? "正在在线写入并回读确认来宾开机自动登录（LSA 机密）…" : "正在在线清除并回读确认来宾开机自动登录设置…";
                     var syncedNow = false;
+                    var expectedResult = wantAutoLogon ? "autologon-enabled" : "autologon-disabled";
                     try
                     {
                         using var autoTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
-                        var activeHv = BoundaryRuntime.BackendFor(state) as HyperV;
+                        var activeHv = BoundaryRuntime.BackendFor(original) as HyperV;
                         HyperV? ownedHv = activeHv is null ? new HyperV() : null;
                         try
                         {
                             var hv = activeHv ?? ownedHv!;
-                            if (await hv.IsRunning(state, autoTimeout.Token))
+                            if (await hv.IsRunning(original, autoTimeout.Token))
                             {
-                                var applied = await hv.SetGuestAutoLogonAsync(state, new Secrets { VmPassword = secret }, wantAutoLogon, autoTimeout.Token);
-                                syncedNow = applied is "autologon-enabled" or "autologon-disabled";
+                                var applied = await hv.SetGuestAutoLogonAsync(original, new Secrets { VmPassword = secret }, wantAutoLogon, autoTimeout.Token);
+                                syncedNow = string.Equals(applied, expectedResult, StringComparison.Ordinal);
                             }
                         }
                         finally
@@ -2499,16 +2528,22 @@ public sealed partial class SetupWindow
                         }
                     }
                     catch { syncedNow = false; }
-                    if (syncedNow)
+
+                    var decision = AutoLogonSyncGate.Decide(wasAutoLogon, wasPendingSync, wantAutoLogon, syncedNow);
+                    if (decision.Outcome == AutoLogonSyncOutcome.BlockOfflineRevoke)
                     {
-                        state.AutoLogonPendingSync = false;
-                        state.Save();
-                        autoLogonSummary = wantAutoLogon ? "已加密写入来宾开机自动登录（下次开机生效）。" : "已清除来宾开机自动登录并恢复锁屏密码登录。";
+                        autoLogonCheck.IsChecked = wasAutoLogon;
+                        status.Text = decision.Message;
+                        return;
                     }
-                    else
-                    {
-                        autoLogonSummary = wantAutoLogon ? "已保存开机自动登录偏好，下次开机连接来宾后将自动加密写入生效。" : "已保存关闭自动登录偏好，下次开机连接来宾后将自动清除。";
-                    }
+                    CommitGuestCredentials(original, account, secret, localAppData, loginAddress, virtualBox,
+                        decision.FinalAutoLogonGuest, autoLogonPendingSync: decision.FinalPendingSync);
+                    autoLogonSummary = decision.Message;
+                }
+                else
+                {
+                    CommitGuestCredentials(original, account, secret, localAppData, loginAddress, virtualBox,
+                        wantAutoLogon, autoLogonPendingSync: original.AutoLogonPendingSync);
                 }
                 resumeNow = continueTask;
                 saved = true;
@@ -2618,30 +2653,101 @@ public sealed partial class SetupWindow
     private void UpdateHyperVAudioControls()
     {
         var show = state.Options.PlatformId == "hyperv" && !string.IsNullOrEmpty(state.VmId);
-        var enabled = show && !changingAudioRedirection && !busy && !shuttingDownVm;
+        var enabled = show && !changingAudioRedirection && !handlingEnhancedDrop && !busy && !shuttingDownVm;
+        var pendingHint = state.AudioPolicyPendingSync ? "（存在来宾策略待同步，请在虚拟机在线时点击重试）" : "";
         if (desktopAudioButton is not null)
         {
             desktopAudioButton.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
             desktopAudioButton.IsEnabled = enabled;
             desktopAudioButton.Content = state.Options.AudioPlaybackEnabled ? "🔊 声音开" : "🔇 声音关";
-            desktopAudioButton.ToolTip = state.Options.AudioPlaybackEnabled
+            desktopAudioButton.ToolTip = (state.Options.AudioPlaybackEnabled
                 ? "虚拟机声音外放已开启（点击关闭；若麦克风同时关闭将自动回退基础会话）"
-                : "虚拟机声音外放已关闭（点击开启并重连桌面进入增强音频会话）";
+                : "虚拟机声音外放已关闭（点击开启并重连桌面进入增强音频会话）") + pendingHint;
         }
         if (desktopMicButton is not null)
         {
             desktopMicButton.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
             desktopMicButton.IsEnabled = enabled;
             desktopMicButton.Content = state.Options.MicrophoneEnabled ? "🎙 麦开" : "🎙 麦关";
-            desktopMicButton.ToolTip = state.Options.MicrophoneEnabled
-                ? "虚拟机麦克风语音输入已开启（点击立即关闭并撤回麦克风重定向）"
-                : "虚拟机麦克风语音输入默认关闭（点击仅按需开启并重连生效）";
+            desktopMicButton.ToolTip = (state.Options.MicrophoneEnabled
+                ? "虚拟机麦克风语音输入已开启（点击立即断开采集会话并撤回麦克风重定向）"
+                : "虚拟机麦克风语音输入默认关闭（点击仅按需开启并重连生效）") + pendingHint;
+        }
+    }
+
+    private async Task<HyperV.HyperVAudioHostStatus> ApplyHyperVAudioPolicyCoreAsync(
+        SessionState target, Secrets? credentials, bool audioPlayback, bool microphone, CancellationToken token)
+    {
+        var activeHv = BoundaryRuntime.BackendFor(target) as HyperV;
+        HyperV? ownedHv = activeHv is null ? new HyperV() : null;
+        try
+        {
+            return await (activeHv ?? ownedHv!).SetAudioRedirectionPolicyAsync(
+                target, credentials, audioPlayback, microphone, target.Options.SharedClipboardEnabled, token);
+        }
+        finally
+        {
+            if (ownedHv is not null) await ownedHv.DisposeAsync();
+        }
+    }
+
+    private void PersistHyperVAudioState(SessionState target, bool audioPlayback, bool microphone, bool pendingSync)
+    {
+        using var taskLock = WorkspaceLock.Acquire(target);
+        target.Options.AudioPlaybackEnabled = audioPlayback;
+        target.Options.MicrophoneEnabled = microphone;
+        target.Options.HyperVBasicConsoleConfirmed = !(audioPlayback || microphone || target.Options.SharedClipboardEnabled);
+        target.AudioPolicyPendingSync = pendingSync;
+        target.Save();
+    }
+
+    private async Task HandleUnexpectedEnhancedAudioDropAsync(int disconnectCode, string disconnectDesc, bool reconnectBasic = true)
+    {
+        if (handlingEnhancedDrop || closingDesktop || shuttingDownVm || state.Options.PlatformId != "hyperv" || string.IsNullOrEmpty(state.VmId))
+            return;
+        handlingEnhancedDrop = true;
+        UpdateHyperVAudioControls();
+        var original = state;
+        try
+        {
+            if (hyperVRdpHost is not null)
+                await hyperVRdpHost.DisconnectAndWaitAsync(TimeSpan.FromSeconds(2));
+
+            var credentials = GpuCredentialsFor(original);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+            var (revertVerified, revertError) = await HyperVAudioToggleCoordinator.TryRevertPolicyAsync(
+                (a, m) => ApplyHyperVAudioPolicyCoreAsync(original, credentials, a, m, timeout.Token));
+
+            PersistHyperVAudioState(original, audioPlayback: false, microphone: false, pendingSync: !revertVerified);
+            var msg = HyperVRdpConsoleHost.DescribeEnhancedAudioFallback(disconnectCode, disconnectDesc);
+            if (!revertVerified)
+                msg += $"（注意：来宾音频/麦克风策略回滚未确认：{revertError}，已标记待同步）";
+            SetDesktopConnectionStatus(msg, isSticky: true);
+            UpdateHyperVAudioControls();
+
+            if (reconnectBasic && !closingDesktop && !shuttingDownVm && section == 7 && state.VmId == original.VmId)
+            {
+                await ConnectDesktop(requested: true, renewHyperVRdp: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            PersistHyperVAudioState(original, audioPlayback: false, microphone: false, pendingSync: true);
+            SetDesktopConnectionStatus(
+                HyperVRdpConsoleHost.DescribeEnhancedAudioFallback(disconnectCode, disconnectDesc) +
+                $"（回退恢复异常：{Redaction.SafeError(ex)}）", isSticky: true);
+        }
+        finally
+        {
+            handlingEnhancedDrop = false;
+            UpdateHyperVAudioControls();
+            UpdateDesktopActivity();
         }
     }
 
     private async Task ToggleHyperVAudioRedirectionAsync(bool togglePlayback)
     {
-        if (changingAudioRedirection || busy || shuttingDownVm || state.Options.PlatformId != "hyperv" || string.IsNullOrEmpty(state.VmId))
+        if (changingAudioRedirection || handlingEnhancedDrop || busy || shuttingDownVm || state.Options.PlatformId != "hyperv" || string.IsNullOrEmpty(state.VmId))
             return;
         var original = state;
         var prevAudio = original.Options.AudioPlaybackEnabled;
@@ -2649,94 +2755,76 @@ public sealed partial class SetupWindow
         var wantAudio = togglePlayback ? !prevAudio : prevAudio;
         var wantMic = togglePlayback ? prevMic : !prevMic;
 
+        stickyDesktopNotice.Clear();
         changingAudioRedirection = true;
         UpdateHyperVAudioControls();
-        SetDesktopConnectionStatus("正在更新宿主机与来宾音频策略，并准备重连桌面生效…");
+        SetDesktopConnectionStatus("正在更新宿主机与来宾音频策略，并准备重连桌面生效…", clearSticky: true);
         try
         {
             var credentials = GpuCredentialsFor(original);
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
-            var activeHv = BoundaryRuntime.BackendFor(original) as HyperV;
-            HyperV? ownedHv = activeHv is null ? new HyperV() : null;
-            HyperV.HyperVAudioHostStatus status;
-            try
-            {
-                var hv = activeHv ?? ownedHv!;
-                status = await hv.SetAudioRedirectionPolicyAsync(original, credentials, wantAudio, wantMic,
-                    original.Options.SharedClipboardEnabled, timeout.Token);
-            }
-            finally
-            {
-                if (ownedHv is not null) await ownedHv.DisposeAsync();
-            }
-            if (!status.Valid) throw new SetupException("未能确认宿主机与来宾音频重定向策略状态。");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            var wasStandalone = hyperVDesktopMode == HyperVDesktopMode.StandaloneRdp && standaloneRdpWindow is not null;
+            var hadActiveEnhanced =
+                (hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp && hyperVRdpHost?.IsEnhancedAudioActive == true) ||
+                (wasStandalone && (prevAudio || prevMic));
 
-            using (var taskLock = WorkspaceLock.Acquire(original))
+            async Task<bool> DisconnectActiveSessionAsync()
             {
-                original.Options.AudioPlaybackEnabled = wantAudio;
-                original.Options.MicrophoneEnabled = wantMic;
-                original.Options.HyperVBasicConsoleConfirmed = !(wantAudio || wantMic || original.Options.SharedClipboardEnabled);
-                original.Save();
-            }
-
-            if (hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp && hyperVRdpHost is not null)
-            {
-                SetDesktopConnectionStatus("正在重连桌面以应用音频/麦克风设置…");
-                await ConnectDesktop(requested: true, renewHyperVRdp: true);
-                if (hyperVRdpHost.EnhancedFallbackOccurred)
+                if (hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp && hyperVRdpHost is not null)
+                    return await hyperVRdpHost.DisconnectAndWaitAsync(TimeSpan.FromSeconds(3));
+                if (hyperVDesktopMode == HyperVDesktopMode.StandaloneRdp && standaloneRdpWindow is { } standalone)
                 {
-                    using (var taskLock = WorkspaceLock.Acquire(original))
+                    var closed = await standalone.CloseCleanlyAsync();
+                    if (closed)
                     {
-                        original.Options.AudioPlaybackEnabled = false;
-                        original.Options.MicrophoneEnabled = false;
-                        original.Options.HyperVBasicConsoleConfirmed = !original.Options.SharedClipboardEnabled;
-                        original.Save();
+                        standaloneRdpWindow = null;
+                        hyperVDesktopMode = HyperVDesktopMode.None;
                     }
-                    try
-                    {
-                        using var revertTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-                        var revertActive = BoundaryRuntime.BackendFor(original) as HyperV;
-                        HyperV? revertOwned = revertActive is null ? new HyperV() : null;
-                        try
-                        {
-                            await (revertActive ?? revertOwned!).SetAudioRedirectionPolicyAsync(original, credentials, false, false,
-                                original.Options.SharedClipboardEnabled, revertTimeout.Token);
-                        }
-                        finally { if (revertOwned is not null) await revertOwned.DisposeAsync(); }
-                    }
-                    catch { }
-                    SetDesktopConnectionStatus(HyperVRdpConsoleHost.DescribeEnhancedAudioFallback(
-                        hyperVRdpHost.EnhancedDisconnectCode, hyperVRdpHost.EnhancedDisconnectDesc));
+                    return closed;
                 }
-                else if (!wantAudio && !wantMic)
-                    SetDesktopConnectionStatus("已关闭声音外放与麦克风，并回退基础会话（已撤回音频重定向）。");
-                else if (togglePlayback)
-                    SetDesktopConnectionStatus(wantAudio ? "已开启虚拟机声音外放（增强音频会话已连接）。" : "已关闭虚拟机声音外放。");
-                else
-                    SetDesktopConnectionStatus(wantMic ? "已开启虚拟机麦克风语音输入（增强音频会话已连接）。" : "已关闭并撤回虚拟机麦克风语音输入。");
+                return true;
             }
-            else if (hyperVDesktopMode == HyperVDesktopMode.StandaloneRdp && standaloneRdpWindow is { } standalone)
+
+            async Task<AudioReconnectOutcome> ReconnectWithTargetAsync(bool targetAudio, bool targetMic)
             {
-                SetDesktopConnectionStatus("正在重连独立桌面以应用音频/麦克风设置…");
-                if (await standalone.CloseCleanlyAsync())
+                PersistHyperVAudioState(original, targetAudio, targetMic, pendingSync: original.AudioPolicyPendingSync);
+                if (hyperVDesktopMode == HyperVDesktopMode.EmbeddedRdp && hyperVRdpHost is not null)
                 {
+                    SetDesktopConnectionStatus("正在重连桌面以应用音频/麦克风设置…");
+                    await ConnectDesktop(requested: true, renewHyperVRdp: true);
+                    var captureActive = hyperVRdpHost.IsConnected && hyperVRdpHost.ActiveProfile?.AudioCaptureRedirectionMode == true;
+                    return new(
+                        Connected: hyperVRdpHost.IsConnected,
+                        FallbackOccurred: hyperVRdpHost.EnhancedFallbackOccurred,
+                        DisconnectCode: hyperVRdpHost.EnhancedDisconnectCode,
+                        DisconnectDesc: hyperVRdpHost.EnhancedDisconnectDesc,
+                        CaptureActive: captureActive);
+                }
+                if (wasStandalone || hyperVDesktopMode == HyperVDesktopMode.StandaloneRdp || standaloneRdpWindow is not null)
+                {
+                    SetDesktopConnectionStatus("正在重连独立桌面以应用音频/麦克风设置…");
+                    if (standaloneRdpWindow is { } standalone && !await standalone.CloseCleanlyAsync())
+                        return new(false, false, 0, "standalone-close-failed", CaptureActive: prevMic);
                     standaloneRdpWindow = null;
                     hyperVDesktopMode = HyperVDesktopMode.None;
                     await ShowStandaloneHyperVAsync();
+                    return new(standaloneRdpWindow is not null, false, 0, "", CaptureActive: targetMic && standaloneRdpWindow is not null);
                 }
+                return new(Connected: true, FallbackOccurred: false, DisconnectCode: 0, DisconnectDesc: "", CaptureActive: false);
             }
-            else
-            {
-                SetDesktopConnectionStatus(wantAudio || wantMic
-                    ? "已保存音频/麦克风设置，连接桌面后将启用增强音频会话。"
-                    : "已关闭音频与麦克风，连接桌面将使用基础会话。");
-            }
+
+            var outcome = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio, prevMic, wantAudio, wantMic, hadActiveEnhanced, togglePlayback,
+                DisconnectActiveSessionAsync,
+                (a, m) => ApplyHyperVAudioPolicyCoreAsync(original, credentials, a, m, timeout.Token),
+                ReconnectWithTargetAsync);
+
+            PersistHyperVAudioState(original, outcome.FinalAudio, outcome.FinalMic, outcome.PolicyPendingSync);
+            SetDesktopConnectionStatus(outcome.StatusMessage, isSticky: outcome.IsStickyNotice);
         }
         catch (Exception ex)
         {
-            original.Options.AudioPlaybackEnabled = prevAudio;
-            original.Options.MicrophoneEnabled = prevMic;
-            SetDesktopConnectionStatus("切换音频/麦克风失败：" + Redaction.SafeError(ex));
+            SetDesktopConnectionStatus("切换音频/麦克风失败：" + Redaction.SafeError(ex), isSticky: true);
         }
         finally
         {

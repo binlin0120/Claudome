@@ -363,7 +363,7 @@ internal static class ThreeItemTests
             Assert(fit.IsSource16By9 && Math.Abs(fit.Bounds.Width / fit.Bounds.Height - 16.0 / 9.0) < 0.02, "16:9 scaling broken");
 
             var ext17Msg = HyperVRdpConsoleHost.DescribeEnhancedAudioFallback(3, "ext=17:session ended");
-            Assert(ext17Msg.Contains("ext=17") && ext17Msg.Contains("共享 GPU"), "ext=17 GPU-P conflict diagnostic missing");
+            Assert(ext17Msg.Contains("ext=17") && ext17Msg.Contains("Windows 26300 + GPU-P") && ext17Msg.Contains("保留原有共享 GPU 配置"), "ext=17 GPU-P conflict diagnostic missing");
             var genericMsg = HyperVRdpConsoleHost.DescribeEnhancedAudioFallback(2308, "ext=7:closed");
             Assert(genericMsg.Contains("已自动回退基础会话") && !genericMsg.Contains("ext=17"), "generic fallback message wrong");
             return Task.CompletedTask;
@@ -374,20 +374,113 @@ internal static class ThreeItemTests
             Assert(clipPolicy.Contains("AllowAudioPlayback") && clipPolicy.Contains("AllowAudioCapture") &&
                    clipPolicy.Contains("fDisableCam = [int](-not $AllowAudioPlayback)") &&
                    clipPolicy.Contains("fDisableAudioCapture = [int](-not $AllowAudioCapture)") &&
-                   clipPolicy.Contains("fDisableCameraRedir = 1") && clipPolicy.Contains("fDisableCdm = 1"),
-                "HyperVClipboardPolicy.ps1 missing unified TerminalServer.admx keys");
+                   clipPolicy.Contains("fDisableCameraRedir = 1") && clipPolicy.Contains("fDisableCdm = 1") &&
+                   clipPolicy.Contains("fDisableCpm = 1"),
+                "HyperVClipboardPolicy.ps1 missing unified TerminalServer.admx keys (including fDisableCpm)");
 
             var integrations = Catalog.EmbeddedText("Integrations.ps1");
             Assert(integrations.Contains("AllowAudioPlayback") && integrations.Contains("AllowAudioCapture") &&
-                   integrations.Contains("fDisableCam=") && integrations.Contains("fDisableCameraRedir=1"),
-                "Integrations.ps1 missing unified redirection policy");
+                   integrations.Contains("fDisableCam=") && integrations.Contains("fDisableCameraRedir=1") &&
+                   integrations.Contains("fDisableCpm=1"),
+                "Integrations.ps1 missing unified redirection policy (including fDisableCpm)");
 
             var worker = Catalog.EmbeddedText("HyperVWorker.ps1");
             Assert(worker.Contains("'set-audio-policy'") && worker.Contains("fDisableCameraRedir=1") &&
+                   worker.Contains("fDisableCpm=1") &&
                    worker.Contains("'set-autologon'") && worker.Contains("LsaStorePrivateData") &&
+                   worker.Contains("HasDefaultPassword") &&
                    worker.Contains("Remove-ItemProperty -Path $winlogon -Name DefaultPassword"),
-                "HyperVWorker.ps1 missing audio policy or LSA autologon guarantees");
+                "HyperVWorker.ps1 missing audio/printer policy or LSA autologon readback guarantees");
             return Task.CompletedTask;
+        });
+        await check("autologon-offline-revoke-blocked-until-online-readback", () =>
+        {
+            var offlineRevoke = AutoLogonSyncGate.Decide(wasEnabled: true, wasPendingSync: false, wantEnabled: false, onlineVerified: false);
+            Assert(offlineRevoke.Outcome == AutoLogonSyncOutcome.BlockOfflineRevoke && offlineRevoke.FinalAutoLogonGuest,
+                "offline autologon revoke must be blocked instead of falsely marking disabled");
+
+            var legacyPendingRevoke = AutoLogonSyncGate.Decide(wasEnabled: false, wasPendingSync: true, wantEnabled: false, onlineVerified: false);
+            Assert(legacyPendingRevoke.Outcome == AutoLogonSyncOutcome.BlockOfflineRevoke && legacyPendingRevoke.FinalPendingSync,
+                "legacy pending revoke must require online readback");
+
+            var onlineRevoke = AutoLogonSyncGate.Decide(wasEnabled: true, wasPendingSync: false, wantEnabled: false, onlineVerified: true);
+            Assert(onlineRevoke.Outcome == AutoLogonSyncOutcome.AllowVerifiedDisable && !onlineRevoke.FinalAutoLogonGuest && !onlineRevoke.FinalPendingSync,
+                "verified online autologon revoke did not clear state");
+
+            var offlineEnable = AutoLogonSyncGate.Decide(wasEnabled: false, wasPendingSync: false, wantEnabled: true, onlineVerified: false);
+            Assert(offlineEnable.Outcome == AutoLogonSyncOutcome.AllowPendingEnable && offlineEnable.FinalAutoLogonGuest && offlineEnable.FinalPendingSync,
+                "offline enable should remain allowed as explicit pending sync");
+            return Task.CompletedTask;
+        });
+        await check("audio-mic-revoke-guest-failure-reconnect-failure-and-sticky-fallback", async () =>
+        {
+            // 1. GuestApplied=false must fail online verification even when JSON parses cleanly.
+            var unapplied = HyperV.ParseAudioHostStatus("""{"hostEnhanced":true,"hvSocket":true,"guestApplied":false,"guestError":"VM_NOT_RUNNING","audioPlayback":true,"microphone":false}""");
+            Assert(unapplied.Valid && !unapplied.IsOnlineVerified(true, false) && unapplied.GuestError == "VM_NOT_RUNNING",
+                "GuestApplied=false passed online audio verification");
+            var applied = HyperV.ParseAudioHostStatus("""{"hostEnhanced":true,"hvSocket":true,"guestApplied":true,"guestError":"","audioPlayback":true,"microphone":false}""");
+            Assert(applied.IsOnlineVerified(true, false) && !applied.IsOnlineVerified(true, true),
+                "online audio status target matching broken");
+
+            // 2. Revoking mic when guest write fails MUST disconnect old capture session FIRST and keep PolicyPendingSync=true.
+            var events = new List<string>();
+            var revokeGuestFail = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio: true, prevMic: true, wantAudio: true, wantMic: false,
+                hadActiveEnhancedSession: true, togglePlayback: false,
+                disconnectOldSession: () => { events.Add("disconnect"); return Task.FromResult(true); },
+                applyPolicy: (a, m) => { events.Add($"policy:{a},{m}"); return Task.FromResult(HyperV.ParseAudioHostStatus("""{"hostEnhanced":true,"hvSocket":true,"guestApplied":false,"guestError":"GUEST_POLICY_APPLY_FAILED","audioPlayback":true,"microphone":false}""")); },
+                reconnectDesktop: (a, m) => { events.Add($"reconnect:{a},{m}"); return Task.FromResult(new AudioReconnectOutcome(true, false, 0, "", CaptureActive: false)); });
+            Assert(events.Count == 3 && events[0] == "disconnect" && events[1] == "policy:True,False" && events[2] == "reconnect:True,False" &&
+                   !revokeGuestFail.Succeeded && revokeGuestFail.PolicyPendingSync && revokeGuestFail.OldSessionDisconnected &&
+                   revokeGuestFail.IsStickyNotice && revokeGuestFail.StatusMessage.Contains("撤销待同步"),
+                "mic revoke did not disconnect first or hid guest policy write failure");
+
+            // 3. Revoking mic when reconnect fails MUST still ensure capture session is disconnected and report error.
+            var discCount = 0;
+            var revokeReconnectFail = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio: true, prevMic: true, wantAudio: true, wantMic: false,
+                hadActiveEnhancedSession: true, togglePlayback: false,
+                disconnectOldSession: () => { discCount++; return Task.FromResult(true); },
+                applyPolicy: (a, m) => Task.FromResult(HyperV.ParseAudioHostStatus("""{"hostEnhanced":true,"hvSocket":true,"guestApplied":true,"audioPlayback":true,"microphone":false}""")),
+                reconnectDesktop: (_, _) => throw new SetupException("rdp reconnect failed"));
+            Assert(discCount >= 2 && !revokeReconnectFail.Succeeded && revokeReconnectFail.OldSessionDisconnected && revokeReconnectFail.IsStickyNotice,
+                "mic revoke reconnect failure did not guarantee capture session cleanup");
+
+            // 4. Enabling with Enhanced Fallback where policy revert fails must NOT swallow error; must mark PolicyPendingSync=true.
+            var fallbackRevertFail = await HyperVAudioToggleCoordinator.ExecuteAsync(
+                prevAudio: false, prevMic: false, wantAudio: true, wantMic: false,
+                hadActiveEnhancedSession: false, togglePlayback: true,
+                disconnectOldSession: () => Task.FromResult(true),
+                applyPolicy: (a, m) =>
+                {
+                    if (a) return Task.FromResult(HyperV.ParseAudioHostStatus("""{"hostEnhanced":true,"hvSocket":true,"guestApplied":true,"audioPlayback":true,"microphone":false}"""));
+                    throw new SetupException("guest unreachable during revert");
+                },
+                reconnectDesktop: (_, _) => Task.FromResult(new AudioReconnectOutcome(true, true, 3, "ext=17:driver failed")));
+            Assert(fallbackRevertFail.FallbackToBasic && !fallbackRevertFail.FinalAudio && !fallbackRevertFail.FinalMic &&
+                   fallbackRevertFail.PolicyPendingSync && fallbackRevertFail.IsStickyNotice &&
+                   fallbackRevertFail.StatusMessage.Contains("ext=17") && fallbackRevertFail.StatusMessage.Contains("待同步"),
+                "enhanced fallback swallowed policy revert failure");
+
+            // 5. Post-OnLoginComplete immediate drop must fail ConfirmEnhancedStabilityAsync; stable session must pass.
+            var immediateDropTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _ = Task.Run(async () => { await Task.Delay(25); immediateDropTcs.TrySetResult(false); });
+            var dropped = await HyperVRdpConsoleHost.ConfirmEnhancedStabilityAsync(
+                immediateDropTcs.Task, () => true, TimeSpan.FromMilliseconds(250), CancellationToken.None);
+            Assert(!dropped, "immediate drop after OnLoginComplete was not caught");
+
+            var stableTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var stayedUp = await HyperVRdpConsoleHost.ConfirmEnhancedStabilityAsync(
+                stableTcs.Task, () => true, TimeSpan.FromMilliseconds(40), CancellationToken.None);
+            Assert(stayedUp, "stable enhanced session did not pass stability window");
+
+            // 6. Sticky fallback notice must survive background GPU hints and clear only on explicit user action.
+            var sticky = new StickyDesktopNoticeState();
+            var s1 = sticky.Resolve("增强音频会话被来宾显示驱动中止（ext=17）", isSticky: true);
+            var s2 = sticky.Resolve("桌面连接已打开。若登录画面黑屏，可在「更多 → 共享 GPU」运行修复。");
+            Assert(s1 == s2 && sticky.HasSticky && s2.Contains("ext=17"), "background GPU hint overwrote sticky fallback notice");
+            var s3 = sticky.Resolve("正在重新连接桌面…", clearSticky: true);
+            Assert(!sticky.HasSticky && s3 == "正在重新连接桌面…", "explicit user action did not clear sticky notice");
         });
     }
 }

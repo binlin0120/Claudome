@@ -9,6 +9,7 @@ $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
 $expected = @{
     fDisableClip = [int]($Mode -eq 'Disable')
     fDisableCdm = 1
+    fDisableCpm = 1
     fDisableLPT = 1
     fDisableCam = [int](-not $AllowAudioPlayback)
     fDisablePNPRedir = 1

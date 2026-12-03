@@ -2879,6 +2879,7 @@ try {
                                 @{hostEnhanced=$hostEnhanced;hvSocket=$transportOk;transport=[string]$vmRead.EnhancedSessionTransportType}
                             }
                             $guestApplied=$false
+                            $guestError=''
                             if($vm.State -eq 'Running' -and $d.PSObject.Properties['password'] -and -not [string]::IsNullOrEmpty([string]$d.password)){
                                 $session=$null
                                 try{
@@ -2894,6 +2895,7 @@ try {
                                         $expected=@{
                                             fDisableClip=[int](-not $allowClip)
                                             fDisableCdm=1
+                                            fDisableCpm=1
                                             fDisableLPT=1
                                             fDisableCam=[int](-not $allowAudio)
                                             fDisablePNPRedir=1
@@ -2918,9 +2920,15 @@ try {
                                         }
                                         return $true
                                     } -ArgumentList ([string]$vm.Id),([string]$o.WorkspaceId),$wantClip,$wantAudio,$wantMic)
+                                    if(-not $guestApplied){$guestError='GUEST_POLICY_READBACK_MISMATCH'}
+                                }catch{
+                                    $guestApplied=$false
+                                    $guestError=if($_.Exception.Message -eq 'VM_SCOPE'){'VM_SCOPE'}else{'GUEST_POLICY_APPLY_FAILED'}
                                 }finally{if($session){Remove-PSSession $session}}
+                            }else{
+                                $guestError=if($vm.State -ne 'Running'){'VM_NOT_RUNNING'}else{'GUEST_PASSWORD_MISSING'}
                             }
-                            $value=@{hostEnhanced=$hostState.hostEnhanced;hvSocket=$hostState.hvSocket;guestApplied=$guestApplied;audioPlayback=$wantAudio;microphone=$wantMic} | ConvertTo-Json -Compress
+                            $value=@{hostEnhanced=$hostState.hostEnhanced;hvSocket=$hostState.hvSocket;guestApplied=$guestApplied;guestError=$guestError;audioPlayback=$wantAudio;microphone=$wantMic} | ConvertTo-Json -Compress
                         }
                         'set-autologon' {
                             $vm=Target-VM $d
@@ -2934,11 +2942,11 @@ try {
                                     $sys=Get-CimInstance Win32_ComputerSystem
                                     $id=Get-Content -LiteralPath 'C:\ProgramData\ClaudeBootstrap\identity.json' -Raw | ConvertFrom-Json
                                     if($sys.Manufacturer -ne 'Microsoft Corporation' -or $sys.Model -ne 'Virtual Machine' -or $id.vmId -ne $vmId -or $id.workspaceId -ne $workspaceId){throw 'VM_SCOPE'}
-                                    if(-not ('ClaudomeGuestLsaAutoLogon' -as [type])){
+                                    if(-not ('ClaudomeGuestLsaAutoLogonV3' -as [type])){
                                         Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-public static class ClaudomeGuestLsaAutoLogon
+public static class ClaudomeGuestLsaAutoLogonV3
 {
     [StructLayout(LayoutKind.Sequential)]
     private struct LSA_UNICODE_STRING { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }
@@ -2948,10 +2956,17 @@ public static class ClaudomeGuestLsaAutoLogon
     private static extern uint LsaOpenPolicy(IntPtr SystemName, ref LSA_OBJECT_ATTRIBUTES ObjectAttributes, uint DesiredAccess, out IntPtr PolicyHandle);
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
     private static extern uint LsaStorePrivateData(IntPtr PolicyHandle, ref LSA_UNICODE_STRING KeyName, IntPtr PrivateData);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint LsaRetrievePrivateData(IntPtr PolicyHandle, ref LSA_UNICODE_STRING KeyName, out IntPtr PrivateData);
+    [DllImport("advapi32.dll")]
+    private static extern uint LsaFreeMemory(IntPtr Buffer);
     [DllImport("advapi32.dll")]
     private static extern uint LsaClose(IntPtr ObjectHandle);
 
+    private const uint POLICY_GET_PRIVATE_INFORMATION = 0x00000004;
     private const uint POLICY_CREATE_SECRET = 0x00000020;
+
+    public static void ClearDefaultPassword() => SetDefaultPassword(null);
 
     public static void SetDefaultPassword(string passwordOrNull)
     {
@@ -2960,6 +2975,7 @@ public static class ClaudomeGuestLsaAutoLogon
         uint st = LsaOpenPolicy(IntPtr.Zero, ref oa, POLICY_CREATE_SECRET, out var handle);
         if (st != 0) throw new InvalidOperationException("LSA_OPEN_FAILED:" + st.ToString("X8"));
         IntPtr keyBuf = IntPtr.Zero, dataBuf = IntPtr.Zero, dataStructPtr = IntPtr.Zero;
+        bool deleting = string.IsNullOrEmpty(passwordOrNull);
         try
         {
             const string keyName = "DefaultPassword";
@@ -2970,7 +2986,7 @@ public static class ClaudomeGuestLsaAutoLogon
                 MaximumLength = (ushort)((keyName.Length + 1) * 2),
                 Buffer = keyBuf
             };
-            if (passwordOrNull != null)
+            if (!deleting)
             {
                 dataBuf = Marshal.StringToHGlobalUni(passwordOrNull);
                 var dataUs = new LSA_UNICODE_STRING
@@ -2983,7 +2999,7 @@ public static class ClaudomeGuestLsaAutoLogon
                 Marshal.StructureToPtr(dataUs, dataStructPtr, false);
             }
             st = LsaStorePrivateData(handle, ref keyUs, dataStructPtr);
-            if (st != 0 && !(passwordOrNull == null && st == 0xC0000034))
+            if (st != 0 && !(deleting && st == 0xC0000034))
                 throw new InvalidOperationException("LSA_STORE_FAILED:" + st.ToString("X8"));
         }
         finally
@@ -2991,12 +3007,81 @@ public static class ClaudomeGuestLsaAutoLogon
             if (dataStructPtr != IntPtr.Zero) Marshal.FreeHGlobal(dataStructPtr);
             if (dataBuf != IntPtr.Zero)
             {
-                if (passwordOrNull != null)
+                if (!deleting)
                 {
                     for (int i = 0; i < passwordOrNull.Length * 2; i++) Marshal.WriteByte(dataBuf, i, 0);
                 }
                 Marshal.FreeHGlobal(dataBuf);
             }
+            if (keyBuf != IntPtr.Zero) Marshal.FreeHGlobal(keyBuf);
+            LsaClose(handle);
+        }
+    }
+
+    public static bool HasDefaultPassword()
+    {
+        var oa = new LSA_OBJECT_ATTRIBUTES();
+        oa.Length = Marshal.SizeOf<LSA_OBJECT_ATTRIBUTES>();
+        uint st = LsaOpenPolicy(IntPtr.Zero, ref oa, POLICY_GET_PRIVATE_INFORMATION, out var handle);
+        if (st != 0) throw new InvalidOperationException("LSA_READ_OPEN_FAILED:" + st.ToString("X8"));
+        IntPtr keyBuf = IntPtr.Zero;
+        try
+        {
+            const string keyName = "DefaultPassword";
+            keyBuf = Marshal.StringToHGlobalUni(keyName);
+            var keyUs = new LSA_UNICODE_STRING
+            {
+                Length = (ushort)(keyName.Length * 2),
+                MaximumLength = (ushort)((keyName.Length + 1) * 2),
+                Buffer = keyBuf
+            };
+            st = LsaRetrievePrivateData(handle, ref keyUs, out var dataPtr);
+            if (st == 0xC0000034) return false;
+            if (st != 0) throw new InvalidOperationException("LSA_READ_FAILED:" + st.ToString("X8"));
+            if (dataPtr == IntPtr.Zero) return false;
+            try
+            {
+                var res = Marshal.PtrToStructure<LSA_UNICODE_STRING>(dataPtr);
+                return res.Length > 0;
+            }
+            finally
+            {
+                LsaFreeMemory(dataPtr);
+            }
+        }
+        finally
+        {
+            if (keyBuf != IntPtr.Zero) Marshal.FreeHGlobal(keyBuf);
+            LsaClose(handle);
+        }
+    }
+
+    public static bool SecretObjectExists()
+    {
+        var oa = new LSA_OBJECT_ATTRIBUTES();
+        oa.Length = Marshal.SizeOf<LSA_OBJECT_ATTRIBUTES>();
+        uint st = LsaOpenPolicy(IntPtr.Zero, ref oa, POLICY_GET_PRIVATE_INFORMATION, out var handle);
+        if (st != 0) throw new InvalidOperationException("LSA_READ_OPEN_FAILED:" + st.ToString("X8"));
+        IntPtr keyBuf = IntPtr.Zero;
+        try
+        {
+            const string keyName = "DefaultPassword";
+            keyBuf = Marshal.StringToHGlobalUni(keyName);
+            var keyUs = new LSA_UNICODE_STRING
+            {
+                Length = (ushort)(keyName.Length * 2),
+                MaximumLength = (ushort)((keyName.Length + 1) * 2),
+                Buffer = keyBuf
+            };
+            st = LsaRetrievePrivateData(handle, ref keyUs, out var dataPtr);
+            if (st == 0xC0000034) return false;
+            if (st != 0) throw new InvalidOperationException("LSA_READ_FAILED:" + st.ToString("X8"));
+            if (dataPtr == IntPtr.Zero) return false;
+            LsaFreeMemory(dataPtr);
+            return true;
+        }
+        finally
+        {
             if (keyBuf != IntPtr.Zero) Marshal.FreeHGlobal(keyBuf);
             LsaClose(handle);
         }
@@ -3010,19 +3095,22 @@ public static class ClaudomeGuestLsaAutoLogon
                                     Remove-ItemProperty -Path $winlogon -Name AutoLogonCount -ErrorAction SilentlyContinue
                                     if($enable){
                                         if([string]::IsNullOrEmpty($secret) -or [string]::IsNullOrWhiteSpace($userName)){throw 'AUTOLOGON_INPUT_INVALID'}
-                                        [ClaudomeGuestLsaAutoLogon]::SetDefaultPassword($secret)
+                                        [ClaudomeGuestLsaAutoLogonV3]::SetDefaultPassword($secret)
                                         New-ItemProperty -Path $winlogon -Name AutoAdminLogon -PropertyType String -Value '1' -Force | Out-Null
                                         New-ItemProperty -Path $winlogon -Name DefaultUserName -PropertyType String -Value $userName -Force | Out-Null
                                         New-ItemProperty -Path $winlogon -Name DefaultDomainName -PropertyType String -Value $env:COMPUTERNAME -Force | Out-Null
                                         Remove-ItemProperty -Path $winlogon -Name DefaultPassword -ErrorAction SilentlyContinue
                                         $check=Get-ItemProperty -Path $winlogon
-                                        if([string]$check.AutoAdminLogon -ne '1' -or $null -ne $check.PSObject.Properties['DefaultPassword']){throw 'AUTOLOGON_VERIFY_FAILED'}
+                                        if([string]$check.AutoAdminLogon -ne '1' -or $null -ne $check.PSObject.Properties['DefaultPassword'] -or -not [ClaudomeGuestLsaAutoLogonV3]::HasDefaultPassword()){throw 'AUTOLOGON_VERIFY_FAILED'}
                                         return 'autologon-enabled'
                                     }else{
-                                        [ClaudomeGuestLsaAutoLogon]::SetDefaultPassword($null)
+                                        [ClaudomeGuestLsaAutoLogonV3]::ClearDefaultPassword()
                                         New-ItemProperty -Path $winlogon -Name AutoAdminLogon -PropertyType String -Value '0' -Force | Out-Null
                                         Remove-ItemProperty -Path $winlogon -Name DefaultUserName -ErrorAction SilentlyContinue
                                         Remove-ItemProperty -Path $winlogon -Name DefaultDomainName -ErrorAction SilentlyContinue
+                                        Remove-ItemProperty -Path $winlogon -Name DefaultPassword -ErrorAction SilentlyContinue
+                                        $check=Get-ItemProperty -Path $winlogon
+                                        if([string]$check.AutoAdminLogon -ne '0' -or $null -ne $check.PSObject.Properties['DefaultPassword'] -or [ClaudomeGuestLsaAutoLogonV3]::SecretObjectExists()){throw 'AUTOLOGON_VERIFY_FAILED'}
                                         return 'autologon-disabled'
                                     }
                                 } -ArgumentList ([string]$vm.Id),([string]$o.WorkspaceId),([string]$o.UserName),([string]$d.password),$enable)
